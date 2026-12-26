@@ -119,11 +119,18 @@ fn verification_checks_both_new_and_cached_flow_ids() -> TestResult {
 }
 
 #[test]
-fn evicted_flow_keeps_its_original_id() -> TestResult {
-    let (_tmp, mut store) = temp_store()?;
-    // Exceed the flow cache, then alternate between an evicted row and a new one
+fn flow_cache_rollover_preserves_ids_and_reuses_entries() -> TestResult {
+    let (tmp, mut store) = temp_store()?;
+    let conn = open_db(tmp.path())?;
+    conn.execute_batch(
+        "CREATE TABLE insert_attempts(table_name TEXT NOT NULL);
+         CREATE TRIGGER count_flow_inserts BEFORE INSERT ON flows
+         BEGIN INSERT INTO insert_attempts VALUES('flows'); END;",
+    )?;
+    // Fill the cache, revisit the original set after overflow and mix in a new flow
     let packets = (1..=8193)
-        .chain([1, 8194, 1])
+        .chain(1..=8192)
+        .chain([8194, 1])
         .map(|port| frames::tcp_ports(false, (port, 9000), 1, 2, b""))
         .collect::<Result<Vec<_>, _>>()?;
     let source = ingest_frames(&mut store, "rollover", &packets)?;
@@ -131,8 +138,14 @@ fn evicted_flow_keeps_its_original_id() -> TestResult {
     assert_eq!(store.inventory()?.flows, 8194);
     let first = id(1)?;
     assert_eq!(id(8194)?, first);
-    assert_ne!(id(8195)?, first);
-    assert_eq!(id(8196)?, first);
+    assert_ne!(id(16386)?, first);
+    assert_eq!(id(16387)?, first);
+    // A full flush forces every repeated flow back through SQLite
+    let inserts = attempts(&conn, "flows")?;
+    assert!(
+        inserts > 8194 && inserts < 16386,
+        "{inserts} insert attempts"
+    );
     store.verify_sources()?;
     Ok(())
 }

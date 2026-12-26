@@ -248,7 +248,8 @@ struct PacketWriter<'a> {
     source: i64,
     insert: rusqlite::Statement<'a>,
     facts: shared::FactWriter<'a>,
-    flows: HashMap<flows::FlowKey, i64>,
+    flows: flows::FlowWriter<'a>,
+    context_ids: schema::IdLookup<'a>,
     contexts: HashMap<Context, i64>,
     scopes: scopes::Cache,
 }
@@ -265,7 +266,12 @@ impl<'a> PacketWriter<'a> {
             source,
             insert,
             facts: shared::FactWriter::new(connection)?,
-            flows: HashMap::new(),
+            flows: flows::FlowWriter::new(connection)?,
+            context_ids: schema::IdLookup::new(
+                connection,
+                "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING",
+                "SELECT id FROM contexts WHERE value=?1",
+            )?,
             contexts: HashMap::new(),
             scopes: scopes::Cache::default(),
         })
@@ -277,9 +283,7 @@ impl<'a> PacketWriter<'a> {
         let (transport, facts) = decode_packet(frame, offset, self.connection, &mut self.scopes)?;
         let flow = transport
             .as_ref()
-            .map(|transport| {
-                flows::retain(self.connection, &mut self.flows, self.source, transport)
-            })
+            .map(|transport| self.flows.retain(transport.flow_key(self.source)))
             .transpose()?;
         let ticks = frame
             .metadata()
@@ -325,12 +329,7 @@ impl<'a> PacketWriter<'a> {
             return Ok(*id);
         }
         let value = serde_json::to_string(&context)?;
-        let id = schema::upsert_id(
-            self.connection,
-            "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING",
-            "SELECT id FROM contexts WHERE value=?1",
-            [&value],
-        )?;
+        let id = self.context_ids.resolve([&value])?;
         if self.contexts.len() == super::context::CACHE_ENTRIES {
             self.contexts.clear();
         }

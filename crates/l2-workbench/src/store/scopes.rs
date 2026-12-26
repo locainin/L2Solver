@@ -17,12 +17,12 @@ impl Cache {
             return Ok(*id);
         }
         let value = serde_json::to_vec(scope)?;
-        let id = schema::upsert_id(
+        let id = schema::IdLookup::new(
             connection,
             "INSERT INTO scopes(value) VALUES(?1) ON CONFLICT(value) DO NOTHING",
             "SELECT id FROM scopes WHERE value=?1",
-            [&value],
-        )?;
+        )?
+        .resolve([&value])?;
         // Eviction changes lookup cost and never discards disk-resident evidence
         if self.values.len() == CACHE_ENTRIES {
             self.values.clear();

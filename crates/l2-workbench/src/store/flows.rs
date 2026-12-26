@@ -3,7 +3,18 @@ use l2_discovery::NetworkAddress;
 use rusqlite::{Connection, Row, params};
 use std::{collections::HashMap, net::IpAddr};
 
-pub(super) const CACHE_ENTRIES: usize = 8192;
+// Spread eviction across the randomized map order so a scan just over the
+// limit keeps most entries. A batch amortizes the scan without an extra queue
+pub(super) fn make_room<K, V>(cache: &mut HashMap<K, V>) {
+    const CACHE_ENTRIES: usize = 8192;
+    if cache.len() == CACHE_ENTRIES {
+        let mut position = 0_usize;
+        cache.retain(|_, _| {
+            position += 1;
+            !position.is_multiple_of(16)
+        });
+    }
+}
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) struct FlowKey {
@@ -79,21 +90,30 @@ pub(super) fn ip(bytes: &[u8]) -> Result<IpAddr> {
     }
 }
 
-pub(super) fn retain(
-    connection: &Connection,
-    cache: &mut HashMap<FlowKey, i64>,
-    source: i64,
-    transport: &Transport<'_>,
-) -> Result<i64> {
-    let key = transport.flow_key(source);
-    if let Some(id) = cache.get(&key) {
-        return Ok(*id);
+// Keep both statements for the source transaction, including after cache eviction
+pub(super) struct FlowWriter<'a> {
+    ids: schema::IdLookup<'a>,
+    cache: HashMap<FlowKey, i64>,
+}
+
+impl<'a> FlowWriter<'a> {
+    pub(super) fn new(connection: &'a Connection) -> Result<Self> {
+        let ids = schema::IdLookup::new(
+            connection,
+            "INSERT INTO flows(source,scope,protocol,a,ap,b,bp) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(source,scope,protocol,a,ap,b,bp) DO NOTHING",
+            "SELECT id FROM flows WHERE source=?1 AND scope=?2 AND protocol=?3 AND a=?4 AND ap=?5 AND b=?6 AND bp=?7",
+        )?;
+        Ok(Self {
+            ids,
+            cache: HashMap::new(),
+        })
     }
-    let id = schema::upsert_id(
-        connection,
-        "INSERT INTO flows(source,scope,protocol,a,ap,b,bp) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(source,scope,protocol,a,ap,b,bp) DO NOTHING",
-        "SELECT id FROM flows WHERE source=?1 AND scope=?2 AND protocol=?3 AND a=?4 AND ap=?5 AND b=?6 AND bp=?7",
-        (
+
+    pub(super) fn retain(&mut self, key: FlowKey) -> Result<i64> {
+        if let Some(id) = self.cache.get(&key) {
+            return Ok(*id);
+        }
+        let id = self.ids.resolve((
             key.source,
             key.scope,
             key.protocol,
@@ -101,14 +121,11 @@ pub(super) fn retain(
             key.ap,
             address_slice(&key.b),
             key.bp,
-        ),
-    )?;
-    // The database owns lifetime state; this small cache only avoids repeated lookups
-    if cache.len() == CACHE_ENTRIES {
-        cache.clear();
+        ))?;
+        make_room(&mut self.cache);
+        self.cache.insert(key, id);
+        Ok(id)
     }
-    cache.insert(key, id);
-    Ok(id)
 }
 
 pub(super) fn flow_row(row: &Row<'_>) -> Result<Flow> {

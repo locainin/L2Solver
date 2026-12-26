@@ -7,7 +7,7 @@ use super::{
 };
 use l2_capture::{CapturedFrame, EvidenceSourceId};
 use l2_pcap::{CaptureLimits, CaptureSource};
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, Statement};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -15,33 +15,26 @@ use std::{
 };
 
 // Keep the bounded lookups for one replay together across all retained sources
-#[derive(Default)]
-struct ReplayCaches {
+struct ReplayCaches<'a> {
+    lookup: Statement<'a>,
     scopes: scopes::Cache,
     contexts: packets::ContextCache,
     flows: HashMap<i64, flows::FlowKey>,
 }
 
-impl ReplayCaches {
-    fn matches_flow(
-        &mut self,
-        connection: &Connection,
-        id: i64,
-        key: flows::FlowKey,
-    ) -> Result<bool> {
+impl ReplayCaches<'_> {
+    fn matches_flow(&mut self, id: i64, key: flows::FlowKey) -> Result<bool> {
         if let Some(cached) = self.flows.get(&id) {
             return Ok(*cached == key);
         }
         // Only retain the reconstructed key after checking every stored field in place
-        let matches = connection
-            .prepare_cached("SELECT source,scope,protocol,a,ap,b,bp FROM flows WHERE id=?1")?
+        let matches = self
+            .lookup
             .query_row([id], |row| key.matches_row(row))
             .optional()?
             .unwrap_or(false);
         if matches {
-            if self.flows.len() == flows::CACHE_ENTRIES {
-                self.flows.clear();
-            }
+            flows::make_room(&mut self.flows);
             self.flows.insert(id, key);
         }
         Ok(matches)
@@ -53,8 +46,16 @@ pub(super) fn contents(store: &Store) -> Result<()> {
     let mut expected = Connection::open(temporary.path())?;
     schema::create_verify_scratch(&expected)?;
     let transaction = expected.transaction()?;
-    let mut caches = ReplayCaches::default();
+    let mut caches = ReplayCaches {
+        lookup: store
+            .connection
+            .prepare("SELECT source,scope,protocol,a,ap,b,bp FROM flows WHERE id=?1")?,
+        scopes: scopes::Cache::default(),
+        contexts: packets::ContextCache::default(),
+        flows: HashMap::new(),
+    };
     store.visit_sources(|source| verify_source(store, &source, &transaction, &mut caches))?;
+    drop(caches);
     transaction.commit()?;
     verify_flow_inventory(store)?;
     store.connection.execute(
@@ -108,7 +109,7 @@ fn verify_source(
     store: &Store,
     source: &super::Source,
     expected: &Connection,
-    caches: &mut ReplayCaches,
+    caches: &mut ReplayCaches<'_>,
 ) -> Result<()> {
     let (source_number, stored_unsupported): (i64, u64) = store.connection.query_row(
         "SELECT id,unsupported FROM sources WHERE sha256=?1",
@@ -211,7 +212,7 @@ fn verify_packet_row(
     (offset, framing, format): (u64, u64, u32),
     frame: &CapturedFrame,
     transport: Option<&flows::Transport<'_>>,
-    caches: &mut ReplayCaches,
+    caches: &mut ReplayCaches<'_>,
 ) -> Result<[u8; 32]> {
     if row.get::<_, u32>(0)? != number {
         return Err(invalid("indexed packet missing"));
@@ -243,7 +244,7 @@ fn verify_packet_row(
         return Err(invalid("indexed transport support disagrees"));
     }
     if let (Some(transport), Some(flow)) = (transport, flow) {
-        let matches = caches.matches_flow(&store.connection, flow, transport.flow_key(source))?;
+        let matches = caches.matches_flow(flow, transport.flow_key(source))?;
         if !matches
             || row.get::<_, usize>(9)? != transport.payload.len()
             || row.get::<_, u8>(10)? != transport.direction()
