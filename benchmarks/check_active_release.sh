@@ -32,25 +32,29 @@ fi
 export L2_TEST_MAIN_BINARY="$qualified/l2solver"
 export L2_TEST_ACTIVE_HELPER="$qualified/l2solver-active-helper"
 
-# Pre-build both qualification test binaries once in parallel before running serial fixtures
-cargo nextest run --no-run --locked --package l2-cli --features live --test live_integration
-cargo nextest run --no-run --locked --package l2-active-cli --test cli
+# Only the harnesses come from Nextest. The applications above always come from the candidate
+if [[ -n ${L2_QUALIFICATION_DIR:-} ]]; then
+    live_tests=(--archive-file "$L2_QUALIFICATION_DIR/live.tar.zst" --workspace-remap "$PWD")
+    cli_tests=(--archive-file "$L2_QUALIFICATION_DIR/cli.tar.zst" --workspace-remap "$PWD")
+else
+    # Local runs and cache misses build both targets before entering any fixture
+    live_tests=(--locked --package l2-cli --features live --test live_integration)
+    cli_tests=(--locked --package l2-active-cli --test cli)
+    cargo nextest run --no-run "${live_tests[@]}"
+    cargo nextest run --no-run "${cli_tests[@]}"
+fi
 
 run_passive() {
     # The test supplies the archived binary to the owned network-namespace lab
-    cargo nextest run --locked --package l2-cli \
-        --features live --test live_integration --no-tests fail --test-threads 1 \
+    cargo nextest run "${live_tests[@]}" --no-tests fail --test-threads 1 \
         -E 'test(=live_namespace)'
 }
 
 run_selected() {
-    local target="$1"
     local case_name
-    shift
     for case_name in "$@"; do
         # Run each exact parent separately so an absent test fails the gate
-        cargo nextest run --locked --package l2-active-cli \
-            --test "$target" --no-tests fail --test-threads 1 \
+        cargo nextest run "${cli_tests[@]}" --no-tests fail --test-threads 1 \
             -E "test(=$case_name)"
     done
 }
@@ -60,7 +64,7 @@ run_selected() {
 run_passive
 python3 crates/l2-active-cli/tests/vlan/namespace.py \
     "$L2_TEST_MAIN_BINARY" "$L2_TEST_ACTIVE_HELPER"
-run_selected cli \
+run_selected \
     dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup \
     ndp::ndp_cli_observes_owned_veth_advertisement_and_confirms_cleanup \
     ndp::global_ndp_cli_requires_a_direct_route_and_observes_the_reply \
@@ -77,5 +81,5 @@ run_selected cli \
 # Exercise the standalone CLI and packaged helper against the same owned DHCP fixture
 unset L2_TEST_MAIN_BINARY L2_TEST_ACTIVE_MAIN
 export L2_TEST_ACTIVE_BINARY="$qualified/l2solver-active"
-run_selected cli \
+run_selected \
     dhcp::dhcp_cli_observes_owned_veth_offer_and_confirms_helper_cleanup

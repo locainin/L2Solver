@@ -276,10 +276,43 @@ def test_consolidated_quality_and_codec_gates(workflow_doc, step_named):
     assert miri_run == "cargo miri test --locked -j2 -p l2-codecs --test codecs"
 
 
+def test_qualification_archives_build_independently(workflow_doc, step_named, step_commands):
+    jobs = workflow_doc["jobs"]
+    producer, consumer = jobs["prepare_qualification"], jobs["package"]
+    assert "needs" not in producer and "needs" not in consumer
+    assert producer["runs-on"] == consumer["runs-on"]
+    assert "prepare_qualification" in jobs["review"]["needs"]
+    build = step_named(producer["steps"], "Archive the qualification tests")
+    root = "$RUNNER_TEMP/qualification"
+    assert step_commands(build) == [
+        ["mkdir", "-p", root],
+        ["cargo", "nextest", "archive", "--locked", "--package", "l2-cli", "--features", "live",
+         "--test", "live_integration", "--archive-file", f"{root}/live.tar.zst"],
+        ["cargo", "nextest", "archive", "--locked", "--package", "l2-active-cli",
+         "--test", "cli", "--archive-file", f"{root}/cli.tar.zst"],
+    ]
+    save = step_named(producer["steps"], "Save the qualification tests")
+    restore = step_named(consumer["steps"], "Restore the qualification tests")
+    assert save["uses"] == CACHE_SAVE and restore["uses"] == CACHE_RESTORE
+    assert save["with"] == restore["with"] == {
+        "path": "${{ runner.temp }}/qualification/",
+        "key": "qualification-${{ runner.os }}-${{ github.run_id }}-${{ github.sha }}",
+    }
+    assert restore["id"] == "qualification"
+    gate = step_named(consumer["steps"], "Check the extracted active application in isolated networks")
+    assert consumer["steps"].index(restore) < consumer["steps"].index(gate)
+    assert "if" not in gate
+    assert gate["env"]["L2_QUALIFICATION_DIR"] == (
+        "${{ steps.qualification.outputs.cache-hit == 'true' && "
+        "format('{0}/qualification', runner.temp) || '' }}"
+    )
+
+
 def test_qualification_cache_is_separate_from_the_release_build(workflow_doc, cache_doc, step_named):
     package = workflow_doc["jobs"]["package"]
     steps = package["steps"]
-    cache = next(step for step in steps if step.get("uses") == "./.github/actions/cache-rust-build")
+    producer = workflow_doc["jobs"]["prepare_qualification"]
+    cache = next(step for step in producer["steps"] if step.get("uses") == "./.github/actions/cache-rust-build")
     assert cache["with"] == {"role": "package-tests", "workspace": ". -> target/qualification"}
     options = step_named(cache_doc["runs"]["steps"], "Cache Cargo dependencies")["with"]
     assert options["workspaces"] == "${{ inputs.workspace }}"
@@ -289,7 +322,7 @@ def test_qualification_cache_is_separate_from_the_release_build(workflow_doc, ca
         assert "CARGO_TARGET_DIR" not in scope.get("env", {})
         assert "CARGO_BUILD_BUILD_DIR" not in scope.get("env", {})
     qualification = step_named(steps, "Check the extracted active application in isolated networks")
-    assert qualification["env"] == {
+    assert {k: v for k, v in qualification["env"].items() if k != "L2_QUALIFICATION_DIR"} == producer["env"] == {
         "CARGO_TARGET_DIR": "target/qualification",
         "CARGO_PROFILE_DEV_DEBUG": "0",
         "CARGO_PROFILE_TEST_DEBUG": "0",
@@ -325,7 +358,7 @@ def test_cache_scope_profiles_and_tag_review_gates(workflow_doc, workflow_text, 
         assert job["timeout-minutes"] == 20
     assert "CARGO_PROFILE_RELEASE_DEBUG" not in workflow_text
     assert jobs["review"]["needs"] == [
-        "tests", "python", "quality", "compatibility", "dependencies", "fuzz", "package",
+        "tests", "python", "quality", "compatibility", "dependencies", "fuzz", "prepare_qualification", "package",
     ]
     assert jobs["review"]["if"] == TAG_CONDITION
     upload = step_named(jobs["review"]["steps"], "Upload unqualified review candidate")

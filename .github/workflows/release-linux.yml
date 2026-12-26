@@ -339,6 +339,50 @@ jobs:
       - name: Run excluded-workspace regression tests
         run: cargo test --manifest-path fuzz/Cargo.toml --tests --locked
 
+  # Compile test harnesses while the package job builds the fresh release
+  prepare_qualification:
+    name: Build the Linux qualification tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: target/qualification
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install the qualified compiler
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+
+      - uses: ./.github/actions/cache-rust-build
+        with:
+          role: package-tests
+          workspace: ". -> target/qualification"
+
+      - name: Install pinned Nextest
+        run: bash scripts/ci/install-cargo-tool.sh nextest
+
+      # Keep the feature selections separate from each other and the all-features archive
+      - name: Archive the qualification tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/qualification"
+          cargo nextest archive --locked --package l2-cli --features live --test live_integration \
+            --archive-file "$RUNNER_TEMP/qualification/live.tar.zst"
+          cargo nextest archive --locked --package l2-active-cli --test cli \
+            --archive-file "$RUNNER_TEMP/qualification/cli.tar.zst"
+
+      - name: Save the qualification tests
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/qualification/
+          key: qualification-${{ runner.os }}-${{ github.run_id }}-${{ github.sha }}
+
   package:
     name: Build and qualify the Linux candidate
     runs-on: ubuntu-24.04
@@ -356,7 +400,7 @@ jobs:
 
       - uses: ./.github/actions/cache-rust-build
         with:
-          role: package-tests
+          role: package-sources
           workspace: ". -> target/qualification"
 
       - uses: ./.github/actions/prepare-test-runner
@@ -398,9 +442,18 @@ jobs:
             printf '%s\n' "$completion" | "$shell" -n
           done
 
+      # A queued producer or cache miss must never block or skip qualification
+      - name: Restore the qualification tests
+        id: qualification
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/qualification/
+          key: qualification-${{ runner.os }}-${{ github.run_id }}-${{ github.sha }}
+
       - name: Check the extracted active application in isolated networks
         # Only the test harnesses use this target, the candidate uses a fresh private build
         env:
+          L2_QUALIFICATION_DIR: ${{ steps.qualification.outputs.cache-hit == 'true' && format('{0}/qualification', runner.temp) || '' }}
           CARGO_TARGET_DIR: target/qualification
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
@@ -419,7 +472,7 @@ jobs:
 
   review:
     name: Upload the unqualified tag candidate
-    needs: [tests, python, quality, compatibility, dependencies, fuzz, package]
+    needs: [tests, python, quality, compatibility, dependencies, fuzz, prepare_qualification, package]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
