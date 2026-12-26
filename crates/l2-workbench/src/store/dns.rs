@@ -47,7 +47,7 @@ pub(super) fn observe(
     if message.questions.is_empty() || message.flags & 0x7800 != 0 {
         return Ok(());
     }
-    facts.observe_dns_questions(source, packet, transport, &message)?;
+    facts.observe_dns_questions(packet, transport, &message)?;
     let key = exchange_key(source, transport, &message)?;
     if !message.is_response() {
         connection

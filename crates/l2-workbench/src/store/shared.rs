@@ -30,40 +30,54 @@ pub(super) struct FactWriter<'a> {
 }
 
 impl<'a> FactWriter<'a> {
-    pub(super) fn new(connection: &'a Connection) -> Result<Self> {
-        let insert = connection.prepare(
+    pub(super) fn new(connection: &'a Connection, source: i64) -> Result<Self> {
+        let mut insert = connection.prepare(
             "INSERT INTO shared_facts(kind,fact_key,source,packet,scope,offset,length)
              VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(kind,fact_key,source,packet) DO NOTHING",
         )?;
+        // The writer belongs to a single source, even when replaying multiple files
+        insert.raw_bind_parameter(3, source)?;
         Ok(Self { insert })
+    }
+
+    fn bind_range(
+        &mut self,
+        packet: u32,
+        scope: Option<i64>,
+        offset: u64,
+        length: usize,
+    ) -> Result<()> {
+        // SQLite preserves bindings across resets. Refresh the entire range when
+        // switching between a captured frame and a DNS payload, including a NULL scope
+        self.insert.raw_bind_parameter(4, packet)?;
+        self.insert.raw_bind_parameter(5, scope)?;
+        self.insert.raw_bind_parameter(6, offset)?;
+        self.insert.raw_bind_parameter(7, length)?;
+        Ok(())
+    }
+
+    fn record(&mut self, kind: SharedFactKind, key: &[u8]) -> Result<()> {
+        self.insert.raw_bind_parameter(1, kind.as_str())?;
+        self.insert.raw_bind_parameter(2, key)?;
+        self.insert.raw_execute()?;
+        Ok(())
     }
 
     pub(super) fn observe_packet(
         &mut self,
-        source: i64,
         packet: u32,
         frame: &CapturedFrame,
         offset: u64,
         digest: &[u8; 32],
         facts: PacketFacts,
     ) -> Result<()> {
-        // Single-row inserts avoid a separate SQLite statement journal per packet
-        let mut insert = |kind: SharedFactKind, key: &[u8]| {
-            self.insert.execute((
-                kind.as_str(),
-                key,
-                source,
-                packet,
-                facts.scope,
-                offset,
-                frame.captured_len(),
-            ))
-        };
-        insert(SharedFactKind::PacketBytes, digest)?;
+        // The digest and both addresses refer to the same complete frame
+        self.bind_range(packet, facts.scope, offset, frame.captured_len())?;
+        self.record(SharedFactKind::PacketBytes, digest)?;
         if let Some(addresses) = facts.addresses {
             for address in addresses {
-                insert(SharedFactKind::IpAddress, flows::address_slice(&address))?;
+                self.record(SharedFactKind::IpAddress, flows::address_slice(&address))?;
             }
         }
         Ok(())
@@ -71,21 +85,18 @@ impl<'a> FactWriter<'a> {
 
     pub(super) fn observe_dns_questions(
         &mut self,
-        source: i64,
         packet: u32,
         transport: &flows::Transport<'_>,
         message: &DnsMessage,
     ) -> Result<()> {
+        self.bind_range(
+            packet,
+            Some(transport.scope),
+            transport.payload_offset,
+            transport.payload.len(),
+        )?;
         for question in &message.questions {
-            self.insert.execute((
-                SharedFactKind::DnsQuestion.as_str(),
-                question.name.canonical(),
-                source,
-                packet,
-                transport.scope,
-                transport.payload_offset,
-                transport.payload.len(),
-            ))?;
+            self.record(SharedFactKind::DnsQuestion, &question.name.canonical())?;
         }
         Ok(())
     }

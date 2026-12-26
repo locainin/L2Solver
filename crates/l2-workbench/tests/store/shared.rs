@@ -230,6 +230,33 @@ fn canonical_dns_variants_and_non_ascii_label_distinction() -> TestResult {
 }
 
 #[test]
+fn packet_after_dns_uses_its_own_range_and_scope() -> TestResult {
+    let (_tmp, mut store) = temp_store()?;
+    let name = b"\x07example\x00";
+    let next = vlan(&private_ip_frame(b"second")?, 8)?;
+    let key = packet_digest(next.bytes());
+    let source = ingest(&mut store, "mixed", &[dns_query(name)?, next])?;
+
+    let questions = occurrences(&store, SharedFactKind::DnsQuestion, name, None, None)?;
+    let question = questions.first().ok_or("missing question")?;
+    assert_eq!(question.packet, 1);
+    assert_dns_range(&store, question, &dns_message(name))?;
+    let expected = store.packet(&source.source_id, 2)?.range;
+    for (kind, value) in [
+        (SharedFactKind::PacketBytes, key.as_slice()),
+        (SharedFactKind::IpAddress, &[10, 0, 0, 7][..]),
+        (SharedFactKind::IpAddress, &[10, 0, 0, 8][..]),
+    ] {
+        let rows = occurrences(&store, kind, value, None, None)?;
+        let row = rows.first().ok_or("missing packet fact")?;
+        assert_eq!(row.range, expected);
+        assert_eq!(scope_vlan(row)?, 8);
+    }
+    store.verify_sources()?;
+    Ok(())
+}
+
+#[test]
 fn shared_unavailable_scope_and_empty_cursor_key() -> TestResult {
     let (_tmp, mut store) = temp_store()?;
     let common = private_ip_frame(b"same packet bytes")?;

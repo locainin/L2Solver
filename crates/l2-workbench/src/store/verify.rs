@@ -17,7 +17,7 @@ use std::{
 // Keep the bounded lookups for one replay together across all retained sources
 struct ReplayCaches<'a> {
     lookup: Statement<'a>,
-    scopes: scopes::Cache,
+    scopes: scopes::Cache<'a>,
     contexts: packets::ContextCache,
     flows: HashMap<i64, flows::FlowKey>,
 }
@@ -50,7 +50,7 @@ pub(super) fn contents(store: &Store) -> Result<()> {
         lookup: store
             .connection
             .prepare("SELECT source,scope,protocol,a,ap,b,bp FROM flows WHERE id=?1")?,
-        scopes: scopes::Cache::default(),
+        scopes: scopes::Cache::new(&transaction)?,
         contexts: packets::ContextCache::default(),
         flows: HashMap::new(),
     };
@@ -124,7 +124,7 @@ fn verify_source(
         "SELECT p.number,p.offset,p.length,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.flow,p.payload_length,p.direction,p.sha256 FROM packets p WHERE p.source=?1 ORDER BY p.number",
     )?;
     let mut packet_rows = packet_statement.query([source_number])?;
-    let mut fact_writer = shared::FactWriter::new(expected)?;
+    let mut fact_writer = shared::FactWriter::new(expected, source_number)?;
     let mut hash = Sha256::new();
     let mut bytes = 0;
     let mut count = 0_u64;
@@ -145,8 +145,7 @@ fn verify_source(
             count += 1;
             let number = u32::try_from(count)?;
             let locator = packets::locator_columns(&frame)?;
-            let (transport, facts) =
-                ingest::decode_packet(&frame, locator.0, expected, &mut caches.scopes)?;
+            let (transport, facts) = ingest::decode_packet(&frame, locator.0, &mut caches.scopes)?;
             let row = packet_rows
                 .next()?
                 .ok_or_else(|| invalid("indexed packet missing"))?;
@@ -159,7 +158,7 @@ fn verify_source(
                 transport.as_ref(),
                 caches,
             )?;
-            fact_writer.observe_packet(source_number, number, &frame, locator.0, &digest, facts)?;
+            fact_writer.observe_packet(number, &frame, locator.0, &digest, facts)?;
             if let Some(transport) = transport {
                 dns::observe(
                     expected,

@@ -251,7 +251,7 @@ struct PacketWriter<'a> {
     flows: flows::FlowWriter<'a>,
     context_ids: schema::IdLookup<'a>,
     contexts: HashMap<Context, i64>,
-    scopes: scopes::Cache,
+    scopes: scopes::Cache<'a>,
 }
 
 impl<'a> PacketWriter<'a> {
@@ -265,7 +265,7 @@ impl<'a> PacketWriter<'a> {
             connection,
             source,
             insert,
-            facts: shared::FactWriter::new(connection)?,
+            facts: shared::FactWriter::new(connection, source)?,
             flows: flows::FlowWriter::new(connection)?,
             context_ids: schema::IdLookup::new(
                 connection,
@@ -273,14 +273,14 @@ impl<'a> PacketWriter<'a> {
                 "SELECT id FROM contexts WHERE value=?1",
             )?,
             contexts: HashMap::new(),
-            scopes: scopes::Cache::default(),
+            scopes: scopes::Cache::new(connection)?,
         })
     }
 
     fn retain(&mut self, number: u32, frame: &CapturedFrame) -> Result<bool> {
         let context = self.retain_context(frame)?;
         let (offset, framing, format) = packets::locator_columns(frame)?;
-        let (transport, facts) = decode_packet(frame, offset, self.connection, &mut self.scopes)?;
+        let (transport, facts) = decode_packet(frame, offset, &mut self.scopes)?;
         let flow = transport
             .as_ref()
             .map(|transport| self.flows.retain(transport.flow_key(self.source)))
@@ -309,7 +309,7 @@ impl<'a> PacketWriter<'a> {
             digest,
         ))?;
         self.facts
-            .observe_packet(self.source, number, frame, offset, &digest, facts)?;
+            .observe_packet(number, frame, offset, &digest, facts)?;
         if let Some(transport) = transport.as_ref() {
             dns::observe(
                 self.connection,
@@ -341,16 +341,15 @@ impl<'a> PacketWriter<'a> {
 pub(super) fn decode_packet<'a>(
     frame: &'a CapturedFrame,
     offset: u64,
-    connection: &Connection,
-    scope_cache: &mut scopes::Cache,
+    scope_cache: &mut scopes::Cache<'_>,
 ) -> Result<(Option<Transport<'a>>, shared::PacketFacts)> {
     let Some(decoded) = decode_network_frame(frame.metadata().link_type(), frame.bytes()) else {
         return Ok((None, shared::PacketFacts::empty()));
     };
-    let scope = scope_cache.retain(
-        connection,
-        &ForensicScope::from_network_frame(frame.metadata(), &decoded),
-    )?;
+    let scope = scope_cache.retain(&ForensicScope::from_network_frame(
+        frame.metadata(),
+        &decoded,
+    ))?;
     // Cooked protocol fields are usable only when their hardware layout is understood
     let Some(FrameField::EtherType(protocol)) = decoded.field() else {
         return Ok((
