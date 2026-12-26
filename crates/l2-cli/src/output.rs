@@ -35,8 +35,9 @@ impl<W> BoundedWriter<W> {
 }
 
 impl<W: Write> Write for BoundedWriter<W> {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let remaining = self.limit.saturating_sub(self.written());
+        let remaining = self.limit - self.written();
         if bytes.len() > remaining {
             return Err(io::Error::other(format!(
                 "{} output exceeds {} bytes",
@@ -49,10 +50,8 @@ impl<W: Write> Write for BoundedWriter<W> {
                 "output writer reported more bytes than supplied",
             ));
         }
-        self.written = self
-            .written
-            .checked_add(count)
-            .ok_or_else(|| io::Error::other("output byte count overflow"))?;
+        // A successful write consumes at most the remaining budget, even on a short write
+        self.written += count;
         Ok(count)
     }
 

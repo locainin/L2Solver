@@ -6,6 +6,7 @@ use crate::{
 };
 use l2_capture::VlanAuxData;
 use l2_codecs::{LldpFrame, StpFrame};
+pub use l2_core::format_mac as mac;
 use l2_core::{EthernetFrame, VlanTag, VlanTags};
 use l2_discovery::{Fingerprint, IdentityRole, NetworkAddress, Protocol, ProtocolIdentity};
 use std::collections::{HashMap, HashSet};
@@ -98,10 +99,6 @@ fn reserve(
     }
     *count += 1;
     true
-}
-
-pub fn mac(address: [u8; 6]) -> String {
-    l2_core::format_mac(address)
 }
 
 pub fn ethernet(

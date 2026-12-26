@@ -6,8 +6,9 @@ use super::{
 use crate::{ResourceLimitStatus, inventory};
 use l2_core::EthernetFrame;
 use l2_discovery::{IpPacket, NetworkAddress};
+use std::hash::{Hash, Hasher};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct CommunicationKey {
     scope: ScopeKey,
     source: NetworkAddress,
@@ -17,6 +18,31 @@ pub(super) struct CommunicationKey {
     protocol: u8,
     ports: Option<(u16, u16)>,
     fragmented: bool,
+}
+
+impl Hash for CommunicationKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // The address family fixes the IP width, and both MACs are always six bytes
+        // Avoid four array length prefixes while retaining the map's randomized hasher
+        self.scope.hash(state);
+        for address in [self.source, self.destination] {
+            match address {
+                NetworkAddress::Ipv4(bytes) => {
+                    state.write_u8(4);
+                    state.write(&bytes);
+                }
+                NetworkAddress::Ipv6(bytes) => {
+                    state.write_u8(6);
+                    state.write(&bytes);
+                }
+            }
+        }
+        state.write(&self.source_mac);
+        state.write(&self.destination_mac);
+        self.protocol.hash(state);
+        self.ports.hash(state);
+        self.fragmented.hash(state);
+    }
 }
 
 impl ForensicTracker {

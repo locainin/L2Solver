@@ -23,6 +23,26 @@ fn repeated_rows_keep_key_order_and_first_packet_at_capacity() -> TestResult {
 }
 
 #[test]
+fn repeated_rows_keep_distinct_addresses_and_scopes() -> TestResult {
+    let base = traffic(SECOND_MAC, ADDRESS);
+    let mut ipv6 = vec![0x60, 0, 0, 0, 0, 0, 59, 64];
+    ipv6.extend_from_slice(&[0; 32]);
+    let rows = [
+        base.clone(),
+        traffic(FIRST_MAC, ADDRESS),
+        tagged(&base, 2)?,
+        tagged(&base, 3)?,
+        traffic(SECOND_MAC, [192, 0, 2, 2]),
+        ethernet(CLIENT_MAC, SECOND_MAC, 0x86dd, &ipv6),
+    ];
+    let report = assess_frames(rows.iter().chain(rows.iter().rev()).cloned())?;
+    let communications = &report.forensics.communications;
+    assert_eq!(communications.len(), rows.len());
+    assert!(communications.iter().all(|entry| entry.frames == 2));
+    Ok(())
+}
+
+#[test]
 fn ordinary_traffic_vlan_scopes_and_unparsed_ip() -> TestResult {
     let pkt = cap(traffic(SECOND_MAC, ADDRESS), 0)?;
     let rep = assess([pkt.clone(), pkt])?;
