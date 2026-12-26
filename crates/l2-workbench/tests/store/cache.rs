@@ -93,6 +93,32 @@ fn alternating_directions_reuse_distinct_contexts() -> TestResult {
 }
 
 #[test]
+fn verification_checks_both_new_and_cached_flow_ids() -> TestResult {
+    for change in [
+        "UPDATE flows SET a=zeroblob(4) WHERE ap=40000 OR bp=40000",
+        "UPDATE packets SET flow=(SELECT flow FROM packets WHERE number=1) WHERE number=2",
+    ] {
+        let (tmp, mut store) = temp_store()?;
+        ingest_frames(
+            &mut store,
+            "pairs",
+            &[
+                frames::tcp(false, 1, 2, b"")?,
+                frames::tcp_ports(false, (40001, 9000), 1, 2, b"")?,
+            ],
+        )?;
+        let conn = open_db(tmp.path())?;
+        assert_eq!(conn.execute(change, [])?, 1);
+        let error = store
+            .verify_sources()
+            .err()
+            .ok_or("accepted the wrong flow")?;
+        assert!(error.to_string().contains("indexed flow disagrees"));
+    }
+    Ok(())
+}
+
+#[test]
 fn evicted_flow_keeps_its_original_id() -> TestResult {
     let (_tmp, mut store) = temp_store()?;
     // Exceed the flow cache, then alternate between an evicted row and a new one

@@ -14,63 +14,37 @@ use std::{
     io::{self, BufReader},
 };
 
-struct CachedFlow {
-    source: i64,
-    scope: i64,
-    protocol: u8,
-    a: Vec<u8>,
-    ap: u16,
-    b: Vec<u8>,
-    bp: u16,
-}
-
+// Keep the bounded lookups for one replay together across all retained sources
 #[derive(Default)]
-struct FlowCache {
-    entries: HashMap<i64, CachedFlow>,
+struct ReplayCaches {
+    scopes: scopes::Cache,
+    contexts: packets::ContextCache,
+    flows: HashMap<i64, flows::FlowKey>,
 }
 
-impl FlowCache {
-    fn matches(
+impl ReplayCaches {
+    fn matches_flow(
         &mut self,
         connection: &Connection,
-        flow_id: i64,
-        source: i64,
-        transport: &flows::Transport<'_>,
+        id: i64,
+        key: flows::FlowKey,
     ) -> Result<bool> {
-        if !self.entries.contains_key(&flow_id) {
-            let fetched = connection
-                .prepare_cached("SELECT source,scope,protocol,a,ap,b,bp FROM flows WHERE id=?1")?
-                .query_row([flow_id], |row| {
-                    Ok(CachedFlow {
-                        source: row.get(0)?,
-                        scope: row.get(1)?,
-                        protocol: row.get(2)?,
-                        a: row.get(3)?,
-                        ap: row.get(4)?,
-                        b: row.get(5)?,
-                        bp: row.get(6)?,
-                    })
-                })
-                .optional()?;
-            let Some(entry) = fetched else {
-                return Ok(false);
-            };
-            if self.entries.len() == flows::CACHE_ENTRIES {
-                self.entries.clear();
-            }
-            self.entries.insert(flow_id, entry);
+        if let Some(cached) = self.flows.get(&id) {
+            return Ok(*cached == key);
         }
-        let Some(entry) = self.entries.get(&flow_id) else {
-            return Ok(false);
-        };
-        let [(a_addr, a_port), (b_addr, b_port)] = transport.ordered_addresses();
-        Ok(entry.source == source
-            && entry.scope == transport.scope
-            && entry.protocol == transport.protocol
-            && entry.a.as_slice() == flows::address_slice(&a_addr)
-            && entry.ap == a_port
-            && entry.b.as_slice() == flows::address_slice(&b_addr)
-            && entry.bp == b_port)
+        // Only retain the reconstructed key after checking every stored field in place
+        let matches = connection
+            .prepare_cached("SELECT source,scope,protocol,a,ap,b,bp FROM flows WHERE id=?1")?
+            .query_row([id], |row| key.matches_row(row))
+            .optional()?
+            .unwrap_or(false);
+        if matches {
+            if self.flows.len() == flows::CACHE_ENTRIES {
+                self.flows.clear();
+            }
+            self.flows.insert(id, key);
+        }
+        Ok(matches)
     }
 }
 
@@ -79,19 +53,8 @@ pub(super) fn contents(store: &Store) -> Result<()> {
     let mut expected = Connection::open(temporary.path())?;
     schema::create_verify_scratch(&expected)?;
     let transaction = expected.transaction()?;
-    let mut scope_cache = scopes::Cache::default();
-    let mut context_cache = packets::ContextCache::default();
-    let mut flow_cache = FlowCache::default();
-    store.visit_sources(|source| {
-        verify_source(
-            store,
-            &source,
-            &transaction,
-            &mut scope_cache,
-            &mut context_cache,
-            &mut flow_cache,
-        )
-    })?;
+    let mut caches = ReplayCaches::default();
+    store.visit_sources(|source| verify_source(store, &source, &transaction, &mut caches))?;
     transaction.commit()?;
     verify_flow_inventory(store)?;
     store.connection.execute(
@@ -145,14 +108,12 @@ fn verify_source(
     store: &Store,
     source: &super::Source,
     expected: &Connection,
-    scope_cache: &mut scopes::Cache,
-    context_cache: &mut packets::ContextCache,
-    flow_cache: &mut FlowCache,
+    caches: &mut ReplayCaches,
 ) -> Result<()> {
-    let source_number: i64 = store.connection.query_row(
-        "SELECT id FROM sources WHERE sha256=?1",
+    let (source_number, stored_unsupported): (i64, u64) = store.connection.query_row(
+        "SELECT id,unsupported FROM sources WHERE sha256=?1",
         [&source.source_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let file = packets::source_file(&store.sources.path(), &source.source_id)?;
     if file.metadata()?.len() != source.bytes {
@@ -166,6 +127,7 @@ fn verify_source(
     let mut hash = Sha256::new();
     let mut bytes = 0;
     let mut count = 0_u64;
+    let mut unsupported = 0_u64;
     let mut sink = io::sink();
     let collection_summary = {
         let reader = CopyReader {
@@ -183,20 +145,18 @@ fn verify_source(
             let number = u32::try_from(count)?;
             let locator = packets::locator_columns(&frame)?;
             let (transport, facts) =
-                ingest::decode_packet(&frame, locator.0, expected, scope_cache)?;
+                ingest::decode_packet(&frame, locator.0, expected, &mut caches.scopes)?;
             let row = packet_rows
                 .next()?
                 .ok_or_else(|| invalid("indexed packet missing"))?;
             let digest = verify_packet_row(
                 store,
                 row,
-                source_number,
-                number,
+                (source_number, number),
                 locator,
                 &frame,
                 transport.as_ref(),
-                context_cache,
-                flow_cache,
+                caches,
             )?;
             fact_writer.observe_packet(source_number, number, &frame, locator.0, &digest, facts)?;
             if let Some(transport) = transport {
@@ -207,6 +167,9 @@ fn verify_source(
                     number,
                     &transport,
                 )?;
+            } else {
+                // The row check above already established that the stored flow is NULL
+                unsupported += 1;
             }
         }
         capture.collection_summary()
@@ -214,8 +177,6 @@ fn verify_source(
     if packet_rows.next()?.is_some() {
         return Err(invalid("indexed source record count disagrees"));
     }
-    drop(packet_rows);
-    drop(packet_statement);
     if count != source.packets
         || bytes != source.bytes
         || EvidenceSourceId::from_bytes(hash.finalize().into()).to_string() != source.source_id
@@ -225,62 +186,38 @@ fn verify_source(
             "retained source identity, record count, or collection summary changed",
         ));
     }
-    verify_packet_inventory(store, source_number, count)?;
-    Ok(())
-}
-
-fn verify_packet_inventory(store: &Store, source: i64, expected: u64) -> Result<()> {
-    let (indexed, unsupported): (u64, u64) = store.connection.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(flow IS NULL),0) FROM packets WHERE source=?1",
-        [source],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if indexed != expected {
-        return Err(invalid("indexed source record count disagrees"));
-    }
-    let stored: u64 = store.connection.query_row(
-        "SELECT unsupported FROM sources WHERE id=?1",
-        [source],
-        |row| row.get(0),
-    )?;
-    if unsupported != stored {
+    if unsupported != stored_unsupported {
         return Err(invalid("indexed unsupported packet count disagrees"));
     }
     Ok(())
 }
 
 fn verify_flow_inventory(store: &Store) -> Result<()> {
-    let orphaned: u64 = store.connection.query_row(
-        "SELECT COUNT(*) FROM flows f WHERE NOT EXISTS(SELECT 1 FROM packets p WHERE p.flow=f.id)",
+    let orphaned: bool = store.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows f WHERE NOT EXISTS(SELECT 1 FROM packets p WHERE p.flow=f.id))",
         [],
         |row| row.get(0),
     )?;
-    if orphaned != 0 {
+    if orphaned {
         return Err(invalid("indexed flow has no supported packet"));
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming packet verification borrows row, caches, and decoded metadata without allocating a wrapper"
-)]
 fn verify_packet_row(
     store: &Store,
     row: &Row<'_>,
-    source: i64,
-    number: u32,
+    (source, number): (i64, u32),
     (offset, framing, format): (u64, u64, u32),
     frame: &CapturedFrame,
     transport: Option<&flows::Transport<'_>>,
-    context_cache: &mut packets::ContextCache,
-    flow_cache: &mut FlowCache,
+    caches: &mut ReplayCaches,
 ) -> Result<[u8; 32]> {
     if row.get::<_, u32>(0)? != number {
         return Err(invalid("indexed packet missing"));
     }
     let context_id: i64 = row.get(7)?;
-    let context = context_cache.get(&store.connection, context_id)?;
+    let context = caches.contexts.get(&store.connection, context_id)?;
     let digest: [u8; 32] = Sha256::digest(frame.bytes()).into();
     // Both blobs stay valid until the next row, so compare them in place
     let ticks = row.get_ref(4)?.as_blob_or_null()?;
@@ -306,7 +243,7 @@ fn verify_packet_row(
         return Err(invalid("indexed transport support disagrees"));
     }
     if let (Some(transport), Some(flow)) = (transport, flow) {
-        let matches = flow_cache.matches(&store.connection, flow, source, transport)?;
+        let matches = caches.matches_flow(&store.connection, flow, transport.flow_key(source))?;
         if !matches
             || row.get::<_, usize>(9)? != transport.payload.len()
             || row.get::<_, u8>(10)? != transport.direction()

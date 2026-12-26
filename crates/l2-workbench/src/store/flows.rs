@@ -34,20 +34,33 @@ impl Transport<'_> {
         )
     }
 
-    pub(super) fn ordered_addresses(&self) -> [(NetworkAddress, u16); 2] {
-        let first = (address_slice(&self.source), self.ports.0);
-        let second = (address_slice(&self.destination), self.ports.1);
-        if first <= second {
-            [
-                (self.source, self.ports.0),
-                (self.destination, self.ports.1),
-            ]
+    pub(super) fn flow_key(&self, source: i64) -> FlowKey {
+        let (a, ap, b, bp) = if self.direction() == 0 {
+            (self.source, self.ports.0, self.destination, self.ports.1)
         } else {
-            [
-                (self.destination, self.ports.1),
-                (self.source, self.ports.0),
-            ]
+            (self.destination, self.ports.1, self.source, self.ports.0)
+        };
+        FlowKey {
+            source,
+            scope: self.scope,
+            protocol: self.protocol,
+            a,
+            ap,
+            b,
+            bp,
         }
+    }
+}
+
+impl FlowKey {
+    pub(super) fn matches_row(&self, row: &Row<'_>) -> rusqlite::Result<bool> {
+        Ok(row.get::<_, i64>(0)? == self.source
+            && row.get::<_, i64>(1)? == self.scope
+            && row.get::<_, u8>(2)? == self.protocol
+            && row.get_ref(3)?.as_blob()? == address_slice(&self.a)
+            && row.get::<_, u16>(4)? == self.ap
+            && row.get_ref(5)?.as_blob()? == address_slice(&self.b)
+            && row.get::<_, u16>(6)? == self.bp)
     }
 }
 
@@ -72,16 +85,7 @@ pub(super) fn retain(
     source: i64,
     transport: &Transport<'_>,
 ) -> Result<i64> {
-    let [(a_addr, a_port), (b_addr, b_port)] = transport.ordered_addresses();
-    let key = FlowKey {
-        source,
-        scope: transport.scope,
-        protocol: transport.protocol,
-        a: a_addr,
-        ap: a_port,
-        b: b_addr,
-        bp: b_port,
-    };
+    let key = transport.flow_key(source);
     if let Some(id) = cache.get(&key) {
         return Ok(*id);
     }
