@@ -36,7 +36,7 @@ pub(super) fn assert_session_relative_recovery(
     case: &Case,
     plaintext: &[u8],
     episode_nodes: &[u64],
-) -> TestResult<()> {
+) -> TestResult<u64> {
     assert_ne!(
         load_relational_reports(case).len(),
         0,
@@ -80,7 +80,7 @@ pub(super) fn assert_session_relative_recovery(
     assert_deferred_fallback_work_is_visible(&report)?;
     assert_relational_schema_handoff(case, report_node_id, &report, plaintext)?;
     assert_decoded_frames_feed_record_parser(case);
-    Ok(())
+    Ok(output_node_id)
 }
 
 pub(super) fn assert_deferred_fallback_work_is_visible(report: &Value) -> TestResult<()> {
@@ -238,7 +238,7 @@ pub(super) fn session_relative_session_wire(
     Ok(wire)
 }
 
-pub(super) fn select_session_relative_report(
+fn select_session_relative_report(
     case: &Case,
     expected_output: &[u8],
 ) -> Option<(u64, Value, u64)> {

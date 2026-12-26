@@ -3,7 +3,7 @@ use super::{
     RecoveryOmission, RecoveryPlan, execute, normal_policy, recover_case, recover_case_with_job,
     test_support::{
         add_edge, capture, decode_json_node, fill_case_edges_to_quota as fill_edges_quota,
-        fill_case_nodes_to_quota, tcp_coverage,
+        fill_case_nodes_to_quota, run_pair, tcp_coverage,
     },
 };
 use crate::arguments::RecoveryProfile;
@@ -43,9 +43,7 @@ use session_relative_assertions::{
 };
 pub(super) use session_relative_fixture::build_session_relative_fixture;
 pub use session_relative_fixture::build_session_relative_fixture_named;
-use session_relative_fixture::{
-    assert_session_relative_recovery, relational_output_sources, select_session_relative_report,
-};
+use session_relative_fixture::{assert_session_relative_recovery, relational_output_sources};
 
 use raw_directional_tests::load_relational_reports;
 

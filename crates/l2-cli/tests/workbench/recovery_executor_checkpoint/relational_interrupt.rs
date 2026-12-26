@@ -1,6 +1,6 @@
 use super::test_support::{
     MIB, TestResult, active_generation, assert_same_outcome_summary, checkpoint_limits,
-    discovery_plan, execute_profile, open_cache_with_budget, stage_key,
+    discovery_plan, execute_profile, open_cache_with_budget, run_pair, run_together, stage_key,
 };
 use super::*;
 use crate::arguments::RecoveryOptions;
@@ -13,14 +13,10 @@ use l2_workbench::job::{
     cache::{Cache, ExecutionGeneration, StageKey},
 };
 use serde_json::{Value, json};
-use std::{
-    fs,
-    os::unix::process::ExitStatusExt,
-    path::Path,
-    process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::Path, process::Command};
+
+#[path = "relational_interrupt/child.rs"]
+mod child;
 
 const CHILD_ROOT: &str = "L2_TEST_RELATIONAL_RESUME_CRASH_ROOT";
 const CHILD_INTERRUPT: &str = "L2_TEST_RELATIONAL_RESUME_INTERRUPT";
@@ -28,16 +24,6 @@ const CHILD_TEST: &str = "workbench::recovery_executor::checkpoint_tests::relati
 const AGGREGATE_MEMORY: u64 = 512 * MIB;
 const WORKER_MEMORY: u64 = 128 * MIB;
 const WORK_POLICY_MEMORY: u64 = 64 * MIB;
-
-struct OwnedChild(Child);
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interruption {
@@ -149,39 +135,57 @@ fn run_resumed(
     })
 }
 
-struct ReferenceRun {
+struct Fixture {
     initial: Case,
-    uninterrupted: Case,
-    expected: RecoveryExecutionOutcome,
-    work: Value,
+    plaintext: Vec<u8>,
     options: RecoveryOptions,
     key: StageKey,
 }
 
+impl Fixture {
+    fn new() -> TestResult<Self> {
+        let (initial, plaintext) = build_fixture_case()?;
+        Ok(Self {
+            initial,
+            plaintext,
+            options: options(),
+            key: relational_stage_key()?,
+        })
+    }
+}
+
+struct ReferenceRun {
+    // Both signal paths compare against the same validated, immutable bytes
+    json: Vec<u8>,
+    expected: RecoveryExecutionOutcome,
+    work: Value,
+}
+
 impl ReferenceRun {
-    fn build(label: &str) -> TestResult<Self> {
-        let (options, key, (initial, plaintext)) =
-            (options(), relational_stage_key()?, build_fixture_case()?);
-        let mut uninterrupted = initial.try_clone()?;
+    fn build(fixture: &Fixture, label: &str) -> TestResult<Self> {
+        let mut uninterrupted = fixture.initial.try_clone()?;
         let mem = MemoryBudget::new(AGGREGATE_MEMORY);
         let worker = admit_case(&mut uninterrupted, &mem)?;
-        let scope = Job::with_memory_budget(label, worker.budget()).work_scope(key.as_str())?;
+        let scope =
+            Job::with_memory_budget(label, worker.budget()).work_scope(fixture.key.as_str())?;
         let expected = recover_bounded(
             &mut uninterrupted,
-            options.profile,
+            fixture.options.profile,
             Some(&scope),
             Some(worker.budget()),
             None,
         )?;
-        assert!(uninterrupted.blobs().iter().any(|b| b.bytes == plaintext));
+        assert!(
+            uninterrupted
+                .blobs()
+                .iter()
+                .any(|b| b.bytes == fixture.plaintext)
+        );
         let work = work_json(&scope)?;
         Ok(Self {
-            initial,
-            uninterrupted,
+            json: uninterrupted.to_json()?,
             expected,
             work,
-            options,
-            key,
         })
     }
 
@@ -191,7 +195,7 @@ impl ReferenceRun {
         attempt: &Attempt,
         kind: CacheFallbackKind,
     ) -> TestResult {
-        assert_eq!(case.to_json()?, self.uninterrupted.to_json()?);
+        assert_eq!(case.to_json()?, self.json);
         assert_eq!(work_json(&attempt.scope)?, self.work);
         assert!(
             attempt
@@ -205,17 +209,22 @@ impl ReferenceRun {
         Ok(())
     }
 
-    fn exercise_overflow(&self, part: TestCheckpointPart, strict: bool) -> TestResult {
+    fn exercise_overflow(
+        &self,
+        fixture: &Fixture,
+        part: TestCheckpointPart,
+        strict: bool,
+    ) -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let mut actual_case = self.initial.try_clone()?;
+        let mut actual_case = fixture.initial.try_clone()?;
         let prefix = actual_case.checkpoint_prefix()?;
         let mem = MemoryBudget::new(AGGREGATE_MEMORY);
-        let cache = open_cache_with_budget(tmp.path(), self.options.cache_max_bytes, &mem)?;
-        let mut opts = self.options.clone();
+        let cache = open_cache_with_budget(tmp.path(), fixture.options.cache_max_bytes, &mem)?;
+        let mut opts = fixture.options.clone();
         opts.strict_cache = strict;
         let attempt = run_resumed(
             &cache,
-            &self.key,
+            &fixture.key,
             &opts,
             &mem,
             &mut actual_case,
@@ -242,7 +251,7 @@ impl ReferenceRun {
             assert_same_outcome_summary(actual, &self.expected);
             self.assert_fallback_ok(&actual_case, &attempt, CacheFallbackKind::CommitFailed)?;
         }
-        assert_eq!(active_generation(&cache, &self.key, &opts)?, prior);
+        assert_eq!(active_generation(&cache, &fixture.key, &opts)?, prior);
         Ok(())
     }
 }
@@ -299,22 +308,56 @@ fn relational_child_guard() -> TestResult {
     Ok(())
 }
 
+// Each signal has an independent on-disk checkpoint and aggregate memory budget
+struct Interrupted {
+    cache: Cache,
+    mem: MemoryBudget,
+    committed: u64,
+    _root: tempfile::TempDir,
+}
+
+impl Interrupted {
+    fn prepare(fixture: &Fixture, interruption: Interruption) -> TestResult<Self> {
+        let root = tempfile::tempdir()?;
+        let committed = child::run_interrupted_child(root.path(), interruption)?;
+        let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+        let cache = open_cache_with_budget(root.path(), fixture.options.cache_max_bytes, &mem)?;
+        Ok(Self {
+            cache,
+            mem,
+            committed,
+            _root: root,
+        })
+    }
+}
+
 #[test]
 fn interrupted_populated_relational_search_resumes_committed_candidates() -> TestResult {
-    let reference = ReferenceRun::build("uninterrupted relational recovery")?;
-    for interruption in [Interruption::Kill, Interruption::Interrupt] {
-        let tmp = tempfile::tempdir()?;
-        let committed = run_interrupted_child(tmp.path(), interruption)?;
-        let mem = MemoryBudget::new(AGGREGATE_MEMORY);
-        let cache = open_cache_with_budget(tmp.path(), reference.options.cache_max_bytes, &mem)?;
-        if interruption == Interruption::Kill {
-            corrupt_inner_cursor(&cache, &reference, &mem)?;
-        }
-        let mut cancelled = reference.initial.try_clone()?;
+    let fixture = Fixture::new()?;
+    let [killed, interrupted] = run_pair([Interruption::Kill, Interruption::Interrupt], |mode| {
+        Interrupted::prepare(&fixture, mode)
+    })?;
+    // Pair the two full runs, then release the fallback state before either resume
+    let reference = {
+        let (reference, (fallback, attempt)) = run_together(
+            || ReferenceRun::build(&fixture, "uninterrupted relational recovery"),
+            || corrupt_inner_cursor(&killed.cache, &fixture, &killed.mem),
+        )?;
+        reference.assert_fallback_ok(&fallback, &attempt, CacheFallbackKind::InvalidEntry)?;
+        reference
+    };
+    run_pair([killed, interrupted], |state| {
+        let Interrupted {
+            cache,
+            mem,
+            committed,
+            _root,
+        } = state;
+        let mut cancelled = fixture.initial.try_clone()?;
         let ca = run_resumed(
             &cache,
-            &reference.key,
-            &reference.options,
+            &fixture.key,
+            &fixture.options,
             &mem,
             &mut cancelled,
             "cancel",
@@ -326,24 +369,22 @@ fn interrupted_populated_relational_search_resumes_committed_candidates() -> Tes
         ));
         assert_eq!(
             (ca.restored, cancelled.to_json()?),
-            (Some(committed), reference.initial.to_json()?)
+            (Some(committed), fixture.initial.to_json()?)
         );
 
-        let mut resumed = reference.initial.try_clone()?;
+        let mut resumed = fixture.initial.try_clone()?;
         let attempt = run_resumed(
             &cache,
-            &reference.key,
-            &reference.options,
+            &fixture.key,
+            &fixture.options,
             &mem,
             &mut resumed,
             "resumed",
             |_| {},
         )?;
         let actual = attempt.result?;
-        assert_eq!(
-            (attempt.restored, resumed.to_json()?),
-            (Some(committed), reference.uninterrupted.to_json()?)
-        );
+        assert_eq!(attempt.restored, Some(committed));
+        assert_eq!(resumed.to_json()?, reference.json);
         assert_same_outcome_summary(&actual, &reference.expected);
         assert_eq!(
             attempt.scope.work_snapshot()?.counter(Counter::CacheHits),
@@ -352,18 +393,22 @@ fn interrupted_populated_relational_search_resumes_committed_candidates() -> Tes
         assert_eq!(work_json(&attempt.scope)?, reference.work);
         let snap = mem.snapshot()?;
         assert!(snap.peak_bytes > 0 && snap.peak_bytes <= AGGREGATE_MEMORY);
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
 #[test]
 fn oversized_inner_checkpoint_preserves_prior_generation_and_respects_cache_mode() -> TestResult {
-    let reference = ReferenceRun::build("uninterrupted overflow reference")?;
-    for part in [TestCheckpointPart::Gate, TestCheckpointPart::Cursor] {
+    let fixture = Fixture::new()?;
+    let reference = ReferenceRun::build(&fixture, "uninterrupted overflow reference")?;
+    let parts = [TestCheckpointPart::Gate, TestCheckpointPart::Cursor];
+    run_pair(parts, |part| {
         for strict in [true, false] {
-            reference.exercise_overflow(part, strict)?;
+            reference.exercise_overflow(&fixture, part, strict)?;
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -402,21 +447,18 @@ fn relational_fixture_respects_its_configured_shared_memory_limit() -> TestResul
 
 #[test]
 fn allocation_failure_during_relational_restore_does_not_restart_optional_cache() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let (mut opts, key, (mut case, _)) =
-        (options(), relational_stage_key()?, build_fixture_case()?);
-    let native = case.to_json()?;
-    run_interrupted_child(tmp.path(), Interruption::Kill)?;
-    opts.strict_cache = false;
-    let mem = MemoryBudget::new(AGGREGATE_MEMORY);
-    let cache = open_cache_with_budget(tmp.path(), opts.cache_max_bytes, &mem)?;
-    let prior = active_generation(&cache, &key, &opts)?;
+    let mut fixture = Fixture::new()?;
+    let native = fixture.initial.to_json()?;
+    let interrupted = Interrupted::prepare(&fixture, Interruption::Kill)?;
+    fixture.options.strict_cache = false;
+    let cache = &interrupted.cache;
+    let prior = active_generation(cache, &fixture.key, &fixture.options)?;
     let attempt = run_resumed(
-        &cache,
-        &key,
-        &opts,
-        &mem,
-        &mut case,
+        cache,
+        &fixture.key,
+        &fixture.options,
+        &interrupted.mem,
+        &mut fixture.initial,
         "restore alloc",
         fail_alloc_during_load,
     )?;
@@ -430,9 +472,12 @@ fn allocation_failure_during_relational_restore_does_not_restart_optional_cache(
             l2_workbench::recovery::RecoveryError::AllocationFailed
         )
     ));
-    assert_eq!(case.to_json()?, native);
+    assert_eq!(fixture.initial.to_json()?, native);
     assert_eq!(attempt.job.snapshot()?.cache_fallbacks.records().len(), 0);
-    assert_eq!(active_generation(&cache, &key, &opts)?, prior);
+    assert_eq!(
+        active_generation(cache, &fixture.key, &fixture.options)?,
+        prior
+    );
     Ok(())
 }
 
@@ -450,85 +495,13 @@ fn caused_by_cursor_size_limit(error: &(dyn Error + 'static)) -> bool {
     false
 }
 
-fn run_interrupted_child(root: &Path, interruption: Interruption) -> TestResult<u64> {
-    let log = fs::File::create(root.join("child.log"))?;
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
-        .env(CHILD_ROOT, root)
-        .env_remove(CHILD_INTERRUPT)
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log));
-    if interruption == Interruption::Interrupt {
-        cmd.env(CHILD_INTERRUPT, "1");
-    }
-    let mut child = OwnedChild(cmd.spawn()?);
-    let ready = root.join("ready");
-    let deadline = Instant::now() + Duration::from_mins(3);
-    while !ready.exists() && Instant::now() < deadline {
-        if child.0.try_wait()?.is_some() {
-            return Err(format!(
-                "child exited early: {}",
-                fs::read_to_string(root.join("child.log"))?
-            )
-            .into());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        ready.exists(),
-        "no populated relational checkpoint committed"
-    );
-    let marker: Value = serde_json::from_slice(&fs::read(&ready)?)?;
-    let f = |k: &str| {
-        marker
-            .get(k)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("missing {k}"))
-    };
-    let committed = f("candidates_examined")?;
-    assert!(committed > 0 && f("work_candidates_examined")? >= committed && f("work_bytes")? > 0);
-    let hb = f("history_storage_bytes")?;
-    assert!(hb <= f("history_ceiling_bytes")? && (f("history_entries")? == 0 || hb > 0));
-    assert!(f("cached_plans")? > 0 && (1..=AGGREGATE_MEMORY).contains(&f("aggregate_peak_bytes")?));
-    interrupt_child(&mut child, interruption, root)?;
-    Ok(committed)
-}
-
-fn interrupt_child(child: &mut OwnedChild, interruption: Interruption, root: &Path) -> TestResult {
-    match interruption {
-        Interruption::Kill => {
-            child.0.kill()?;
-            assert_eq!(child.0.wait()?.signal(), Some(libc::SIGKILL));
-        }
-        Interruption::Interrupt => {
-            let pid = i32::try_from(child.0.id())?;
-            nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGINT,
-            )?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let status = loop {
-                if let Some(s) = child.0.try_wait()? {
-                    break s;
-                }
-                if Instant::now() >= deadline {
-                    return Err("child did not stop after SIGINT".into());
-                }
-                thread::sleep(Duration::from_millis(20));
-            };
-            assert!(
-                status.success(),
-                "child did not cancel: {}",
-                fs::read_to_string(root.join("child.log"))?
-            );
-        }
-    }
-    Ok(())
-}
-
-fn corrupt_inner_cursor(cache: &Cache, reference: &ReferenceRun, mem: &MemoryBudget) -> TestResult {
-    let limits = checkpoint_limits(&reference.options);
-    let mut lease = cache.lease(&reference.key)?;
+fn corrupt_inner_cursor(
+    cache: &Cache,
+    fixture: &Fixture,
+    mem: &MemoryBudget,
+) -> TestResult<(Case, Attempt)> {
+    let limits = checkpoint_limits(&fixture.options);
+    let mut lease = cache.lease(&fixture.key)?;
     let mut active = lease.load_active(limits)?.ok_or("missing cursor")?;
     let (mut generation, snap, meta) = (
         active.generation().clone(),
@@ -550,32 +523,35 @@ fn corrupt_inner_cursor(cache: &Cache, reference: &ReferenceRun, mem: &MemoryBud
     })?;
     drop(lease);
 
-    for strict in [true, false] {
-        let mut native = reference.initial.try_clone()?;
-        let before = native.to_json()?;
-        let mut opts = reference.options.clone();
+    let attempt = |strict: bool| -> TestResult<(Case, Attempt)> {
+        let mut native = fixture.initial.try_clone()?;
+        let mut opts = fixture.options.clone();
         opts.strict_cache = strict;
-        let attempt = run_resumed(
+        let outcome = run_resumed(
             cache,
-            &reference.key,
+            &fixture.key,
             &opts,
             mem,
             &mut native,
             "corrupt",
             |_| {},
         )?;
-        if strict {
-            assert!(attempt.result.is_err() && native.to_json()? == before);
-        } else {
-            attempt.result.as_ref().map_err(|e| format!("{e}"))?;
-            reference.assert_fallback_ok(&native, &attempt, CacheFallbackKind::InvalidEntry)?;
-        }
+        Ok((native, outcome))
+    };
+    {
+        let before = fixture.initial.to_json()?;
+        let (strict, rejected) = attempt(true)?;
+        assert!(rejected.result.is_err() && strict.to_json()? == before);
     }
+    let (fallback, accepted) = attempt(false)?;
+    accepted.result.as_ref().map_err(|e| format!("{e}"))?;
+
+    // Restore the original bytes before the two signal paths resume
     cache
-        .lease(&reference.key)?
+        .lease(&fixture.key)?
         .update_active_executor(&mut generation, &snap, limits, |out| {
             out.write_all(&original)?;
             Ok(&meta)
         })?;
-    Ok(())
+    Ok((fallback, accepted))
 }
