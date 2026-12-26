@@ -257,7 +257,7 @@ mod suite {
         }
     }
 
-    #[path = "directory.rs"]
+    #[path = "directory/mod.rs"]
     mod directory;
 
     #[path = "concurrent_refresh.rs"]
