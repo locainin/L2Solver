@@ -6,6 +6,8 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+import pytest
+
 from benchmarks.cli_build import PROFILES
 from benchmarks.package_release import OBSERVED_BUILD_COMMAND
 
@@ -76,6 +78,7 @@ def create_nextest_stubs(tmp_path):
 def run_gate(tmp_path=None, archive=None, *, stub=False, extra_env=None):
     command = ["bash", str(GATE_SCRIPT)] + ([str(archive)] if archive is not None else [])
     env = dict(os.environ)
+    env.pop("L2_QUALIFICATION_DIR", None)
     if stub:
         commands = create_nextest_stubs(tmp_path)
         env.update({
@@ -129,7 +132,7 @@ def test_release_gate_prebuilds_and_runs_every_exact_parent(tmp_path):
     result = run_gate(tmp_path, archive, stub=True)
     assert result.returncode == 0, result.stderr
     entries = (tmp_path / "calls.log").read_text().splitlines()
-    # 2 parallel pre-builds (--no-run) + 1 passive + 12 active + 1 standalone active
+    # 2 local builds (--no-run) + 1 passive + 12 active + 1 standalone active
     assert len(entries) == len(REQUIRED_PARENTS) + 4
     assert "--no-run" in entries[0] and "--test live_integration" in entries[0]
     assert "--no-run" in entries[1] and "--test cli" in entries[1]
@@ -153,9 +156,35 @@ def test_release_gate_prebuilds_and_runs_every_exact_parent(tmp_path):
     assert Path(active).parent == Path(helper).parent and f"test(={STANDALONE_PARENT})" in args
 
 
-def test_release_gate_stops_when_any_exact_parent_is_missing(tmp_path):
+def test_prebuilt_gate_runs_the_same_parents_without_cargo_builds(tmp_path):
     archive = create_candidate_archive(tmp_path)
-    result = run_gate(tmp_path, archive, stub=True, extra_env={"MISSING_PARENT": REQUIRED_PARENTS[3]})
+    harnesses = tmp_path / "prebuilt tests"
+    harnesses.mkdir()
+    for name in ("live", "cli"):
+        (harnesses / f"{name}.tar.zst").touch()
+    result = run_gate(tmp_path, archive, stub=True, extra_env={"L2_QUALIFICATION_DIR": str(harnesses)})
+    assert result.returncode == 0, result.stderr
+    entries = (tmp_path / "calls.log").read_text().splitlines()
+    parents = [PASSIVE_PARENT, *REQUIRED_PARENTS, STANDALONE_PARENT]
+    for i, (entry, parent) in enumerate(zip(entries, parents, strict=True)):
+        main, active, helper, args = entry.split("|", 3)
+        assert bool(main) == (i < len(parents) - 1) and bool(active) != bool(main)
+        assert Path(helper).name == "l2solver-active-helper"
+        harness = "live" if i == 0 else "cli"
+        assert f"--archive-file {harnesses}/{harness}.tar.zst" in args
+        assert f"test(={parent})" in args and "--no-tests fail --test-threads 1" in args
+        assert "--no-run" not in args and "--package" not in args
+
+
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_release_gate_stops_when_any_exact_parent_is_missing(tmp_path, prebuilt):
+    archive = create_candidate_archive(tmp_path)
+    env = {"MISSING_PARENT": REQUIRED_PARENTS[3]}
+    if prebuilt:
+        env["L2_QUALIFICATION_DIR"] = str(tmp_path)
+    result = run_gate(tmp_path, archive, stub=True, extra_env=env)
     assert result.returncode != 0 and "no tests to run" in result.stderr
-    # 2 pre-builds + 1 passive + 4 active calls up to REQUIRED_PARENTS[3]
-    assert len((tmp_path / "calls.log").read_text().splitlines()) == 7
+    # The missing fourth parent must stop all subsequent calls in both modes
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert len(calls) == (5 if prebuilt else 7)
+    assert f"test(={REQUIRED_PARENTS[3]})" in calls[-1]

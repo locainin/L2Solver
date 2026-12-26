@@ -7,10 +7,13 @@ init_ci_test 'Ubuntu APT updater' 'scripts/ci/update-ubuntu-apt.sh'
 
 # Record the root command without changing the host package database
 stub sudo <<'COMMAND'
-[[ $# == 12 && $1 == apt-get ]]
+[[ $# == 18 && $1 == apt-get ]]
 [[ $2 == -o && $3 == Dir::Etc::sourcelist=sources.list.d/ubuntu.sources ]]
 [[ $4 == -o && $5 == Dir::Etc::sourceparts=/dev/null && $6 == -o && $7 == APT::Get::List-Cleanup=0 ]]
-[[ $8 == -o && $9 == Acquire::Retries=5 && ${10} == -o && ${11} == APT::Update::Error-Mode=any && ${12} == update ]]
+[[ $8 == -o && $9 == Acquire::Retries=5 && ${10} == -o && ${11} == APT::Update::Error-Mode=any ]]
+[[ ${12} == -o && ${13} == Acquire::Languages=none ]]
+[[ ${14} == -o && ${15} == Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false ]]
+[[ ${16} == -o && ${17} == Acquire::IndexTargets::deb::CNF::DefaultEnabled=false && ${18} == update ]]
 : > "$TRACE_DIR/sudo"
 exit "${UPDATE_STATUS:-0}"
 COMMAND

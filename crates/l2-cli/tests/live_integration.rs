@@ -7,18 +7,21 @@ use std::{
     process::Command,
 };
 
-fn main_binary() -> PathBuf {
-    std::env::var_os("L2_TEST_MAIN_BINARY").map_or_else(
+fn cargo_binary() -> PathBuf {
+    // Nextest remaps the binary when the archive runs on another runner
+    std::env::var_os("CARGO_BIN_EXE_l2solver").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_l2solver")),
         PathBuf::from,
     )
 }
 
+fn main_binary() -> PathBuf {
+    std::env::var_os("L2_TEST_MAIN_BINARY").map_or_else(cargo_binary, PathBuf::from)
+}
+
 #[test]
 fn sorts_interfaces_and_rejects_unknown() -> Result<(), Box<dyn Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .arg("interfaces")
-        .output()?;
+    let output = Command::new(cargo_binary()).arg("interfaces").output()?;
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout)?;
     let mut lines = text.lines();
@@ -40,17 +43,17 @@ fn sorts_interfaces_and_rejects_unknown() -> Result<(), Box<dyn Error>> {
     for row in rows {
         assert_eq!(row.split('\t').count(), 6);
     }
-    let missing = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+    let missing = Command::new(cargo_binary())
         .args(["listen", "l2solver-interface-that-does-not-exist", "1"])
         .output()?;
     assert!(!missing.status.success());
     assert!(String::from_utf8(missing.stderr)?.contains("unknown capture interface"));
-    let missing_wifi = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+    let missing_wifi = Command::new(cargo_binary())
         .args(["wifi-listen", "l2solver-interface-that-does-not-exist", "1"])
         .output()?;
     assert!(!missing_wifi.status.success());
     assert!(String::from_utf8(missing_wifi.stderr)?.contains("unknown capture interface"));
-    let missing_survey = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+    let missing_survey = Command::new(cargo_binary())
         .args([
             "survey",
             "--interface",
@@ -61,7 +64,7 @@ fn sorts_interfaces_and_rejects_unknown() -> Result<(), Box<dyn Error>> {
         .output()?;
     assert_eq!(missing_survey.status.code(), Some(1));
     assert!(String::from_utf8(missing_survey.stderr)?.contains("unknown capture interface"));
-    let missing_record = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+    let missing_record = Command::new(cargo_binary())
         .args([
             "record",
             "l2solver-interface-that-does-not-exist",
@@ -80,9 +83,7 @@ fn interface_list_excludes_unbound_any() -> Result<(), Box<dyn Error>> {
     if std::path::Path::new("/sys/class/net/any").exists() {
         return Ok(());
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .arg("interfaces")
-        .output()?;
+    let output = Command::new(cargo_binary()).arg("interfaces").output()?;
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout)?;
     assert!(
@@ -159,7 +160,7 @@ fn verify_saved_recording(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn verify_recording_json_replay(path: &Path) -> Result<(), Box<dyn Error>> {
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+    let output = Command::new(cargo_binary())
         .arg("json")
         .arg(path)
         .output()?;
@@ -195,7 +196,7 @@ fn internal_lab_cannot_pid_isolation() -> Result<(), Box<dyn Error>> {
     let output = Command::new("bash")
         .env("L2SOLVER_LAB_INNER", "1")
         .arg(script)
-        .arg(env!("CARGO_BIN_EXE_l2solver"))
+        .arg(cargo_binary())
         .arg(std::env::temp_dir())
         .output()?;
     assert_eq!(output.status.code(), Some(1));

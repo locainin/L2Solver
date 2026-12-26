@@ -311,13 +311,19 @@ def _release_metadata():
 
 def _build_candidate(target):
     artifacts = {}
-    # A fresh target avoids certifying an unrelated cached executable
+    # CI may restore dependency intermediates, but every executable has a private destination
+    build_dir = os.environ.get("L2_CI_RELEASE_DEPS") if os.environ.get("GITHUB_REF_TYPE") != "tag" else None
     with subprocess.Popen(OBSERVED_BUILD_COMMAND, cwd=ROOT, stdout=subprocess.PIPE, text=True,
                           env={**os.environ, "CARGO_TARGET_DIR": str(target),
-                               "CARGO_BUILD_BUILD_DIR": str(target)}) as process:
+                               "CARGO_BUILD_BUILD_DIR": build_dir or str(target)}) as process:
         for line in process.stdout:
             message = json.loads(line)
-            if message.get("reason") != "compiler-artifact" or not message.get("executable"):
+            if message.get("reason") != "compiler-artifact":
+                continue
+            # The dependency cache must never supply a project library or executable
+            if message["fresh"] and message["package_id"].startswith("path+"):
+                raise ValueError("Cargo reused a cached workspace artifact")
+            if not message.get("executable"):
                 continue
             name = message["target"]["name"]
             if name not in EXECUTABLES:

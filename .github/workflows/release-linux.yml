@@ -18,7 +18,8 @@ permissions:
 
 concurrency:
   group: linux-release-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer revision of the same PR runs the complete suite again
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,7 +66,7 @@ jobs:
 
   tests:
     name: Rust tests, shard ${{ matrix.shard }} of 8
-    needs: prepare_tests
+    needs: [prepare_tests, prepare_qualification]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -83,6 +84,8 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/prepare-test-runner
+        with:
+          suite: ${{ matrix.shard == 8 && 'active' || 'tests' }}
 
       - name: Install pinned Nextest
         run: bash scripts/ci/install-cargo-tool.sh nextest
@@ -94,17 +97,35 @@ jobs:
           key: nextest-${{ runner.os }}-${{ github.run_id }}
           fail-on-cache-miss: true
 
+      - name: Restore the CLI test helper
+        if: matrix.shard == 8
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/qualification/
+          key: qualification-${{ runner.os }}-${{ github.run_id }}-${{ github.sha }}
+          fail-on-cache-miss: true
+
       # Tests contain paths embedded at build time, so recreate target in the checkout
-      # Child-scope tests need a neutral parent; their own limits and rejection cases remain enforced
+      # A neutral parent lets child scopes enforce their own limits and rejection cases
       - name: Run workspace tests with Nextest
-        run: >-
-          systemd-run --user --scope --quiet
-          --property=TasksMax=infinity --property=MemoryMax=infinity
-          --property=MemoryHigh=infinity --property=MemorySwapMax=infinity --
-          cargo nextest run --archive-file "$RUNNER_TEMP/l2solver-tests.tar.zst"
-          --extract-to "$GITHUB_WORKSPACE" --profile ci
-          --partition hash:${{ matrix.shard }}/8 --test-threads 2 --no-tests fail
-          --no-fail-fast --status-level slow --final-status-level slow
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # Keep the helper build and namespace tests together, away from long recovery cases
+          active='package(/^l2-active(-|$)/)'
+          if [[ "$SHARD" == 8 ]]; then
+            export L2_TEST_ACTIVE_HELPER="$RUNNER_TEMP/qualification/l2solver-active-helper"
+            test -x "$L2_TEST_ACTIVE_HELPER"
+            selection=(-E "$active" --test-threads 2)
+          else
+            selection=(-E "not $active" --partition "hash:$SHARD/7" --test-threads 3)
+          fi
+          systemd-run --user --scope --quiet \
+            --property=TasksMax=infinity --property=MemoryMax=infinity \
+            --property=MemoryHigh=infinity --property=MemorySwapMax=infinity -- \
+            cargo nextest run --archive-file "$RUNNER_TEMP/l2solver-tests.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" --profile ci "${selection[@]}" \
+            --no-tests fail --no-fail-fast --status-level slow --final-status-level slow
 
       - name: Upload test results
         if: always()
@@ -115,14 +136,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # Benchmark discovery builds its own test target without using release binaries
   python:
     name: Python regressions
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      # Match the nonincremental build used before the suite moved jobs
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Check out the requested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -134,19 +155,36 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
 
-      - uses: ./.github/actions/cache-rust-build
-        with:
-          role: python
-
       - uses: ./.github/actions/prepare-test-runner
+        with:
+          suite: python
 
-      - name: Check Rust benchmark discovery
-        run: cargo test --locked -p xtask --test xtask offline::benchmark_discovery -- --ignored
+      # Reuse the integration tests' CLI for both Python smoke tests. Workbench uses jemalloc
+      - name: Check CLI without the recovery workbench
+        run: >-
+          cargo test --locked -p l2-cli --no-default-features
+          --features playbook,daemon --bin l2solver
+          --test cli_integration --test playbook_integration
 
       - name: Run Python benchmark regressions
-        run: >-
-          /usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/lab/linux
-          -p subtests --junitxml="$RUNNER_TEMP/python-regressions.xml"
+        # Preserve the independent Python results if a CLI regression fails
+        if: ${{ !cancelled() }}
+        env:
+          L2SOLVER_BENCH_BINARY: ${{ github.workspace }}/target/debug/l2solver
+        run: |
+          command -v heaptrack
+          command -v heaptrack_print
+          /usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/lab/linux \
+            -p subtests --junitxml="$RUNNER_TEMP/python-regressions.xml"
+
+      # Reuse the lean CLI dependencies after Python has finished with its binary
+      - name: Check reporting and lean build profiles
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p l2-cli --no-default-features --test cli_integration
+          cargo build --locked -p l2-helper --bin l2-capture-helper
+          # The namespace case runs separately in the test shards and package checks
+          cargo test --locked -p l2-cli --no-default-features --features live --test cli_integration --test live_integration -- --skip live_namespace
 
       - name: Upload Python test results
         if: always()
@@ -175,12 +213,15 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
           rustup default 1.99.1
-          bash scripts/ci/update-ubuntu-apt.sh
-          sudo apt-get install -y --no-install-recommends xz-utils
+          if ! command -v xz >/dev/null; then
+            bash scripts/ci/update-ubuntu-apt.sh
+            sudo apt-get install -y --no-install-recommends xz-utils
+          fi
 
       - name: Test CI installers
         run: |
           bash tests/scripts/ci_update_ubuntu_apt.sh
+          bash tests/scripts/ci_install_apt_packages.sh
           bash tests/scripts/ci_install_bubblewrap.sh
           bash tests/scripts/ci_install_tshark.sh
 
@@ -201,19 +242,6 @@ jobs:
           cargo test --locked -p l2-workbench --no-default-features
           --lib --test workbench artifact::
 
-      - name: Check reporting and lean build profiles
-        run: |
-          cargo test --locked -p l2-cli --no-default-features --test cli_integration
-          cargo build --locked -p l2-helper --bin l2-capture-helper
-          # live_namespace requires the AppArmor userns profile from prepare-test-runner and runs in tests and package
-          cargo test --locked -p l2-cli --no-default-features --features live --test cli_integration --test live_integration -- --skip live_namespace
-
-      - name: Check CLI without the recovery workbench
-        run: >-
-          cargo test --locked -p l2-cli --no-default-features
-          --features playbook,daemon --bin l2solver
-          --test cli_integration --test playbook_integration
-
       - name: Run documentation tests
         env:
           RUSTDOCFLAGS: -D warnings
@@ -223,6 +251,11 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps --locked
+
+      # Reuse the all-features build without delaying the Nextest shards
+      - name: Check Rust benchmark discovery
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p xtask --test xtask offline::benchmark_discovery -- --ignored
 
   compatibility:
     name: Rust ${{ matrix.toolchain }} compatibility
@@ -287,6 +320,10 @@ jobs:
     name: Excluded fuzz workspace regressions
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # This separate workspace builds its own dependencies. Keep test assertions enabled
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Check out the requested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -306,6 +343,56 @@ jobs:
       - name: Run excluded-workspace regression tests
         run: cargo test --manifest-path fuzz/Cargo.toml --tests --locked
 
+  # Compile test harnesses while the package job builds the fresh release
+  prepare_qualification:
+    name: Build the Linux qualification tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: target/qualification
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install the qualified compiler
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+
+      - uses: ./.github/actions/cache-rust-build
+        with:
+          role: package-tests
+          workspace: ". -> target/qualification"
+
+      - name: Install pinned Nextest
+        run: bash scripts/ci/install-cargo-tool.sh nextest
+
+      # Keep the feature selections separate from each other and the all-features archive
+      - name: Archive the qualification tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/qualification"
+          cargo nextest archive --locked --package l2-cli --features live --test live_integration \
+            --archive-file "$RUNNER_TEMP/qualification/live.tar.zst"
+          cargo nextest archive --locked --package l2-active-cli --test cli \
+            --archive-file "$RUNNER_TEMP/qualification/cli.tar.zst"
+
+      # Reuse the default-feature dependencies without delaying the all-features archive
+      - name: Build the CLI test helper
+        run: |
+          cargo build --locked --package l2-active-linux --bin l2solver-active-helper
+          install -m 0755 "$CARGO_TARGET_DIR/debug/l2solver-active-helper" "$RUNNER_TEMP/qualification/l2solver-active-helper"
+
+      - name: Save the qualification tests
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/qualification/
+          key: qualification-${{ runner.os }}-${{ github.run_id }}-${{ github.sha }}
+
   package:
     name: Build and qualify the Linux candidate
     runs-on: ubuntu-24.04
@@ -322,15 +409,21 @@ jobs:
           rustup default 1.99.1
 
       - uses: ./.github/actions/cache-rust-build
+        if: github.ref_type != 'tag'
         with:
-          role: package
+          role: release-deps
+          workspace: ". -> target/release-deps"
 
       - uses: ./.github/actions/prepare-test-runner
+        with:
+          suite: package
 
       - name: Install pinned Nextest
         run: bash scripts/ci/install-cargo-tool.sh nextest
 
       - name: Build Linux release candidate
+        env:
+          L2_CI_RELEASE_DEPS: ${{ github.ref_type != 'tag' && 'target/release-deps' || '' }}
         run: |
           /usr/bin/python3 -m benchmarks.package_release \
             --output-directory "$RUNNER_TEMP/l2solver-dist"
@@ -362,7 +455,22 @@ jobs:
             printf '%s\n' "$completion" | "$shell" -n
           done
 
+      # A queued producer or cache miss must never block or skip qualification
+      - name: Restore the qualification tests
+        id: qualification
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/qualification/
+          key: qualification-${{ runner.os }}-${{ github.run_id }}-${{ github.sha }}
+
       - name: Check the extracted active application in isolated networks
+        # Only the test harnesses use this target, the candidate uses a fresh private build
+        env:
+          L2_QUALIFICATION_DIR: ${{ steps.qualification.outputs.cache-hit == 'true' && format('{0}/qualification', runner.temp) || '' }}
+          CARGO_TARGET_DIR: target/qualification
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: >-
           bash benchmarks/check_active_release.sh
           "$RUNNER_TEMP/l2solver-dist/l2solver-x86_64-unknown-linux-gnu.tar.gz"
@@ -377,7 +485,7 @@ jobs:
 
   review:
     name: Upload the unqualified tag candidate
-    needs: [tests, python, quality, compatibility, dependencies, fuzz, package]
+    needs: [tests, python, quality, compatibility, dependencies, fuzz, prepare_qualification, package]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
