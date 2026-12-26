@@ -131,9 +131,6 @@ impl Store {
         let mut bytes = 0_u64;
         let mut packets = 0_u64;
         let mut supported = 0_u64;
-        let mut flow_cache = HashMap::new();
-        let mut last_context = None;
-        let mut scope_cache = scopes::Cache::default();
         let collection_summary = {
             let mut writer = workspace.writer(&transaction, retained.as_file_mut(), maximum)?;
             let summary = {
@@ -147,17 +144,10 @@ impl Store {
                     BufReader::with_capacity(1024 * 1024, copying),
                     CaptureLimits::STREAMING,
                 )?;
+                let mut index = PacketWriter::new(&transaction, source)?;
                 while let Some(frame) = capture.next_packet()? {
                     packets += 1;
-                    supported += u64::from(retain_packet(
-                        &transaction,
-                        source,
-                        u32::try_from(packets)?,
-                        &frame,
-                        &mut flow_cache,
-                        &mut last_context,
-                        &mut scope_cache,
-                    )?);
+                    supported += u64::from(index.retain(u32::try_from(packets)?, &frame)?);
                 }
                 capture.collection_summary()
             };
@@ -252,72 +242,114 @@ fn check_storage_locations(directory: &Directory, sources: &Directory) -> Result
     sources.check_location()
 }
 
-fn retain_packet(
-    connection: &Connection,
+// Statements and ID caches belong to this transaction and cannot survive rollback
+struct PacketWriter<'a> {
+    connection: &'a Connection,
     source: i64,
-    number: u32,
-    frame: &CapturedFrame,
-    cache: &mut HashMap<flows::FlowKey, i64>,
-    last: &mut Option<(Context, i64)>,
-    scope_cache: &mut scopes::Cache,
-) -> Result<bool> {
-    let context = retain_context(connection, frame, last)?;
-    let (offset, framing, format) = packets::locator_columns(frame)?;
-    let (transport, facts) = decode_packet(frame, offset, connection, scope_cache)?;
-    let flow = transport
-        .as_ref()
-        .map(|transport| flows::retain(connection, cache, source, transport))
-        .transpose()?;
-    let ticks = frame
-        .metadata()
-        .timestamp()
-        .map(|time| time.ticks().to_be_bytes());
-    let direction = transport.as_ref().map_or(0, Transport::direction);
-    let digest: [u8; 32] = Sha256::digest(frame.bytes()).into();
-    connection.prepare_cached("INSERT INTO packets(source,number,offset,length,original_length,context,ticks,framing_offset,format,flow,payload_length,direction,sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?
-        .execute(params![source,number,offset,frame.bytes().len(),frame.metadata().original_len(),context,ticks.as_ref().map(<[u8;8]>::as_slice),framing,format,flow,transport.as_ref().map_or(0, |transport| transport.payload.len()),direction,digest.as_slice()])?;
-    shared::observe_packet(connection, source, number, frame, offset, &digest, facts)?;
-    if let Some(transport) = transport.as_ref() {
-        dns::observe(connection, source, number, transport)?;
-    }
-    Ok(flow.is_some())
+    insert: rusqlite::Statement<'a>,
+    facts: shared::FactWriter<'a>,
+    flows: flows::FlowWriter<'a>,
+    context_ids: schema::IdLookup<'a>,
+    contexts: HashMap<Context, i64>,
+    scopes: scopes::Cache<'a>,
 }
 
-fn retain_context(
-    connection: &Connection,
-    frame: &CapturedFrame,
-    last: &mut Option<(Context, i64)>,
-) -> Result<i64> {
-    let context = Context::from_metadata(frame.metadata());
-    if let Some((previous, id)) = last
-        && *previous == context
-    {
-        return Ok(*id);
+impl<'a> PacketWriter<'a> {
+    fn new(connection: &'a Connection, source: i64) -> Result<Self> {
+        let insert = connection.prepare(
+            "INSERT INTO packets(source,number,offset,length,original_length,context,ticks,
+                                 framing_offset,format,flow,payload_length,direction,sha256)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        )?;
+        Ok(Self {
+            connection,
+            source,
+            insert,
+            facts: shared::FactWriter::new(connection, source)?,
+            flows: flows::FlowWriter::new(connection)?,
+            context_ids: schema::IdLookup::new(
+                connection,
+                "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING",
+                "SELECT id FROM contexts WHERE value=?1",
+            )?,
+            contexts: HashMap::new(),
+            scopes: scopes::Cache::new(connection)?,
+        })
     }
-    let value = serde_json::to_string(&context)?;
-    let id = schema::upsert_id(
-        connection,
-        "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
-        "SELECT id FROM contexts WHERE value=?1",
-        [&value],
-    )?;
-    *last = Some((context, id));
-    Ok(id)
+
+    fn retain(&mut self, number: u32, frame: &CapturedFrame) -> Result<bool> {
+        let context = self.retain_context(frame)?;
+        let (offset, framing, format) = packets::locator_columns(frame)?;
+        let (transport, facts) = decode_packet(frame, offset, &mut self.scopes)?;
+        let flow = transport
+            .as_ref()
+            .map(|transport| self.flows.retain(transport.flow_key(self.source)))
+            .transpose()?;
+        let ticks = frame
+            .metadata()
+            .timestamp()
+            .map(|time| time.ticks().to_be_bytes());
+        let direction = transport.as_ref().map_or(0, Transport::direction);
+        let digest: [u8; 32] = Sha256::digest(frame.bytes()).into();
+        self.insert.execute((
+            self.source,
+            number,
+            offset,
+            frame.bytes().len(),
+            frame.metadata().original_len(),
+            context,
+            ticks,
+            framing,
+            format,
+            flow,
+            transport
+                .as_ref()
+                .map_or(0, |transport| transport.payload.len()),
+            direction,
+            digest,
+        ))?;
+        self.facts
+            .observe_packet(number, frame, offset, &digest, facts)?;
+        if let Some(transport) = transport.as_ref() {
+            dns::observe(
+                self.connection,
+                &mut self.facts,
+                self.source,
+                number,
+                transport,
+            )?;
+        }
+        Ok(flow.is_some())
+    }
+
+    fn retain_context(&mut self, frame: &CapturedFrame) -> Result<i64> {
+        let context = Context::from_metadata(frame.metadata());
+        // Direction and interface can alternate on every record in a PCAPNG stream
+        if let Some(id) = self.contexts.get(&context) {
+            return Ok(*id);
+        }
+        let value = serde_json::to_string(&context)?;
+        let id = self.context_ids.resolve([&value])?;
+        if self.contexts.len() == super::context::CACHE_ENTRIES {
+            self.contexts.clear();
+        }
+        self.contexts.insert(context, id);
+        Ok(id)
+    }
 }
 
 pub(super) fn decode_packet<'a>(
     frame: &'a CapturedFrame,
     offset: u64,
-    connection: &Connection,
-    scope_cache: &mut scopes::Cache,
+    scope_cache: &mut scopes::Cache<'_>,
 ) -> Result<(Option<Transport<'a>>, shared::PacketFacts)> {
     let Some(decoded) = decode_network_frame(frame.metadata().link_type(), frame.bytes()) else {
         return Ok((None, shared::PacketFacts::empty()));
     };
-    let scope = scope_cache.retain(
-        connection,
-        &ForensicScope::from_network_frame(frame.metadata(), &decoded),
-    )?;
+    let scope = scope_cache.retain(&ForensicScope::from_network_frame(
+        frame.metadata(),
+        &decoded,
+    ))?;
     // Cooked protocol fields are usable only when their hardware layout is understood
     let Some(FrameField::EtherType(protocol)) = decoded.field() else {
         return Ok((

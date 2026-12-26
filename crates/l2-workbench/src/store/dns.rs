@@ -33,6 +33,7 @@ LIMIT ?1";
 
 pub(super) fn observe(
     connection: &Connection,
+    facts: &mut shared::FactWriter<'_>,
     source: i64,
     packet: u32,
     transport: &Transport<'_>,
@@ -46,7 +47,7 @@ pub(super) fn observe(
     if message.questions.is_empty() || message.flags & 0x7800 != 0 {
         return Ok(());
     }
-    shared::observe_dns_questions(connection, source, packet, transport, &message)?;
+    facts.observe_dns_questions(packet, transport, &message)?;
     let key = exchange_key(source, transport, &message)?;
     if !message.is_response() {
         connection

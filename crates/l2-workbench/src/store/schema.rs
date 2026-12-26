@@ -1,25 +1,32 @@
 use super::{Options, Result, SCHEMA_VERSION, invalid};
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, OptionalExtension, Params};
+use rusqlite::{CachedStatement, Connection, Params};
 
 const APPLICATION_ID: i64 = 0x4c32_5349;
 
-pub(super) fn upsert_id<P: Params + Copy>(
-    connection: &Connection,
-    insert_sql: &str,
-    select_sql: &str,
-    params: P,
-) -> Result<i64> {
-    if let Some(id) = connection
-        .prepare_cached(insert_sql)?
-        .query_row(params, |row| row.get(0))
-        .optional()?
-    {
-        return Ok(id);
+// The insert and the conflict lookup use identical bindings in all three tables
+pub(super) struct IdLookup<'a> {
+    connection: &'a Connection,
+    insert: CachedStatement<'a>,
+    select: CachedStatement<'a>,
+}
+
+impl<'a> IdLookup<'a> {
+    pub(super) fn new(connection: &'a Connection, insert: &str, select: &str) -> Result<Self> {
+        Ok(Self {
+            connection,
+            insert: connection.prepare_cached(insert)?,
+            select: connection.prepare_cached(select)?,
+        })
     }
-    Ok(connection
-        .prepare_cached(select_sql)?
-        .query_row(params, |row| row.get(0))?)
+
+    pub(super) fn resolve(&mut self, params: impl Params + Copy) -> Result<i64> {
+        // A skipped insert leaves the connection's last row ID unchanged
+        if self.insert.execute(params)? == 1 {
+            return Ok(self.connection.last_insert_rowid());
+        }
+        Ok(self.select.query_row(params, |row| row.get(0))?)
+    }
 }
 
 pub(super) fn configure(connection: &Connection, options: Options) -> Result<()> {

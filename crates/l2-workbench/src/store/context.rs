@@ -5,8 +5,10 @@ use l2_capture::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(super) const CACHE_ENTRIES: usize = 4096;
+
 /// Repeated capture metadata is stored once rather than expanded for every packet
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Context {
     section: u32,
@@ -20,7 +22,7 @@ pub(super) struct Context {
     clock: Option<Clock>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Clock {
     radix: u8,

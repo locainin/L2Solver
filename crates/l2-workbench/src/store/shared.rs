@@ -24,83 +24,82 @@ impl PacketFacts {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FactLocation {
-    source: i64,
-    packet: u32,
-    scope: Option<i64>,
-    offset: u64,
-    length: u64,
+/// Reuse the same statement throughout one source, including verification replay
+pub(super) struct FactWriter<'a> {
+    insert: rusqlite::Statement<'a>,
 }
 
-pub(super) fn observe_packet(
-    connection: &Connection,
-    source: i64,
-    packet: u32,
-    frame: &CapturedFrame,
-    offset: u64,
-    digest: &[u8; 32],
-    facts: PacketFacts,
-) -> Result<()> {
-    let length = u64::try_from(frame.bytes().len())?;
-    let location = FactLocation {
-        source,
-        packet,
-        scope: facts.scope,
-        offset,
-        length,
-    };
-    insert_fact(connection, SharedFactKind::PacketBytes, digest, location)?;
-    if let Some(addresses) = facts.addresses {
-        for address in addresses {
-            insert_fact(
-                connection,
-                SharedFactKind::IpAddress,
-                flows::address_slice(&address),
-                location,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn observe_dns_questions(
-    connection: &Connection,
-    source: i64,
-    packet: u32,
-    transport: &flows::Transport<'_>,
-    message: &DnsMessage,
-) -> Result<()> {
-    let length = u64::try_from(transport.payload.len())?;
-    let location = FactLocation {
-        source,
-        packet,
-        scope: Some(transport.scope),
-        offset: transport.payload_offset,
-        length,
-    };
-    for question in &message.questions {
-        let canonical = question.name.canonical();
-        insert_fact(
-            connection,
-            SharedFactKind::DnsQuestion,
-            &canonical,
-            location,
+impl<'a> FactWriter<'a> {
+    pub(super) fn new(connection: &'a Connection, source: i64) -> Result<Self> {
+        let mut insert = connection.prepare(
+            "INSERT INTO shared_facts(kind,fact_key,source,packet,scope,offset,length)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(kind,fact_key,source,packet) DO NOTHING",
         )?;
+        // The writer belongs to a single source, even when replaying multiple files
+        insert.raw_bind_parameter(3, source)?;
+        Ok(Self { insert })
     }
-    Ok(())
-}
 
-fn insert_fact(
-    connection: &Connection,
-    kind: SharedFactKind,
-    key: &[u8],
-    location: FactLocation,
-) -> Result<()> {
-    connection
-        .prepare_cached("INSERT INTO shared_facts(kind,fact_key,source,packet,scope,offset,length) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(kind,fact_key,source,packet) DO NOTHING")?
-        .execute(params![kind.as_str(), key, location.source, location.packet, location.scope, location.offset, location.length])?;
-    Ok(())
+    fn bind_range(
+        &mut self,
+        packet: u32,
+        scope: Option<i64>,
+        offset: u64,
+        length: usize,
+    ) -> Result<()> {
+        // SQLite preserves bindings across resets. Refresh the entire range when
+        // switching between a captured frame and a DNS payload, including a NULL scope
+        self.insert.raw_bind_parameter(4, packet)?;
+        self.insert.raw_bind_parameter(5, scope)?;
+        self.insert.raw_bind_parameter(6, offset)?;
+        self.insert.raw_bind_parameter(7, length)?;
+        Ok(())
+    }
+
+    fn record(&mut self, kind: SharedFactKind, key: &[u8]) -> Result<()> {
+        self.insert.raw_bind_parameter(1, kind.as_str())?;
+        self.insert.raw_bind_parameter(2, key)?;
+        self.insert.raw_execute()?;
+        Ok(())
+    }
+
+    pub(super) fn observe_packet(
+        &mut self,
+        packet: u32,
+        frame: &CapturedFrame,
+        offset: u64,
+        digest: &[u8; 32],
+        facts: PacketFacts,
+    ) -> Result<()> {
+        // The digest and both addresses refer to the same complete frame
+        self.bind_range(packet, facts.scope, offset, frame.captured_len())?;
+        self.record(SharedFactKind::PacketBytes, digest)?;
+        if let Some(addresses) = facts.addresses {
+            for address in addresses {
+                self.record(SharedFactKind::IpAddress, flows::address_slice(&address))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_dns_questions(
+        &mut self,
+        packet: u32,
+        transport: &flows::Transport<'_>,
+        message: &DnsMessage,
+    ) -> Result<()> {
+        self.bind_range(
+            packet,
+            Some(transport.scope),
+            transport.payload_offset,
+            transport.payload.len(),
+        )?;
+        for question in &message.questions {
+            self.record(SharedFactKind::DnsQuestion, &question.name.canonical())?;
+        }
+        Ok(())
+    }
 }
 
 impl Store {
