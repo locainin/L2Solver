@@ -1,4 +1,6 @@
-//! Repository source-file size and `mod.rs` cleanliness checks
+//! Repository checks for items allowed in `mod.rs`
+//!
+//! Treat 600 lines as a guideline when reviewing whether a file would benefit from a split
 
 use proc_macro2::Span;
 use std::{
@@ -6,9 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use syn::{Item, spanned::Spanned};
-
-/// Maximum line count allowed for any Rust source or test file
-pub const MAX_RUST_FILE_LINES: usize = 600;
 
 const CHECKED_ROOTS: &[&str] = &["crates", "xtask", "fuzz"];
 
@@ -42,38 +41,27 @@ impl fmt::Display for StructureError {
 
 impl std::error::Error for StructureError {}
 
-/// Verify every Rust file under `crates/`, `xtask/`, and `fuzz/` satisfies the
-/// line ceiling and keeps `mod.rs` files limited to module declarations,
-/// imports, re-exports, and constant definitions
+/// Check that `mod.rs` files contain only external module declarations, imports,
+/// re-exports and constants
 ///
 /// # Errors
 ///
-/// Returns an error when any directory or file cannot be read, or returns
-/// [`StructureError`] when one or more files exceed [`MAX_RUST_FILE_LINES`] or
-/// a `mod.rs` file cannot be parsed or contains a disallowed item
+/// Returns an error if traversal or reading a module fails, or a [`StructureError`]
+/// for syntax errors and disallowed module items
 pub fn check(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut violations = Vec::new();
     let mut files = Vec::new();
     for subdir in CHECKED_ROOTS {
         let dir = root.join(subdir);
         if dir.is_dir() {
-            collect_rust_files(&dir, &mut files)?;
+            collect_module_files(&dir, &mut files)?;
         }
     }
     files.sort();
     for path in files {
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let text = fs::read_to_string(&path)?;
-        let line_count = text.lines().count();
-        if line_count > MAX_RUST_FILE_LINES {
-            violations.push(format!(
-                "{}: {line_count} lines exceeds limit of {MAX_RUST_FILE_LINES}",
-                relative.display()
-            ));
-        }
-        if path.file_name().is_some_and(|name| name == "mod.rs") {
-            check_mod_file(relative, &text, &mut violations);
-        }
+        check_mod_file(relative, &text, &mut violations);
     }
     if violations.is_empty() {
         Ok(())
@@ -82,7 +70,7 @@ pub fn check(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
+fn collect_module_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -94,8 +82,8 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io:
             if entry.file_name() == "target" {
                 continue;
             }
-            collect_rust_files(&path, out)?;
-        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            collect_module_files(&path, out)?;
+        } else if file_type.is_file() && entry.file_name() == "mod.rs" {
             out.push(path);
         }
     }

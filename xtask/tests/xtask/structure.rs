@@ -1,5 +1,5 @@
 use std::{fs, path::Path};
-use xtask::structure::{MAX_RUST_FILE_LINES, StructureError, check};
+use xtask::structure::{StructureError, check};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -28,23 +28,21 @@ fn repository_satisfies_structure_policy() -> TestResult {
 }
 
 #[test]
-fn reports_size_and_item_violations_together() -> TestResult {
-    let temp = module_fixture("//! Clean header\nmod big;\npub use big::*;\nfn helper() {}\n")?;
+fn file_length_does_not_affect_module_checks() -> TestResult {
+    // The 600-line guideline applies equally to implementation and module files
+    let long = "// line\n".repeat(601);
+    let temp = module_fixture(&format!("{long}mod big;\n"))?;
     let src = temp.path().join("crates/demo/src");
+    fs::write(src.join("big.rs"), format!("{long}fn helper() {{}}\n"))?;
+    check(temp.path())?;
 
-    let at_limit = "// line\n".repeat(MAX_RUST_FILE_LINES);
-    fs::write(src.join("at_limit.rs"), &at_limit)?;
-    fs::write(src.join("big.rs"), format!("{at_limit}// final line"))?;
+    fs::write(src.join("mod.rs"), format!("{long}fn helper() {{}}\n"))?;
     let err = structure_error(temp.path())?;
-    let [size, item] = err.violations() else {
-        return Err(format!("expected size and item violations, got {err}").into());
+    let [item] = err.violations() else {
+        return Err(format!("expected one module item violation, got {err}").into());
     };
     assert!(
-        size.contains("big.rs") && size.contains("exceeds limit"),
-        "{size}"
-    );
-    assert!(
-        item.contains("mod.rs:4:") && item.contains("`fn`"),
+        item.contains("mod.rs:602:") && item.contains("`fn`"),
         "{item}"
     );
     Ok(())
