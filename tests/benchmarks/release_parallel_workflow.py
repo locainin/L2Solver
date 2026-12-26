@@ -368,3 +368,14 @@ def test_cache_scope_profiles_and_tag_review_gates(workflow_doc, workflow_text, 
     smoke = step_named(pkg_steps, "Check packaged passive capture and reports")["run"]
     for marker in ("tests/lab/namespace.sh", "l2-capture-helper", "benchmarks.check_packaged_extract", "benchmarks.cli_resources"):
         assert marker in smoke
+
+
+def test_release_cache_keeps_tags_clean(workflow_doc, step_named):
+    steps = workflow_doc["jobs"]["package"]["steps"]
+    cache = next(s for s in steps if s.get("uses") == "./.github/actions/cache-rust-build")
+    assert cache["if"] == "github.ref_type != 'tag'"
+    assert cache["with"] == {"role": "release-deps", "workspace": ". -> target/release-deps"}
+    build = step_named(steps, "Build Linux release candidate")
+    assert build["env"]["L2_CI_RELEASE_DEPS"] == (
+        "${{ github.ref_type != 'tag' && 'target/release-deps' || '' }}"
+    )

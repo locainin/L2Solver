@@ -399,9 +399,10 @@ jobs:
           rustup default 1.99.1
 
       - uses: ./.github/actions/cache-rust-build
+        if: github.ref_type != 'tag'
         with:
-          role: package-sources
-          workspace: ". -> target/qualification"
+          role: release-deps
+          workspace: ". -> target/release-deps"
 
       - uses: ./.github/actions/prepare-test-runner
         with:
@@ -411,6 +412,8 @@ jobs:
         run: bash scripts/ci/install-cargo-tool.sh nextest
 
       - name: Build Linux release candidate
+        env:
+          L2_CI_RELEASE_DEPS: ${{ github.ref_type != 'tag' && 'target/release-deps' || '' }}
         run: |
           /usr/bin/python3 -m benchmarks.package_release \
             --output-directory "$RUNNER_TEMP/l2solver-dist"

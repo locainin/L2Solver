@@ -252,8 +252,7 @@ def test_cli_stops_before_build_on_existing_output_or_root(tmp_path, monkeypatch
     assert packager.main(["--output-directory", str(output)]) != 0
 
 
-@pytest.mark.parametrize("case", ["complete", "missing", "compile-error", "wrong-features"])
-def test_private_cargo_build_artifacts(tmp_path, monkeypatch, case):
+def setup_cargo_fixture(tmp_path, monkeypatch, case="complete"):
     source = tmp_path / "source"
     (source / "src/bin").mkdir(parents=True)
     (source / "Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n')
@@ -264,15 +263,21 @@ def test_private_cargo_build_artifacts(tmp_path, monkeypatch, case):
     if case != "wrong-features":
         with (source / "Cargo.toml").open("a") as manifest:
             manifest.write("[features]\nworkbench=[]\nlive=[]\nplaybook=[]\ndaemon=[]\n")
+    monkeypatch.setattr(packager, "ROOT", source)
+    monkeypatch.setattr(packager, "OBSERVED_BUILD_COMMAND", (
+        "cargo", "build", "--offline", "--bins", "--all-features", "--message-format=json-render-diagnostics",
+    ))
+    return names
+
+
+@pytest.mark.parametrize("case", ["complete", "missing", "compile-error", "wrong-features"])
+def test_private_cargo_build_artifacts(tmp_path, monkeypatch, case):
+    names = setup_cargo_fixture(tmp_path, monkeypatch, case)
     target = tmp_path / "target"
     target.mkdir(mode=0o700)
     foreign_build = tmp_path / "shared-build"
     monkeypatch.setenv("CARGO_BUILD_BUILD_DIR", str(foreign_build))
     monkeypatch.setenv("CARGO_BUILD_TARGET_DIR", str(tmp_path / "shared-target"))
-    monkeypatch.setattr(packager, "ROOT", source)
-    monkeypatch.setattr(packager, "OBSERVED_BUILD_COMMAND", (
-        "cargo", "build", "--offline", "--bins", "--all-features", "--message-format=json-render-diagnostics",
-    ))
     if case != "complete":
         expected = {"missing": "complete executable set", "compile-error": "locked release build failed",
                     "wrong-features": "CLI features"}[case]
@@ -340,3 +345,23 @@ def test_package_rejects_invalid_allocator_notices(tmp_path, monkeypatch, kind, 
     with pytest.raises(expected_exc, match=pattern):
         run_package(binary, lockfile, output)
     assert not output.exists()
+
+
+def test_ci_rebuilds_workspace_in_private_target(tmp_path, monkeypatch):
+    setup_cargo_fixture(tmp_path, monkeypatch)
+    cache = tmp_path / "release-deps"
+    monkeypatch.setenv("L2_CI_RELEASE_DEPS", str(cache))
+    monkeypatch.setenv("GITHUB_REF_TYPE", "branch")
+    target = tmp_path / "fresh"
+    artifacts = packager._build_candidate(target)
+    assert (cache / "debug/deps").is_dir()
+    assert all(path.is_relative_to(target) for path, _ in artifacts.values())
+
+    # An unpruned cache contains project binaries and cannot certify a later checkout
+    with pytest.raises(ValueError, match="cached workspace"):
+        packager._build_candidate(tmp_path / "stale")
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    clean = tmp_path / "tag"
+    tag_artifacts = packager._build_candidate(clean)
+    assert (clean / "debug/deps").is_dir()
+    assert all(path.read_bytes() == artifacts[name][0].read_bytes() for name, (path, _) in tag_artifacts.items())
