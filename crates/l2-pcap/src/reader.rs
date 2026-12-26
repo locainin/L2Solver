@@ -288,6 +288,7 @@ const fn timestamp_resolution(nanoseconds: bool) -> TimestampResolution {
     }
 }
 
+#[inline]
 fn read_chunk<R: Read>(reader: &mut R, destination: &mut [u8]) -> Result<usize, Error> {
     let mut interrupted: u32 = 0;
     loop {
@@ -320,35 +321,28 @@ pub fn read_exact_counted<R: Read>(
     section: &'static str,
     max_input_bytes: u64,
 ) -> Result<(), Error> {
-    // The global header is fixed-size; packet callers check the budget before allocation
-    let mut received = 0;
-    while received < destination.len() {
-        let Some(remaining) = destination.get_mut(received..) else {
-            return Err(Error::InvalidHeaderLayout);
-        };
-        let needed = remaining.len();
-        let available = max_input_bytes.saturating_sub(*processed);
-        if u64::try_from(needed).unwrap_or(u64::MAX) > available {
-            return Err(Error::InputLimitExceeded {
-                attempted: (*processed).saturating_add(u64::try_from(needed).unwrap_or(u64::MAX)),
-                limit: max_input_bytes,
-            });
-        }
+    // The whole destination must fit, even when the reader returns short chunks
+    let length = u64::try_from(destination.len()).unwrap_or(u64::MAX);
+    if length > max_input_bytes.saturating_sub(*processed) {
+        return Err(Error::InputLimitExceeded {
+            attempted: processed.saturating_add(length),
+            limit: max_input_bytes,
+        });
+    }
+    let expected = destination.len();
+    let mut remaining = destination;
+    while !remaining.is_empty() {
         let read = read_chunk(reader, remaining)?;
         if read == 0 {
             return Err(Error::UnexpectedEof {
                 section,
-                expected: destination.len(),
-                received,
+                expected,
+                received: expected - remaining.len(),
             });
         }
-        *processed = processed
-            .checked_add(u64::try_from(read).unwrap_or(u64::MAX))
-            .ok_or(Error::InputLimitExceeded {
-                attempted: u64::MAX,
-                limit: max_input_bytes,
-            })?;
-        received += read;
+        // read_chunk rejects over-reporting, and the full length fits the byte budget
+        *processed += u64::try_from(read).unwrap_or(u64::MAX);
+        remaining = remaining.split_at_mut(read).1;
     }
     Ok(())
 }

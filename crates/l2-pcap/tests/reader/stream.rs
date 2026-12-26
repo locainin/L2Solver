@@ -56,6 +56,26 @@ fn interrupted_and_terminal_reads() -> TestResult {
 }
 
 #[test]
+fn fragmented_payload_reports_exact_truncation() -> TestResult {
+    let mut bytes = le_packet(64, 1, &[0xaa; 17], 17);
+    bytes.truncate(bytes.len() - 2);
+    let mut reader = CaptureReader::new(Fragmented {
+        inner: bytes.as_slice(),
+        limit: 3,
+    })?;
+    assert!(matches!(
+        reader.next_packet(),
+        Err(Error::UnexpectedEof {
+            section: "packet payload",
+            expected: 17,
+            received: 15
+        })
+    ));
+    assert!(matches!(reader.next_packet(), Err(Error::ReaderTerminated)));
+    Ok(())
+}
+
+#[test]
 fn fragmented_reads_reassemble_records() -> TestResult {
     let capture = captures::LLDP;
     for limit in 1..16 {
