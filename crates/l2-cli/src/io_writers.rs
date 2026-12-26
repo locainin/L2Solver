@@ -10,10 +10,12 @@ impl DigestWriter {
         Self(Sha256::new())
     }
 
+    #[cfg(feature = "workbench")]
     pub const fn from_digest(digest: Sha256) -> Self {
         Self(digest)
     }
 
+    #[cfg(feature = "workbench")]
     pub fn finalize_bytes(self) -> [u8; 32] {
         self.0.finalize().into()
     }
@@ -34,11 +36,13 @@ impl Write for DigestWriter {
     }
 }
 
+#[cfg(feature = "workbench")]
 pub struct FallibleVecWriter {
     bytes: Vec<u8>,
     allocation_error: &'static str,
 }
 
+#[cfg(feature = "workbench")]
 impl FallibleVecWriter {
     pub const fn new(allocation_error: &'static str) -> Self {
         Self {
@@ -52,6 +56,7 @@ impl FallibleVecWriter {
     }
 }
 
+#[cfg(feature = "workbench")]
 impl Write for FallibleVecWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.bytes
@@ -66,6 +71,7 @@ impl Write for FallibleVecWriter {
     }
 }
 
+#[cfg(feature = "workbench")]
 pub struct BoundedCounter {
     written: usize,
     attempted: usize,
@@ -74,6 +80,7 @@ pub struct BoundedCounter {
     artifact: &'static str,
 }
 
+#[cfg(feature = "workbench")]
 impl BoundedCounter {
     pub const fn new(limit: usize, artifact: &'static str) -> Self {
         Self {
@@ -98,6 +105,7 @@ impl BoundedCounter {
     }
 }
 
+#[cfg(feature = "workbench")]
 impl Write for BoundedCounter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let Some(total) = self.written.checked_add(bytes.len()) else {
