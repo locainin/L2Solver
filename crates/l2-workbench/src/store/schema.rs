@@ -1,6 +1,6 @@
 use super::{Options, Result, SCHEMA_VERSION, invalid};
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, OptionalExtension, Params};
+use rusqlite::{Connection, Params};
 
 const APPLICATION_ID: i64 = 0x4c32_5349;
 
@@ -10,12 +10,10 @@ pub(super) fn upsert_id<P: Params + Copy>(
     select_sql: &str,
     params: P,
 ) -> Result<i64> {
-    if let Some(id) = connection
-        .prepare_cached(insert_sql)?
-        .query_row(params, |row| row.get(0))
-        .optional()?
-    {
-        return Ok(id);
+    // All three tables use INTEGER PRIMARY KEY. A skipped insert leaves the
+    // connection's row ID unchanged, so look up the existing row on conflict
+    if connection.prepare_cached(insert_sql)?.execute(params)? == 1 {
+        return Ok(connection.last_insert_rowid());
     }
     Ok(connection
         .prepare_cached(select_sql)?

@@ -93,6 +93,25 @@ fn alternating_directions_reuse_distinct_contexts() -> TestResult {
 }
 
 #[test]
+fn evicted_flow_keeps_its_original_id() -> TestResult {
+    let (_tmp, mut store) = temp_store()?;
+    // Exceed the flow cache, then alternate between an evicted row and a new one
+    let packets = (1..=8193)
+        .chain([1, 8194, 1])
+        .map(|port| frames::tcp_ports(false, (port, 9000), 1, 2, b""))
+        .collect::<Result<Vec<_>, _>>()?;
+    let source = ingest_frames(&mut store, "rollover", &packets)?;
+    let id = |number| super::flow_id(&store, &source.source_id, number);
+    assert_eq!(store.inventory()?.flows, 8194);
+    let first = id(1)?;
+    assert_eq!(id(8194)?, first);
+    assert_ne!(id(8195)?, first);
+    assert_eq!(id(8196)?, first);
+    store.verify_sources()?;
+    Ok(())
+}
+
+#[test]
 fn operator_cache_without_allocating_memory() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = Store::create(dir.path(), Options { cache_mib: 65_537 })?;

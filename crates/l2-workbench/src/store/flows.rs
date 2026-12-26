@@ -85,21 +85,19 @@ pub(super) fn retain(
     if let Some(id) = cache.get(&key) {
         return Ok(*id);
     }
-    let a_bytes = address_slice(&a_addr);
-    let b_bytes = address_slice(&b_addr);
     let id = schema::upsert_id(
         connection,
-        "INSERT INTO flows(source,scope,protocol,a,ap,b,bp) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(source,scope,protocol,a,ap,b,bp) DO NOTHING RETURNING id",
+        "INSERT INTO flows(source,scope,protocol,a,ap,b,bp) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(source,scope,protocol,a,ap,b,bp) DO NOTHING",
         "SELECT id FROM flows WHERE source=?1 AND scope=?2 AND protocol=?3 AND a=?4 AND ap=?5 AND b=?6 AND bp=?7",
-        params![
-            source,
-            transport.scope,
-            transport.protocol,
-            a_bytes,
-            a_port,
-            b_bytes,
-            b_port
-        ],
+        (
+            key.source,
+            key.scope,
+            key.protocol,
+            address_slice(&key.a),
+            key.ap,
+            address_slice(&key.b),
+            key.bp,
+        ),
     )?;
     // The database owns lifetime state; this small cache only avoids repeated lookups
     if cache.len() == CACHE_ENTRIES {
@@ -114,16 +112,16 @@ pub(super) fn flow_row(row: &Row<'_>) -> Result<Flow> {
         id: row.get(0)?,
         source_id: row.get(1)?,
         protocol: row.get(2)?,
-        endpoint_a: ip(&row.get::<_, Vec<u8>>(3)?)?,
+        endpoint_a: ip(row.get_ref(3)?.as_blob()?)?,
         port_a: row.get(4)?,
-        endpoint_b: ip(&row.get::<_, Vec<u8>>(5)?)?,
+        endpoint_b: ip(row.get_ref(5)?.as_blob()?)?,
         port_b: row.get(6)?,
         first_packet: u32::try_from(row.get::<_, i64>(7)?)?,
         last_packet: u32::try_from(row.get::<_, i64>(8)?)?,
         packets: u64::try_from(row.get::<_, i64>(9)?)?,
         frame_bytes: u64::try_from(row.get::<_, i64>(10)?)?,
         payload_bytes: u64::try_from(row.get::<_, i64>(11)?)?,
-        scope: serde_json::from_slice(&row.get::<_, Vec<u8>>(12)?)?,
+        scope: serde_json::from_slice(row.get_ref(12)?.as_blob()?)?,
     })
 }
 

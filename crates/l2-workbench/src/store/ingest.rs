@@ -287,7 +287,7 @@ impl<'a> PacketWriter<'a> {
             .map(|time| time.ticks().to_be_bytes());
         let direction = transport.as_ref().map_or(0, Transport::direction);
         let digest: [u8; 32] = Sha256::digest(frame.bytes()).into();
-        self.insert.execute(params![
+        self.insert.execute((
             self.source,
             number,
             offset,
@@ -302,8 +302,8 @@ impl<'a> PacketWriter<'a> {
                 .as_ref()
                 .map_or(0, |transport| transport.payload.len()),
             direction,
-            digest
-        ])?;
+            digest,
+        ))?;
         self.facts
             .observe_packet(self.source, number, frame, offset, &digest, facts)?;
         if let Some(transport) = transport.as_ref() {
@@ -327,7 +327,7 @@ impl<'a> PacketWriter<'a> {
         let value = serde_json::to_string(&context)?;
         let id = schema::upsert_id(
             self.connection,
-            "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
+            "INSERT INTO contexts(value) VALUES(?1) ON CONFLICT(value) DO NOTHING",
             "SELECT id FROM contexts WHERE value=?1",
             [&value],
         )?;

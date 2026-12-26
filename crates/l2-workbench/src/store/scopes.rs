@@ -19,7 +19,7 @@ impl Cache {
         let value = serde_json::to_vec(scope)?;
         let id = schema::upsert_id(
             connection,
-            "INSERT INTO scopes(value) VALUES(?1) ON CONFLICT(value) DO NOTHING RETURNING id",
+            "INSERT INTO scopes(value) VALUES(?1) ON CONFLICT(value) DO NOTHING",
             "SELECT id FROM scopes WHERE value=?1",
             [&value],
         )?;

@@ -50,15 +50,15 @@ impl<'a> FactWriter<'a> {
     ) -> Result<()> {
         // Single-row inserts avoid a separate SQLite statement journal per packet
         let mut insert = |kind: SharedFactKind, key: &[u8]| {
-            self.insert.execute(params![
+            self.insert.execute((
                 kind.as_str(),
                 key,
                 source,
                 packet,
                 facts.scope,
                 offset,
-                frame.captured_len()
-            ])
+                frame.captured_len(),
+            ))
         };
         insert(SharedFactKind::PacketBytes, digest)?;
         if let Some(addresses) = facts.addresses {
@@ -77,15 +77,15 @@ impl<'a> FactWriter<'a> {
         message: &DnsMessage,
     ) -> Result<()> {
         for question in &message.questions {
-            self.insert.execute(params![
+            self.insert.execute((
                 SharedFactKind::DnsQuestion.as_str(),
                 question.name.canonical(),
                 source,
                 packet,
                 transport.scope,
                 transport.payload_offset,
-                transport.payload.len()
-            ])?;
+                transport.payload.len(),
+            ))?;
         }
         Ok(())
     }
