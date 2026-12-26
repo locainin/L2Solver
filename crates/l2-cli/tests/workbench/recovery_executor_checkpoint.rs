@@ -72,13 +72,21 @@ fn default_executor_checkpoint_preserves_pending_record_assembly_and_exact_recov
         discover_records: true,
         ..RecoveryPlan::default()
     };
-    let mut uninterrupted = fixture.case.try_clone()?;
-    let expected_policy = super::policy::policy_for_profile(
-        &uninterrupted,
-        RecoveryProfile::Normal,
-        64 * 1024 * 1024,
-    )?;
-    let expected = execute(&mut uninterrupted, &plan, &expected_policy)?;
+    // Run the reference and resumed paths on independent copies of the same fixture
+    let cases = [(fixture.case.try_clone()?, false), (fixture.case, true)];
+    let [(uninterrupted, expected), (restored_case, actual)] =
+        test_support::run_pair(cases, |(mut case, resume)| {
+            let policy = super::policy::policy_for_profile(
+                &case,
+                RecoveryProfile::Normal,
+                64 * 1024 * 1024,
+            )?;
+            if resume {
+                return resume_pending_assembly(case, &plan, &policy);
+            }
+            let outcome = execute(&mut case, &plan, &policy)?;
+            Ok((case, outcome))
+        })?;
     assert!(
         uninterrupted
             .blobs()
@@ -87,10 +95,23 @@ fn default_executor_checkpoint_preserves_pending_record_assembly_and_exact_recov
     );
     assert!(expected.validated_artifact_count > 0);
 
-    let mut running = fixture.case;
-    let policy =
-        super::policy::policy_for_profile(&running, RecoveryProfile::Normal, 64 * 1024 * 1024)?;
-    let mut executor = test_support::build_executor(&mut running, &plan, &policy)?;
+    assert_eq!(restored_case.to_json()?, uninterrupted.to_json()?);
+    assert_eq!(actual.candidates, expected.candidates);
+    assert_eq!(actual.omissions, expected.omissions);
+    assert_eq!(actual.resources, expected.resources);
+    assert_eq!(
+        actual.validated_artifact_count,
+        expected.validated_artifact_count
+    );
+    Ok(())
+}
+
+fn resume_pending_assembly(
+    mut running: Case,
+    plan: &RecoveryPlan,
+    policy: &super::RecoveryExecutionPolicy,
+) -> test_support::TestResult<(Case, super::RecoveryExecutionOutcome)> {
+    let mut executor = test_support::build_executor(&mut running, plan, policy)?;
     executor.case_index = CaseIndex::with_ledger(CaseIndexScanLedger::new()?);
     let mut cursor = SchedulerCursor::default();
     for _ in 0..20_000 {
@@ -119,8 +140,8 @@ fn default_executor_checkpoint_preserves_pending_record_assembly_and_exact_recov
     let (mut restored_case, _) = Case::from_snapshot(graph.as_slice(), blobs.as_slice(), limits)?;
     let (mut restored, mut restored_cursor) = checkpoint::read(
         &mut restored_case,
-        &plan,
-        &policy,
+        plan,
+        policy,
         state.as_slice(),
         32 * 1024 * 1024,
         None,
@@ -129,16 +150,7 @@ fn default_executor_checkpoint_preserves_pending_record_assembly_and_exact_recov
     assert_eq!(restored.pending_record_assembly_count, pending);
     while step(&mut restored, &mut restored_cursor)? {}
     let actual = finish_executor(restored)?;
-
-    assert_eq!(restored_case.to_json()?, uninterrupted.to_json()?);
-    assert_eq!(actual.candidates, expected.candidates);
-    assert_eq!(actual.omissions, expected.omissions);
-    assert_eq!(actual.resources, expected.resources);
-    assert_eq!(
-        actual.validated_artifact_count,
-        expected.validated_artifact_count
-    );
-    Ok(())
+    Ok((restored_case, actual))
 }
 
 #[path = "recovery_executor_checkpoint/lease_lifetime.rs"]

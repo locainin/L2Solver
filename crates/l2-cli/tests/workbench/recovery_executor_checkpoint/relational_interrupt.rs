@@ -1,6 +1,6 @@
 use super::test_support::{
     MIB, TestResult, active_generation, assert_same_outcome_summary, checkpoint_limits,
-    discovery_plan, execute_profile, open_cache_with_budget, stage_key,
+    discovery_plan, execute_profile, open_cache_with_budget, run_pair, stage_key,
 };
 use super::*;
 use crate::arguments::RecoveryOptions;
@@ -302,7 +302,8 @@ fn relational_child_guard() -> TestResult {
 #[test]
 fn interrupted_populated_relational_search_resumes_committed_candidates() -> TestResult {
     let reference = ReferenceRun::build("uninterrupted relational recovery")?;
-    for interruption in [Interruption::Kill, Interruption::Interrupt] {
+    let interruptions = [Interruption::Kill, Interruption::Interrupt];
+    run_pair(interruptions, |interruption| {
         let tmp = tempfile::tempdir()?;
         let committed = run_interrupted_child(tmp.path(), interruption)?;
         let mem = MemoryBudget::new(AGGREGATE_MEMORY);
@@ -352,18 +353,21 @@ fn interrupted_populated_relational_search_resumes_committed_candidates() -> Tes
         assert_eq!(work_json(&attempt.scope)?, reference.work);
         let snap = mem.snapshot()?;
         assert!(snap.peak_bytes > 0 && snap.peak_bytes <= AGGREGATE_MEMORY);
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
 #[test]
 fn oversized_inner_checkpoint_preserves_prior_generation_and_respects_cache_mode() -> TestResult {
     let reference = ReferenceRun::build("uninterrupted overflow reference")?;
-    for part in [TestCheckpointPart::Gate, TestCheckpointPart::Cursor] {
+    let parts = [TestCheckpointPart::Gate, TestCheckpointPart::Cursor];
+    run_pair(parts, |part| {
         for strict in [true, false] {
             reference.exercise_overflow(part, strict)?;
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 

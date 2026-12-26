@@ -281,72 +281,52 @@ fn default_recovery_learns_and_applies_session_relative_record_transform() -> Te
         "omissions={:?}",
         summary.omissions
     );
-    assert_session_relative_recovery(&fixture.case, &fixture.plaintext, &fixture.episode_nodes)
+    assert_session_relative_recovery(&fixture.case, &fixture.plaintext, &fixture.episode_nodes)?;
+    Ok(())
 }
 
 #[test]
 fn deep_recovery_preserves_normal_exact_artifact_and_source_provenance() -> TestResult<()> {
-    let mut normal_fixture = build_session_relative_fixture()?;
-    recover_case_with_job(
-        &mut normal_fixture.case,
-        RecoveryProfile::Normal,
-        64 * 1024 * 1024,
-        None,
-        None,
-        None,
+    // Only the source links must cross the boundary between the two independent cases
+    let [normal, deep] = run_pair(
+        [RecoveryProfile::Normal, RecoveryProfile::Deep],
+        recovered_sources,
     )?;
-    assert_session_relative_recovery(
-        &normal_fixture.case,
-        &normal_fixture.plaintext,
-        &normal_fixture.episode_nodes,
-    )?;
-    let (_, _, normal_output) =
-        select_session_relative_report(&normal_fixture.case, &normal_fixture.plaintext)
-            .ok_or("normal recovery omitted the exact artifact")?;
+    assert_ne!(normal.len(), 0);
+    assert_eq!(deep, normal);
+    Ok(())
+}
 
-    let mut deep_fixture = build_session_relative_fixture()?;
-    let deep_summary = recover_case_with_job(
-        &mut deep_fixture.case,
-        RecoveryProfile::Deep,
-        64 * 1024 * 1024,
-        None,
-        None,
-        None,
-    )?;
-    assert_session_relative_recovery(
-        &deep_fixture.case,
-        &deep_fixture.plaintext,
-        &deep_fixture.episode_nodes,
-    )?;
-    let (_, _, deep_output) =
-        select_session_relative_report(&deep_fixture.case, &deep_fixture.plaintext)
-            .ok_or("deep recovery omitted the exact artifact")?;
-    let normal_inputs = relational_output_sources(&normal_fixture.case, normal_output)?;
-    assert_ne!(normal_inputs.len(), 0);
-    assert_eq!(
-        relational_output_sources(&deep_fixture.case, deep_output)?,
-        normal_inputs
-    );
-    let first_inc = deep_fixture
-        .case
+fn recovered_sources(profile: RecoveryProfile) -> TestResult<Vec<u64>> {
+    let fixture = build_session_relative_fixture()?;
+    let mut case = fixture.case;
+    let summary = recover_case_with_job(&mut case, profile, 64 * 1024 * 1024, None, None, None)?;
+    let output =
+        assert_session_relative_recovery(&case, &fixture.plaintext, &fixture.episode_nodes)?;
+    let sources = relational_output_sources(&case, output)?;
+    if profile == RecoveryProfile::Normal {
+        return Ok(sources);
+    }
+
+    let first_inc = case
         .nodes()
         .iter()
         .filter(|n| n.kind == "recovery_relational_transform_report")
         .find_map(|n| {
             let report: Value =
-                serde_json::from_slice(&deep_fixture.case.blob(n.blob.as_deref()?)?.bytes).ok()?;
+                serde_json::from_slice(&case.blob(n.blob.as_deref()?)?.bytes).ok()?;
             (report.get("search_lane").and_then(Value::as_str) == Some("incremental"))
                 .then_some(n.id)
         });
     if let Some(inc) = first_inc {
         assert!(
-            inc > deep_output,
+            inc > output,
             "normal output must be published before incremental search begins"
         );
     } else {
-        assert!(deep_summary.omissions.iter().any(|o| matches!(
+        assert!(summary.omissions.iter().any(|o| matches!(
             o, RecoveryOmission::RelationalTransformAnalysis { reason: Some(r), .. } if r == "incremental_evidence_limit"
         )));
     }
-    Ok(())
+    Ok(sources)
 }
