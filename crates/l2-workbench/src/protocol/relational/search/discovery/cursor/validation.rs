@@ -2,16 +2,18 @@
 
 use super::super::super::replay::saved_output_validation_record_bytes;
 use super::{
-    CandidateId, CounterWidth, INITIAL_RANK_ORDERED_PAIR_WINDOW, Job, LocatorCandidate,
-    LocatorPair, PairStage, PairStreamRow, PayloadFamilyIndex, PayloadHeaderGroup,
-    PayloadRankGroup, Position, PreparedSearch, RankedLocatorFamily, RankedPairEntry,
-    RankedPayloadLocator, RelationalAppliedOutput, RelationalFit, RelationalFitStatus,
-    RelationalOperationTemplate, RelationalRecordSample, RelationalTransformError,
-    RelationalTransformEvaluationOptions, RelationalTransformPlan, RelationalTransformRule,
-    SearchState, SeedHeaderGroup, SeedRankGroup, SessionGroup, candidate_status, invalid_cursor,
-    locator_pair_overlaps,
+    CandidateId, INITIAL_RANK_ORDERED_PAIR_WINDOW, Job, LocatorCandidate, LocatorPair, PairStage,
+    PairStreamRow, PayloadFamilyIndex, PayloadHeaderGroup, PayloadRankGroup, Position,
+    PreparedSearch, RankedLocatorFamily, RankedPairEntry, RankedPayloadLocator,
+    RelationalAppliedOutput, RelationalFit, RelationalFitStatus, RelationalOperationTemplate,
+    RelationalRecordSample, RelationalTransformError, RelationalTransformEvaluationOptions,
+    RelationalTransformPlan, RelationalTransformRule, SearchState, SeedHeaderGroup, SeedRankGroup,
+    SessionGroup, candidate_status, invalid_cursor, locator_pair_overlaps,
 };
-use crate::protocol::{RelationalCoordinateBasis, RelationalSessionCheck};
+use crate::{
+    derivation::CounterWidth,
+    protocol::{RelationalCoordinateBasis, RelationalSessionCheck},
+};
 use std::collections::BTreeSet;
 
 // Account for the scheduler's sized vectors and per-session locator resolution scratch

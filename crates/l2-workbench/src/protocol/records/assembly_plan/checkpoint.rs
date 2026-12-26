@@ -124,7 +124,7 @@ impl RecordAssemblyPlan {
         limits: RecordLimits,
         maximum_description_bytes: usize,
     ) -> Result<impl Serialize + '_, RecordError> {
-        super::validate_limits(limits)?;
+        super::super::parse::validate_limits(limits)?;
         let needed = description_minimum_size(self)?;
         check_size(needed, maximum_description_bytes)?;
         for model in &self.models {
@@ -200,7 +200,7 @@ impl RecordAssemblyPlanDescription {
         if self.version != VERSION || self.limits != expected_limits {
             return Err(RecordError::InvalidReport);
         }
-        super::validate_limits(expected_limits)?;
+        super::super::parse::validate_limits(expected_limits)?;
         self.check_size(maximum_description_bytes, control)?;
         for model in &self.models {
             control(mem::size_of::<ModelDescription>())?;
