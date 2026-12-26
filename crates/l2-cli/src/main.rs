@@ -38,7 +38,7 @@ mod html_report;
 mod input;
 mod inspect;
 mod interfaces;
-#[cfg(feature = "workbench")]
+#[cfg(any(feature = "workbench", feature = "playbook"))]
 mod io_writers;
 mod json;
 #[cfg(feature = "workbench")]

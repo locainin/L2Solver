@@ -205,7 +205,8 @@ jobs:
         run: |
           cargo test --locked -p l2-cli --no-default-features --test cli_integration
           cargo build --locked -p l2-helper --bin l2-capture-helper
-          cargo test --locked -p l2-cli --no-default-features --features live --test cli_integration --test live_integration
+          # live_namespace requires the AppArmor userns profile from prepare-test-runner and runs in tests and package
+          cargo test --locked -p l2-cli --no-default-features --features live --test cli_integration --test live_integration -- --skip live_namespace
 
       - name: Check CLI without the recovery workbench
         run: >-

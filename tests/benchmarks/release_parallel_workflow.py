@@ -155,7 +155,7 @@ def test_consolidated_quality_and_codec_gates(workflow_doc, step_named):
 
     lean_run = step_named(steps, "Check reporting and lean build profiles")["run"]
     assert "--test cli_integration" in lean_run
-    assert "--features live --test cli_integration --test live_integration" in lean_run
+    assert "--features live --test cli_integration --test live_integration -- --skip live_namespace" in lean_run
 
     no_wb_args = shlex.split(step_named(steps, "Check CLI without the recovery workbench")["run"])
     assert "--no-default-features" in no_wb_args

@@ -87,13 +87,14 @@ fn assert_rejected(out: &Output, marker: &Path) {
 #[test]
 fn child_rejects_unproved_and_current_namespace() -> TestResult {
     let (dir, marker) = setup_fake_capture()?;
-    let out = isolated_child::exact_command("endpoint::strace_correlate_io_captured_packets")?
-        .env(CHILD_MODE, "1")
-        .env_remove(PARENT_FDS)
-        .env_remove(PARENT_UID)
-        .env("L2_TEST_CAPTURE_MARKER", &marker)
-        .env("PATH", dir.path())
-        .output()?;
+    let out =
+        isolated_child::exact_command("endpoint::artifacts::strace_correlate_io_captured_packets")?
+            .env(CHILD_MODE, "1")
+            .env_remove(PARENT_FDS)
+            .env_remove(PARENT_UID)
+            .env("L2_TEST_CAPTURE_MARKER", &marker)
+            .env("PATH", dir.path())
+            .output()?;
     assert_rejected(&out, &marker);
 
     let (dir, marker) = setup_fake_capture()?;
@@ -108,7 +109,7 @@ fds = [os.open('/proc/self/ns/' + n, os.O_RDONLY) for n in ('user', 'mnt', 'net'
 for fd in fds: os.set_inheritable(fd, True)
 os.environ['L2_TEST_ENDPOINT_PARENT_FDS'] = ','.join(map(str, fds))
 os.environ['L2_TEST_ENDPOINT_PARENT_UID'] = str(os.getuid())
-os.execv(sys.argv[1], [sys.argv[1], '--exact', 'endpoint::strace_correlate_io_captured_packets', '--nocapture'])
+os.execv(sys.argv[1], [sys.argv[1], '--exact', 'endpoint::artifacts::strace_correlate_io_captured_packets', '--nocapture'])
 ";
     let out = Command::new("python3")
         .args(["-c", launcher])
