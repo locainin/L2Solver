@@ -2,6 +2,27 @@ use super::support::*;
 use l2_discovery::NetworkAddress;
 
 #[test]
+fn repeated_rows_keep_key_order_and_first_packet_at_capacity() -> TestResult {
+    let report = assess_limit_frames(
+        l2_audit::SurveyLimits::default().with_forensic_records(32)?,
+        (1..=32)
+            .rev()
+            .chain(1..=33)
+            .chain([1])
+            .map(|n| traffic(SECOND_MAC, [192, 0, 2, n])),
+    )?;
+    let rows = &report.forensics.communications;
+    assert_eq!(rows.len(), 32);
+    for (row, n) in rows.iter().zip(1..=32) {
+        assert_eq!(row.destination, NetworkAddress::Ipv4([192, 0, 2, n]));
+        assert_eq!(row.packet, u64::from(33 - n));
+        assert_eq!(row.frames, if n == 1 { 3 } else { 2 });
+    }
+    assert_limited(&report, l2_audit::ResourceLimit::ForensicRecords);
+    Ok(())
+}
+
+#[test]
 fn ordinary_traffic_vlan_scopes_and_unparsed_ip() -> TestResult {
     let pkt = cap(traffic(SECOND_MAC, ADDRESS), 0)?;
     let rep = assess([pkt.clone(), pkt])?;

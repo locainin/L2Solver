@@ -10,6 +10,23 @@ use l2_core::{EthernetFrame, VlanTag, VlanTags};
 use l2_discovery::{Fingerprint, IdentityRole, NetworkAddress, Protocol, ProtocolIdentity};
 use std::collections::{HashMap, HashSet};
 
+// The inventory and report maps start empty and only grow. Direct comparison avoids
+// hashing composite keys for small tables while bounding the scan as the file grows
+const DIRECT_LOOKUP_LIMIT: usize = 4;
+
+pub fn lookup_mut<'a, K: Eq + std::hash::Hash, V>(
+    entries: &'a mut HashMap<K, V>,
+    key: &K,
+) -> Option<&'a mut V> {
+    if entries.len() <= DIRECT_LOOKUP_LIMIT {
+        entries
+            .iter_mut()
+            .find_map(|(candidate, value)| (candidate == key).then_some(value))
+    } else {
+        entries.get_mut(key)
+    }
+}
+
 type VlanKey = (u32, u32, VlanTags);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -98,7 +115,13 @@ pub fn ethernet(
     let scope = (interface.section, interface.index);
     // MAC and VLAN facts are independent observations from the same valid frame
     let mac_key = (scope.0, scope.1, frame.source);
-    if !tracker.mac_keys.contains(&mac_key)
+    // A small capture often repeats the same source on one or two interfaces
+    let known = if tracker.mac_keys.len() <= DIRECT_LOOKUP_LIMIT {
+        tracker.mac_keys.iter().any(|key| *key == mac_key)
+    } else {
+        tracker.mac_keys.contains(&mac_key)
+    };
+    if !known
         && reserve(
             &mut tracker.mac_facts,
             tracker.max_mac_facts,
@@ -243,7 +266,7 @@ pub fn protocol_identity(
         vlan_tags,
         vlan_aux: vlan_context.1.map(|tag| (tag.tpid, tag.tci)),
     };
-    if let Some(index) = tracker.identity_indexes.get(&key) {
+    if let Some(index) = lookup_mut(&mut tracker.identity_indexes, &key) {
         if let Some(observation) = interface.identities.get_mut(*index) {
             observation.frames += 1;
         }

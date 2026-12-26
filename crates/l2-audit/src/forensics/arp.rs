@@ -45,16 +45,17 @@ impl ForensicTracker {
             target_mac: arp.target_mac,
             target_ip: arp.target_ip,
         };
-        let mut changed = if let Some(count) = self.arp_observations.get_mut(&key) {
-            count.frames += 1;
-            false
-        } else if self.try_reserve_new(can_reference, status) {
-            self.arp_observations
-                .insert(key, PacketCount { frames: 1, packet });
-            true
-        } else {
-            return false;
-        };
+        let mut changed =
+            if let Some(count) = inventory::lookup_mut(&mut self.arp_observations, &key) {
+                count.frames += 1;
+                false
+            } else if self.try_reserve_new(can_reference, status) {
+                self.arp_observations
+                    .insert(key, PacketCount { frames: 1, packet });
+                true
+            } else {
+                return false;
+            };
         if arp.is_binding_claim() && scope.supports_binding_comparison() {
             changed |= self.binding(scope, arp, packet, can_reference, status);
         }
@@ -70,7 +71,8 @@ impl ForensicTracker {
         status: &mut ResourceLimitStatus,
     ) -> bool {
         let key = (scope, NetworkAddress::Ipv4(arp.sender_ip));
-        let pending_change = if let Some(previous) = self.bindings.get(&key) {
+        let pending_change = if let Some(previous) = inventory::lookup_mut(&mut self.bindings, &key)
+        {
             if previous.mac == arp.sender_mac {
                 return false;
             }
@@ -116,6 +118,10 @@ impl ForensicTracker {
         can_reference: bool,
         status: &mut ResourceLimitStatus,
     ) -> bool {
+        // A pending index always refers to an existing change in this append-only list
+        if self.arp_changes.is_empty() {
+            return false;
+        }
         // Omitted facts stop all later correlation, so a stale claim cannot complete a chain
         if status.is_reached(ResourceLimit::ForensicRecords) {
             return false;

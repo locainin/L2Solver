@@ -39,7 +39,7 @@ impl ForensicTracker {
             ports: ip.ports(),
             fragmented: ip.fragmented,
         };
-        if let Some(count) = self.communications.get_mut(&key) {
+        if let Some(count) = inventory::lookup_mut(&mut self.communications, &key) {
             count.frames += 1;
             return false;
         }
