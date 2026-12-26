@@ -12,5 +12,5 @@ priority = 100
 
 # Let shorter tests fill the second worker while these late-finishing cases run
 [[profile.ci.overrides]]
-filter = "test(::default_recovery_retains_) | test(::clear_record_headers_do_not_admit_) | test(::widened_search_still_retains_)"
+filter = "test(::default_recovery_retains_) | test(::clear_record_headers_do_not_admit_) | test(::widened_search_still_retains_) | test(::deep_recovery_preserves_normal_exact_artifact_)"
 priority = 50

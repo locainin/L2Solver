@@ -168,7 +168,7 @@ def test_shared_nextest_archive_and_scoped_runner(workflow_doc, step_named):
     )
     long_cases = (
         "test(::default_recovery_retains_) | test(::clear_record_headers_do_not_admit_) | "
-        "test(::widened_search_still_retains_)"
+        "test(::widened_search_still_retains_) | test(::deep_recovery_preserves_normal_exact_artifact_)"
     )
     assert overrides == [
         {"filter": early, "priority": 100},
@@ -259,6 +259,22 @@ def test_python_uses_the_system_allocator_cli(workflow_doc, step_named, step_ind
     assert "pytest -q tests/benchmarks tests/scripts tests/lab/linux" in regressions["run"]
 
 
+def test_lean_checks_follow_the_system_allocator_tests(workflow_doc, step_named, step_commands):
+    job = workflow_doc["jobs"]["python"]
+    steps = job["steps"]
+    lean = step_named(steps, "Check reporting and lean build profiles")
+    # Run the Python consumers before Cargo replaces target/debug/l2solver
+    assert steps.index(step_named(steps, "Run Python benchmark regressions")) < steps.index(lean)
+    assert lean["if"] == "${{ !cancelled() }}"
+    assert job["env"]["CARGO_PROFILE_DEV_DEBUG"] == job["env"]["CARGO_PROFILE_TEST_DEBUG"] == "0"
+    assert step_commands(lean) == [
+        ["cargo", "test", "--locked", "-p", "l2-cli", "--no-default-features", "--test", "cli_integration"],
+        ["cargo", "build", "--locked", "-p", "l2-helper", "--bin", "l2-capture-helper"],
+        ["cargo", "test", "--locked", "-p", "l2-cli", "--no-default-features", "--features", "live",
+         "--test", "cli_integration", "--test", "live_integration", "--", "--skip", "live_namespace"],
+    ]
+
+
 def test_consolidated_quality_and_codec_gates(workflow_doc, step_named):
     steps = workflow_doc["jobs"]["quality"]["steps"]
     setup = step_named(steps, "Install the qualified compiler")["run"]
@@ -275,13 +291,19 @@ def test_consolidated_quality_and_codec_gates(workflow_doc, step_named):
         "--lib", "--test", "workbench", "artifact::",
     ]
 
-    lean_run = step_named(steps, "Check reporting and lean build profiles")["run"]
-    assert "--test cli_integration" in lean_run
-    assert "--features live --test cli_integration --test live_integration -- --skip live_namespace" in lean_run
-
     passive_doc = yaml.safe_load(PASSIVE_CODECS.read_text())
     miri_run = passive_doc["jobs"]["miri"]["steps"][-1]["run"]
     assert miri_run == "cargo miri test --locked -j2 -p l2-codecs --test codecs"
+
+
+def test_excluded_workspace_keeps_the_full_debug_test_suite(workflow_doc, step_named):
+    job = workflow_doc["jobs"]["fuzz"]
+    assert job.get("env", {}) == {
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+    }
+    run = step_named(job["steps"], "Run excluded-workspace regression tests")
+    assert run["run"] == "cargo test --manifest-path fuzz/Cargo.toml --tests --locked"
 
 
 def test_qualification_archives_build_independently(workflow_doc, step_named, step_commands):
@@ -398,6 +420,6 @@ def test_runner_shares_verified_downloads(runner_doc, step_named, step_index):
     assert restore["with"]["path"] == "${{ runner.temp }}/apt-downloads/"
     assert "hashFiles(" in restore["with"]["key"] and "noble" in restore["with"]["key"]
     assert "inputs.suite == 'package'" in save["if"] and "refs/heads/dev" in save["if"]
-    assert restore["if"] == step_named(steps, "Install TShark")["if"]
+    assert restore["if"] == "inputs.suite == 'tests' || inputs.suite == 'active' || inputs.suite == 'package'"
     assert steps.index(restore) < step_index(steps, "Install candidate check tools")
     assert step_index(steps, "Install TShark") < steps.index(save)

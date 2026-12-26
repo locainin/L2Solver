@@ -142,6 +142,8 @@ jobs:
     timeout-minutes: 20
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Check out the requested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -159,9 +161,6 @@ jobs:
 
       # Reuse the integration tests' CLI for both Python smoke tests. Workbench uses jemalloc
       - name: Check CLI without the recovery workbench
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_PROFILE_TEST_DEBUG: "0"
         run: >-
           cargo test --locked -p l2-cli --no-default-features
           --features playbook,daemon --bin l2solver
@@ -177,6 +176,15 @@ jobs:
           command -v heaptrack_print
           /usr/bin/python3 -m pytest -q tests/benchmarks tests/scripts tests/lab/linux \
             -p subtests --junitxml="$RUNNER_TEMP/python-regressions.xml"
+
+      # Reuse the lean CLI dependencies after Python has finished with its binary
+      - name: Check reporting and lean build profiles
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p l2-cli --no-default-features --test cli_integration
+          cargo build --locked -p l2-helper --bin l2-capture-helper
+          # The namespace case runs separately in the test shards and package checks
+          cargo test --locked -p l2-cli --no-default-features --features live --test cli_integration --test live_integration -- --skip live_namespace
 
       - name: Upload Python test results
         if: always()
@@ -233,13 +241,6 @@ jobs:
         run: >-
           cargo test --locked -p l2-workbench --no-default-features
           --lib --test workbench artifact::
-
-      - name: Check reporting and lean build profiles
-        run: |
-          cargo test --locked -p l2-cli --no-default-features --test cli_integration
-          cargo build --locked -p l2-helper --bin l2-capture-helper
-          # live_namespace requires the AppArmor userns profile from prepare-test-runner and runs in tests and package
-          cargo test --locked -p l2-cli --no-default-features --features live --test cli_integration --test live_integration -- --skip live_namespace
 
       - name: Run documentation tests
         env:
@@ -319,6 +320,10 @@ jobs:
     name: Excluded fuzz workspace regressions
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # This separate workspace builds its own dependencies. Keep test assertions enabled
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Check out the requested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

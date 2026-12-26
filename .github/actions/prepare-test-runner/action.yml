@@ -7,9 +7,9 @@ inputs:
 runs:
   using: composite
   steps:
-    # The package job starts before the shards and downloads the same pinned TShark set
+    # The package job also downloads the common packages used by every test shard
     - name: Restore APT downloads
-      if: inputs.suite == 'tests' || inputs.suite == 'package'
+      if: inputs.suite == 'tests' || inputs.suite == 'active' || inputs.suite == 'package'
       id: apt-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
