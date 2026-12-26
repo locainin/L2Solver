@@ -9,7 +9,7 @@ use crate::{Limits, ReceiveEvent, StopReason};
 
 mod support {
     use crate as l2_active;
-    include!("../support/mod.rs");
+    include!("../support/link.rs");
 }
 
 fn limits(packets: u32, bytes: u64) -> Result<Limits, Box<dyn Error>> {

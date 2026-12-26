@@ -18,6 +18,5 @@ pub use build::{
 pub use select::is_excluded_path;
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    include!("../../tests/package/publication.rs");
-}
+#[path = "../../tests/package/publication.rs"]
+mod tests;

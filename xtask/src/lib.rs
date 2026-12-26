@@ -8,3 +8,4 @@ mod corpus;
 pub mod dependency_policy;
 pub mod package;
 pub mod process;
+pub mod structure;

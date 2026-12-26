@@ -2118,9 +2118,11 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "proc-macro2",
  "rustix",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "tempfile",
 ]
 

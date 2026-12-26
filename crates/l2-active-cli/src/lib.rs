@@ -35,7 +35,7 @@ mod observer_argument_tests;
 mod observer_session_tests;
 
 #[cfg(all(test, target_os = "linux"))]
-#[path = "../../l2-active/tests/support/mod.rs"]
+#[path = "../../l2-active/tests/support/link.rs"]
 mod test_support;
 
 #[cfg(all(test, target_os = "linux"))]
