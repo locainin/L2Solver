@@ -40,10 +40,13 @@ pub(super) fn configure(connection: &Connection, options: Options) -> Result<()>
     Ok(())
 }
 
-pub(super) fn create(connection: &Connection) -> Result<()> {
-    connection.pragma_update(None, "application_id", APPLICATION_ID)?;
-    connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    connection.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+pub(super) fn create(connection: &mut Connection) -> Result<()> {
+    connection.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
+    // Commit the schema and its version together, with one durable journal cycle
+    let schema = connection.transaction()?;
+    schema.pragma_update(None, "application_id", APPLICATION_ID)?;
+    schema.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    schema.execute_batch("
         CREATE TABLE sources(id INTEGER PRIMARY KEY, sha256 TEXT UNIQUE, label TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, packets INTEGER NOT NULL DEFAULT 0, unsupported INTEGER NOT NULL DEFAULT 0, collection_summary TEXT) STRICT;
         CREATE TABLE contexts(id INTEGER PRIMARY KEY, value TEXT NOT NULL UNIQUE) STRICT;
         CREATE TABLE scopes(id INTEGER PRIMARY KEY, value BLOB NOT NULL UNIQUE) STRICT;
@@ -57,6 +60,7 @@ pub(super) fn create(connection: &Connection) -> Result<()> {
         CREATE TABLE dns_exchanges(source INTEGER NOT NULL REFERENCES sources(id), response INTEGER NOT NULL, request INTEGER, status TEXT NOT NULL, questions TEXT NOT NULL, PRIMARY KEY(source,response), FOREIGN KEY(source,response) REFERENCES packets(source,number), FOREIGN KEY(source,request) REFERENCES packets(source,number)) WITHOUT ROWID, STRICT;
         CREATE TABLE dns_addresses(source INTEGER NOT NULL REFERENCES sources(id), scope INTEGER NOT NULL REFERENCES scopes(id), response INTEGER NOT NULL, request INTEGER, requester BLOB NOT NULL, address BLOB NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, status TEXT NOT NULL, owner BLOB NOT NULL, PRIMARY KEY(source,response,offset), FOREIGN KEY(source,response) REFERENCES dns_exchanges(source,response)) WITHOUT ROWID, STRICT;
         CREATE INDEX dns_addresses_address ON dns_addresses(source,address,response);")?;
+    schema.commit()?;
     Ok(())
 }
 
@@ -91,3 +95,7 @@ pub(super) fn validate(connection: &Connection) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/store/schema.rs"]
+mod tests;

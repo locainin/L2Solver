@@ -360,3 +360,58 @@ fn integrity_verification_facts_retained_packets() -> TestResult {
     assert!(store.verify_sources().is_err());
     Ok(())
 }
+
+#[test]
+fn verification_rejects_duplicate_rows_in_a_rebuilt_table() -> TestResult {
+    let (tmp, mut store) = temp_store()?;
+    ingest(&mut store, "source", &[private_ip_frame(b"verify")?])?;
+    let conn = super::open_db(tmp.path())?;
+    // An imported copy can have all the right values but lack the original primary key
+    conn.execute_batch(
+        "ALTER TABLE shared_facts RENAME TO original_facts;
+         CREATE TABLE shared_facts AS SELECT * FROM original_facts;
+         INSERT INTO shared_facts SELECT * FROM original_facts WHERE kind='packet_bytes';",
+    )?;
+    let error = store
+        .verify_sources()
+        .err()
+        .ok_or("accepted duplicate facts")?;
+    assert!(
+        error
+            .to_string()
+            .contains("indexed shared_facts facts disagree")
+    );
+    conn.execute_batch(
+        "DROP TABLE shared_facts;
+         ALTER TABLE original_facts RENAME TO shared_facts;",
+    )?;
+    store.verify_sources()?;
+    Ok(())
+}
+
+#[test]
+fn verification_rejects_missing_extra_and_changed_facts() -> TestResult {
+    // Change one row at a time, including a nullable column outside the primary key
+    for change in [
+        "UPDATE shared_facts SET scope=NULL WHERE kind='packet_bytes'",
+        "UPDATE shared_facts SET length=length+1 WHERE kind='packet_bytes'",
+        "INSERT INTO shared_facts SELECT kind,zeroblob(32),source,packet,scope,offset,length
+         FROM shared_facts WHERE kind='packet_bytes'",
+        "DELETE FROM shared_facts WHERE kind='packet_bytes'",
+    ] {
+        let (tmp, mut store) = temp_store()?;
+        ingest(&mut store, "source", &[private_ip_frame(b"verify")?])?;
+        let conn = super::open_db(tmp.path())?;
+        assert_eq!(conn.execute(change, [])?, 1);
+        let error = store
+            .verify_sources()
+            .err()
+            .ok_or("accepted changed fact set")?;
+        assert!(
+            error
+                .to_string()
+                .contains("indexed shared_facts facts disagree")
+        );
+    }
+    Ok(())
+}

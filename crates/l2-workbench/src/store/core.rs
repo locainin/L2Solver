@@ -36,12 +36,12 @@ impl Store {
         let sources = paths::Directory::open(&directory.path().join("sources"))?;
         // SQLite resolves its pathname for journal files; it needs the checked physical path
         let database_path = fs::canonicalize(&path)?;
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             &database_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         schema::configure(&connection, options)?;
-        schema::create(&connection)?;
+        schema::create(&mut connection)?;
         Ok(Self {
             connection,
             directory,
