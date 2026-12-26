@@ -125,11 +125,11 @@ mod mka;
 mod pagp;
 #[path = "suites/pppoe.rs"]
 mod pppoe;
-#[path = "suites/regressions.rs"]
+#[path = "suites/regressions/mod.rs"]
 mod regressions;
 #[path = "suites/router_dhcpv6.rs"]
 mod router_dhcpv6;
 #[path = "suites/udld.rs"]
 mod udld;
-#[path = "suites/vxlan.rs"]
+#[path = "suites/vxlan/mod.rs"]
 mod vxlan;
