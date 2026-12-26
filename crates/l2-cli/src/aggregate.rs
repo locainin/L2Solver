@@ -1,6 +1,7 @@
 //! Offline totals count observations per sensor, including overlapping captures
 
 mod history;
+mod reader;
 mod render;
 mod windows;
 use crate::{
@@ -9,9 +10,13 @@ use crate::{
 };
 use l2_discovery::Protocol;
 use serde::{Deserialize, Deserializer, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::{collections::BTreeSet, error::Error, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    io::Write,
+    path::Path,
+    thread,
+};
 
 #[derive(Serialize)]
 struct Aggregate<'a> {
@@ -26,7 +31,7 @@ struct Aggregate<'a> {
 }
 
 #[derive(Serialize)]
-pub struct Sensor<'a> {
+struct Sensor<'a> {
     label: &'a str,
     sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,10 +251,23 @@ struct Exposure {
 }
 
 fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    if String::deserialize(deserializer)?.is_empty() {
-        return Err(serde::de::Error::custom("empty assessment field"));
+    // Validate borrowed or unescaped strings without retaining an owned copy
+    struct Nonempty;
+    impl serde::de::Visitor<'_> for Nonempty {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a nonempty assessment field")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
+            if value.is_empty() {
+                return Err(E::custom("empty assessment field"));
+            }
+            Ok(())
+        }
     }
-    Ok(())
+    deserializer.deserialize_str(Nonempty)
 }
 
 impl WiredQuality {
@@ -388,7 +406,8 @@ impl Report {
 }
 
 pub fn validate(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let report = read(input::regular_no_follow(path)?, "report")?;
+    let file = input::regular_no_follow(path)?;
+    let report = thread::scope(|scope| reader::Reader::new(scope).read(file, "report"))?;
     output::write_json_named(
         &report,
         output,
@@ -396,13 +415,6 @@ pub fn validate(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Erro
         "report JSON",
     )?;
     Ok(())
-}
-
-pub fn read(file: input::InputFile, label: &str) -> Result<Sensor<'_>, Box<dyn Error>> {
-    // Hash the same bounded bytes that are parsed, even if the source changes on disk
-    let bytes = bounded_json::read_bytes(file, u64::try_from(output::MAX_SURVEY_JSON_BYTES)?)?;
-    let report: Report = serde_json::from_slice(&bytes).map_err(|_| "invalid assessment report")?;
-    report.summarize(label, l2_core::hex::encode_hex(&Sha256::digest(&bytes)))
 }
 
 #[cfg(feature = "playbook")]
@@ -434,32 +446,37 @@ pub fn execute(
         return Err("time windows must match sensor labels".into());
     }
     let mut files = BTreeSet::new();
-    let mut sensors = Vec::new();
+    let mut sensors = Vec::with_capacity(sources.len());
     let mut totals = Counts::default();
-    for (label, path) in sources {
-        let file =
-            input::regular(path).map_err(|_| format!("cannot open sensor report for {label}"))?;
-        // Compare the opened file identity on Linux to catch hard links and aliases
-        #[cfg(target_os = "linux")]
-        let identity = {
-            let stat = rustix::fs::fstat(&file)?;
-            (stat.st_dev, stat.st_ino)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let identity = path.canonicalize()?;
-        if !files.insert(identity) {
-            return Err("duplicate sensor report file".into());
+    thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let mut reader = reader::Reader::new(scope);
+        for (label, path) in sources {
+            let file = input::regular(path)
+                .map_err(|_| format!("cannot open sensor report for {label}"))?;
+            // Compare the opened file identity on Linux to catch hard links and aliases
+            #[cfg(target_os = "linux")]
+            let identity = {
+                let stat = rustix::fs::fstat(&file)?;
+                (stat.st_dev, stat.st_ino)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let identity = path.canonicalize()?;
+            if !files.insert(identity) {
+                return Err("duplicate sensor report file".into());
+            }
+            // Parser diagnostics may quote untrusted strings from the report
+            let mut sensor = reader
+                .read(file, label)
+                .map_err(|_| format!("invalid or oversized sensor report for {label}"))?;
+            sensor.declared_window = windows.remove(label);
+            if let Some(window) = &sensor.declared_window {
+                sensor.digest_verified = window.verify(&sensor.sha256)?;
+            }
+            totals.add(&sensor.counts)?;
+            sensors.push(sensor);
         }
-        // Parser diagnostics may quote untrusted strings from the report
-        let mut sensor = read(file, label)
-            .map_err(|_| format!("invalid or oversized sensor report for {label}"))?;
-        sensor.declared_window = windows.remove(label);
-        if let Some(window) = &sensor.declared_window {
-            sensor.digest_verified = window.verify(&sensor.sha256)?;
-        }
-        totals.add(&sensor.counts)?;
-        sensors.push(sensor);
-    }
+        Ok(())
+    })?;
     let aggregate = Aggregate {
         schema_version: 1,
         analysis_complete: sensors.iter().all(|sensor| sensor.analysis_complete),
@@ -492,7 +509,7 @@ fn sources(sensors: &[String]) -> Result<Vec<(&str, &Path)>, Box<dyn Error>> {
     }
     // Validate every mapping before opening any files
     let mut labels = BTreeSet::new();
-    let mut sources = Vec::new();
+    let mut sources = Vec::with_capacity(sensors.len());
     for sensor in sensors {
         let (label, path) = sensor
             .split_once('=')

@@ -8,11 +8,21 @@ pub fn read<T: DeserializeOwned>(reader: impl Read, maximum: u64) -> Result<T, B
 }
 
 pub fn read_bytes(reader: impl Read, maximum: u64) -> Result<Vec<u8>, Box<dyn Error>> {
-    let probe = maximum.checked_add(1).ok_or("JSON size limit overflow")?;
     let mut bytes = Vec::new();
-    reader.take(probe).read_to_end(&mut bytes)?;
+    read_into(reader, maximum, &mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn read_into(
+    reader: impl Read,
+    maximum: u64,
+    bytes: &mut Vec<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let probe = maximum.checked_add(1).ok_or("JSON size limit overflow")?;
+    bytes.clear();
+    reader.take(probe).read_to_end(bytes)?;
     if u64::try_from(bytes.len())? > maximum {
         return Err("JSON input exceeds its byte limit".into());
     }
-    Ok(bytes)
+    Ok(())
 }
