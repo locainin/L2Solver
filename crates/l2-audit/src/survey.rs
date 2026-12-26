@@ -213,7 +213,7 @@ impl Survey {
         self.quality.frames = sequence;
         let id = packet.metadata().interface();
         let key = (id.section, id.index);
-        if !self.interfaces.contains_key(&key) && self.interfaces.len() == MAX_INTERFACES {
+        if self.interfaces.len() == MAX_INTERFACES && !self.interfaces.contains_key(&key) {
             return Err(AuditError::Limit("interface count"));
         }
         let interface = self

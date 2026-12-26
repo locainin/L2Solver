@@ -2,6 +2,47 @@ use super::support::*;
 use l2_discovery::NetworkAddress;
 
 #[test]
+fn repeated_rows_keep_key_order_and_first_packet_at_capacity() -> TestResult {
+    let report = assess_limit_frames(
+        l2_audit::SurveyLimits::default().with_forensic_records(32)?,
+        (1..=32)
+            .rev()
+            .chain(1..=33)
+            .chain([1])
+            .map(|n| traffic(SECOND_MAC, [192, 0, 2, n])),
+    )?;
+    let rows = &report.forensics.communications;
+    assert_eq!(rows.len(), 32);
+    for (row, n) in rows.iter().zip(1..=32) {
+        assert_eq!(row.destination, NetworkAddress::Ipv4([192, 0, 2, n]));
+        assert_eq!(row.packet, u64::from(33 - n));
+        assert_eq!(row.frames, if n == 1 { 3 } else { 2 });
+    }
+    assert_limited(&report, l2_audit::ResourceLimit::ForensicRecords);
+    Ok(())
+}
+
+#[test]
+fn repeated_rows_keep_distinct_addresses_and_scopes() -> TestResult {
+    let base = traffic(SECOND_MAC, ADDRESS);
+    let mut ipv6 = vec![0x60, 0, 0, 0, 0, 0, 59, 64];
+    ipv6.extend_from_slice(&[0; 32]);
+    let rows = [
+        base.clone(),
+        traffic(FIRST_MAC, ADDRESS),
+        tagged(&base, 2)?,
+        tagged(&base, 3)?,
+        traffic(SECOND_MAC, [192, 0, 2, 2]),
+        ethernet(CLIENT_MAC, SECOND_MAC, 0x86dd, &ipv6),
+    ];
+    let report = assess_frames(rows.iter().chain(rows.iter().rev()).cloned())?;
+    let communications = &report.forensics.communications;
+    assert_eq!(communications.len(), rows.len());
+    assert!(communications.iter().all(|entry| entry.frames == 2));
+    Ok(())
+}
+
+#[test]
 fn ordinary_traffic_vlan_scopes_and_unparsed_ip() -> TestResult {
     let pkt = cap(traffic(SECOND_MAC, ADDRESS), 0)?;
     let rep = assess([pkt.clone(), pkt])?;
