@@ -126,16 +126,17 @@ fn compare_facts(store: &Store) -> Result<()> {
             "source,scope,response,request,requester,address,offset,length,status,owner",
         ),
     ] {
-        for (first, second) in [("main", "verify_expected"), ("verify_expected", "main")] {
-            let query = format!(
-                "SELECT EXISTS(SELECT {columns} FROM {first}.{table} EXCEPT SELECT {columns} FROM {second}.{table})"
-            );
-            let differs: bool = store.connection.query_row(&query, [], |row| row.get(0))?;
-            if differs {
-                return Err(invalid(format!(
-                    "indexed {table} facts disagree with original capture"
-                )));
-            }
+        // Each projection includes the scratch table's primary key. If every distinct
+        // expected row is present, equal counts rule out both extra and duplicate rows
+        let query = format!(
+            "SELECT (SELECT COUNT(*) FROM verify_expected.{table}) != (SELECT COUNT(*) FROM main.{table})
+             OR EXISTS(SELECT {columns} FROM verify_expected.{table} EXCEPT SELECT {columns} FROM main.{table})"
+        );
+        let differs: bool = store.connection.query_row(&query, [], |row| row.get(0))?;
+        if differs {
+            return Err(invalid(format!(
+                "indexed {table} facts disagree with original capture"
+            )));
         }
     }
     Ok(())
