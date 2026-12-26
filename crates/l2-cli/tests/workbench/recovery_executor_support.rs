@@ -32,14 +32,22 @@ pub(super) fn run_pair<T: Send, R: Send>(
     [first, second]: [T; 2],
     run: impl Fn(T) -> TestResult<R> + Sync,
 ) -> TestResult<[R; 2]> {
+    run_together(|| run(first), || run(second)).map(Into::into)
+}
+
+// Only the first result crosses a thread boundary
+pub(super) fn run_together<L: Send, R>(
+    first: impl FnOnce() -> TestResult<L> + Send,
+    second: impl FnOnce() -> TestResult<R>,
+) -> TestResult<(L, R)> {
     std::thread::scope(|scope| {
         // TestResult's boxed error cannot cross the thread boundary
-        let worker = scope.spawn(|| run(first).map_err(|error| error.to_string()));
-        let right = run(second);
+        let worker = scope.spawn(|| first().map_err(|error| error.to_string()));
+        let right = second();
         let left = worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-        Ok([left, right?])
+        Ok((left, right?))
     })
 }
 
