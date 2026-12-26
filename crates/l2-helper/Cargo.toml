@@ -13,7 +13,6 @@ default = ["live"]
 live = ["dep:l2-capture", "dep:l2-live", "dep:l2-io"]
 
 [dependencies]
-l2-helper-protocol.workspace = true
 nix = { workspace = true, features = ["dir", "fs", "socket", "user", "process"] }
 
 [dev-dependencies]

@@ -9,13 +9,11 @@ publish = false
 workspace = true
 
 [dependencies]
-l2-canary.workspace = true
 l2-capture.workspace = true
 l2-codecs.workspace = true
 l2-core.workspace = true
 l2-discovery.workspace = true
 l2-pcap.workspace = true
-l2-segmentation.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
