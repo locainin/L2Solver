@@ -812,13 +812,11 @@ dependencies = [
 name = "l2-audit"
 version = "0.2.0"
 dependencies = [
- "l2-canary",
  "l2-capture",
  "l2-codecs",
  "l2-core",
  "l2-discovery",
  "l2-pcap",
- "l2-segmentation",
  "serde",
  "serde_json",
  "sha2",
@@ -908,7 +906,6 @@ dependencies = [
 name = "l2-helper"
 version = "0.1.0"
 dependencies = [
- "l2-helper-protocol",
  "nix",
  "rustix",
 ]
