@@ -15,7 +15,6 @@ PASSIVE_CODECS = ROOT / ".github/workflows/passive-codecs.yml"
 TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
 CACHE_SAVE = "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 CACHE_RESTORE = "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-TEST_HELPER = "${{ runner.temp }}/l2solver-active-helper"
 APPROVED_ACTIONS = {
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
     CACHE_SAVE,
@@ -40,7 +39,7 @@ def assert_cache_transfer(save_step, restore_step, prefix):
     # A failed-job rerun must reuse the successful producer from the same run
     assert save["key"] == restore["key"] == expected
     paths = (
-        ["${{ runner.temp }}/l2solver-tests.tar.zst", TEST_HELPER]
+        ["${{ runner.temp }}/l2solver-tests.tar.zst"]
         if prefix == "nextest"
         else ["${{ runner.temp }}/l2solver-dist/"]
     )
@@ -66,7 +65,7 @@ def test_cache_pair(workflow_doc, step_named, producer, consumer, save_name, res
     if prefix == "candidate":
         assert jobs[consumer]["if"] == TAG_CONDITION and producer in jobs[consumer]["needs"]
     else:
-        assert jobs[consumer]["needs"] == producer
+        assert producer in jobs[consumer]["needs"]
 
 
 def test_action_pins_and_permissions(workflow_doc, runner_doc, cache_doc, all_steps):
@@ -146,7 +145,7 @@ def test_shared_nextest_archive_and_scoped_runner(workflow_doc, step_named):
     assert "--build-jobs" not in archive_run
 
     tests = jobs["tests"]
-    assert tests["needs"] == "prepare_tests"
+    assert tests["needs"] == ["prepare_tests", "prepare_qualification"]
     assert tests["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 9))}}
     nextest_run = step_named(tests["steps"], "Run workspace tests with Nextest")["run"]
     for fragment in (
@@ -155,7 +154,6 @@ def test_shared_nextest_archive_and_scoped_runner(workflow_doc, step_named):
         "--property=MemoryMax=infinity",
         "--archive-file",
         "--profile ci",
-        "--test-threads 2",
         "--no-tests fail",
         "--no-fail-fast",
     ):
@@ -176,17 +174,21 @@ def test_shared_nextest_archive_and_scoped_runner(workflow_doc, step_named):
     ]
 
 
-def test_shards_cover_both_sides_of_one_filter(workflow_doc, step_named):
+def test_shards_cover_both_sides_of_one_filter(workflow_doc, step_named, tmp_path):
     job = workflow_doc["jobs"]["tests"]
     step = step_named(job["steps"], "Run workspace tests with Nextest")
     assert step["env"]["SHARD"] == "${{ matrix.shard }}"
     # Exercise the actual shell selection with a harmless substitute for systemd-run
     command = "set -eu\nsystemd-run() { printf '%s\\n' \"$@\"; }\n" + step["run"]
+    helper = tmp_path / "qualification/l2solver-active-helper"
+    helper.parent.mkdir()
+    helper.symlink_to("/bin/true")
     for shard in job["strategy"]["matrix"]["shard"]:
-        env = {"SHARD": str(shard), "L2_TEST_ACTIVE_HELPER": "/bin/true", "RUNNER_TEMP": ".", "GITHUB_WORKSPACE": "."}
+        env = {"SHARD": str(shard), "RUNNER_TEMP": str(tmp_path), "GITHUB_WORKSPACE": "."}
         args = subprocess.check_output(["bash", "-c", command], env=env, text=True).splitlines()
         assert args.count("-E") == 1
         selector = args[args.index("-E") + 1]
+        assert args[args.index("--test-threads") + 1] == ("2" if shard == 8 else "3")
         if shard == 8:
             assert selector == "package(/^l2-active(-|$)/)" and "--partition" not in args
         else:
@@ -194,19 +196,23 @@ def test_shards_cover_both_sides_of_one_filter(workflow_doc, step_named):
             assert args[args.index("--partition") + 1] == f"hash:{shard}/7"
 
 
-def test_shards_share_the_default_feature_helper(workflow_doc, step_named, step_index, step_commands):
+def test_active_shard_reuses_the_default_feature_helper(workflow_doc, step_named, step_index, step_commands):
     jobs = workflow_doc["jobs"]
-    steps = jobs["prepare_tests"]["steps"]
+    steps = jobs["prepare_qualification"]["steps"]
     build = "Build the CLI test helper"
-    # Both builds write the same target path, so archive the all-features binary first
-    assert step_index(steps, "Archive all workspace test targets") < step_index(steps, build)
-    assert step_index(steps, build) < step_index(steps, "Save the shared test archive")
+    save = "Save the qualification tests"
+    assert step_index(steps, "Archive the qualification tests") < step_index(steps, build) < step_index(steps, save)
     assert step_commands(step_named(steps, build)) == [
         ["cargo", "build", "--locked", "--package", "l2-active-linux", "--bin", "l2solver-active-helper"],
-        ["install", "-m", "0755", "target/debug/l2solver-active-helper", "$RUNNER_TEMP/l2solver-active-helper"],
+        ["install", "-m", "0755", "$CARGO_TARGET_DIR/debug/l2solver-active-helper",
+         "$RUNNER_TEMP/qualification/l2solver-active-helper"],
     ]
-    run = step_named(jobs["tests"]["steps"], "Run workspace tests with Nextest")
-    assert run["env"]["L2_TEST_ACTIVE_HELPER"] == TEST_HELPER
+    tests = jobs["tests"]["steps"]
+    restore = step_named(tests, "Restore the CLI test helper")
+    assert restore["if"] == "matrix.shard == 8" and restore["uses"] == CACHE_RESTORE
+    assert restore["with"] == {**step_named(steps, save)["with"], "fail-on-cache-miss": True}
+    run = step_named(tests, "Run workspace tests with Nextest")
+    assert 'export L2_TEST_ACTIVE_HELPER="$RUNNER_TEMP/qualification/l2solver-active-helper"' in run["run"]
     assert run["run"].index('test -x "$L2_TEST_ACTIVE_HELPER"') < run["run"].index("systemd-run ")
 
 
