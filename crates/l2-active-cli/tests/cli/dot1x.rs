@@ -119,7 +119,11 @@ fn dot1x_cli_observes_owned_veth_request_and_confirms_cleanup() -> Result<(), Bo
         "../l2-active/tests/dot1x/fixtures/veth.py",
         "dot1x",
         "dot1x::dot1x_cli_observes_owned_veth_request_and_confirms_cleanup",
-        &[],
+        // Exercise a cold Scapy import even on runners with cached Python bytecode
+        &[
+            ("PYTHONPYCACHEPREFIX", env!("CARGO_TARGET_TMPDIR")),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+        ],
         &["start_captured=true request_captured=true"],
     )?;
     Ok(())
