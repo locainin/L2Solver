@@ -48,8 +48,7 @@ sudo apt-get \
   -o 'APT::Get::List-Cleanup=0' \
   -o 'Acquire::Retries=5' \
   -o 'APT::Update::Error-Mode=any' update
-sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install \
-  -y --no-install-recommends \
+bash "$(dirname -- "${BASH_SOURCE[0]}")/install-apt-packages.sh" \
   "tshark=$version" "wireshark-common=$version" "libwireshark19=$version" \
   "libwiretap16=$version" "libwsutil17=$version" "libwireshark-data=$version"
 

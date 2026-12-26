@@ -213,6 +213,7 @@ jobs:
       - name: Test CI installers
         run: |
           bash tests/scripts/ci_update_ubuntu_apt.sh
+          bash tests/scripts/ci_install_apt_packages.sh
           bash tests/scripts/ci_install_bubblewrap.sh
           bash tests/scripts/ci_install_tshark.sh
 

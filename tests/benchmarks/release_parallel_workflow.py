@@ -26,6 +26,7 @@ APPROVED_ACTIONS = {
 }
 INSTALLER_TESTS = (
     "tests/scripts/ci_update_ubuntu_apt.sh",
+    "tests/scripts/ci_install_apt_packages.sh",
     "tests/scripts/ci_install_bubblewrap.sh",
     "tests/scripts/ci_install_tshark.sh",
 )
@@ -113,8 +114,9 @@ def test_runner_installs_tools_for_each_suite(workflow_doc, runner_doc, step_nam
     scripts = tmp_path / "scripts" / "ci"
     scripts.mkdir(parents=True)
     (scripts / "update-ubuntu-apt.sh").write_text("exit 0\n")
+    (scripts / "install-apt-packages.sh").write_text('printf "%s\\n" "$@"\n')
     # Record the install arguments without touching the host package database
-    command = "set -eu\nsudo() { printf '%s\\n' \"$@\"; }\n" + setup["run"]
+    command = "set -eu\nsudo() { exit 98; }\n" + setup["run"]
     extras = {
         "tests": {"strace"},
         "active": {"strace"},
@@ -385,3 +387,17 @@ def test_release_cache_keeps_tags_clean(workflow_doc, step_named):
     assert build["env"]["L2_CI_RELEASE_DEPS"] == (
         "${{ github.ref_type != 'tag' && 'target/release-deps' || '' }}"
     )
+
+
+def test_runner_shares_verified_downloads(runner_doc, step_named, step_index):
+    steps = runner_doc["runs"]["steps"]
+    restore = step_named(steps, "Restore APT downloads")
+    save = step_named(steps, "Save APT downloads")
+    assert restore["uses"] == CACHE_RESTORE and save["uses"] == CACHE_SAVE
+    assert restore["with"] == save["with"]
+    assert restore["with"]["path"] == "${{ runner.temp }}/apt-downloads/"
+    assert "hashFiles(" in restore["with"]["key"] and "noble" in restore["with"]["key"]
+    assert "inputs.suite == 'package'" in save["if"] and "refs/heads/dev" in save["if"]
+    assert restore["if"] == step_named(steps, "Install TShark")["if"]
+    assert steps.index(restore) < step_index(steps, "Install candidate check tools")
+    assert step_index(steps, "Install TShark") < steps.index(save)
