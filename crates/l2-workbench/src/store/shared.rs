@@ -24,83 +24,71 @@ impl PacketFacts {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FactLocation {
-    source: i64,
-    packet: u32,
-    scope: Option<i64>,
-    offset: u64,
-    length: u64,
+/// Reuse the same statement throughout one source, including verification replay
+pub(super) struct FactWriter<'a> {
+    insert: rusqlite::Statement<'a>,
 }
 
-pub(super) fn observe_packet(
-    connection: &Connection,
-    source: i64,
-    packet: u32,
-    frame: &CapturedFrame,
-    offset: u64,
-    digest: &[u8; 32],
-    facts: PacketFacts,
-) -> Result<()> {
-    let length = u64::try_from(frame.bytes().len())?;
-    let location = FactLocation {
-        source,
-        packet,
-        scope: facts.scope,
-        offset,
-        length,
-    };
-    insert_fact(connection, SharedFactKind::PacketBytes, digest, location)?;
-    if let Some(addresses) = facts.addresses {
-        for address in addresses {
-            insert_fact(
-                connection,
-                SharedFactKind::IpAddress,
-                flows::address_slice(&address),
-                location,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn observe_dns_questions(
-    connection: &Connection,
-    source: i64,
-    packet: u32,
-    transport: &flows::Transport<'_>,
-    message: &DnsMessage,
-) -> Result<()> {
-    let length = u64::try_from(transport.payload.len())?;
-    let location = FactLocation {
-        source,
-        packet,
-        scope: Some(transport.scope),
-        offset: transport.payload_offset,
-        length,
-    };
-    for question in &message.questions {
-        let canonical = question.name.canonical();
-        insert_fact(
-            connection,
-            SharedFactKind::DnsQuestion,
-            &canonical,
-            location,
+impl<'a> FactWriter<'a> {
+    pub(super) fn new(connection: &'a Connection) -> Result<Self> {
+        let insert = connection.prepare(
+            "INSERT INTO shared_facts(kind,fact_key,source,packet,scope,offset,length)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(kind,fact_key,source,packet) DO NOTHING",
         )?;
+        Ok(Self { insert })
     }
-    Ok(())
-}
 
-fn insert_fact(
-    connection: &Connection,
-    kind: SharedFactKind,
-    key: &[u8],
-    location: FactLocation,
-) -> Result<()> {
-    connection
-        .prepare_cached("INSERT INTO shared_facts(kind,fact_key,source,packet,scope,offset,length) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(kind,fact_key,source,packet) DO NOTHING")?
-        .execute(params![kind.as_str(), key, location.source, location.packet, location.scope, location.offset, location.length])?;
-    Ok(())
+    pub(super) fn observe_packet(
+        &mut self,
+        source: i64,
+        packet: u32,
+        frame: &CapturedFrame,
+        offset: u64,
+        digest: &[u8; 32],
+        facts: PacketFacts,
+    ) -> Result<()> {
+        // Single-row inserts avoid a separate SQLite statement journal per packet
+        let mut insert = |kind: SharedFactKind, key: &[u8]| {
+            self.insert.execute(params![
+                kind.as_str(),
+                key,
+                source,
+                packet,
+                facts.scope,
+                offset,
+                frame.captured_len()
+            ])
+        };
+        insert(SharedFactKind::PacketBytes, digest)?;
+        if let Some(addresses) = facts.addresses {
+            for address in addresses {
+                insert(SharedFactKind::IpAddress, flows::address_slice(&address))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_dns_questions(
+        &mut self,
+        source: i64,
+        packet: u32,
+        transport: &flows::Transport<'_>,
+        message: &DnsMessage,
+    ) -> Result<()> {
+        for question in &message.questions {
+            self.insert.execute(params![
+                SharedFactKind::DnsQuestion.as_str(),
+                question.name.canonical(),
+                source,
+                packet,
+                transport.scope,
+                transport.payload_offset,
+                transport.payload.len()
+            ])?;
+        }
+        Ok(())
+    }
 }
 
 impl Store {

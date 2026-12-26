@@ -162,6 +162,7 @@ fn verify_source(
         "SELECT p.number,p.offset,p.length,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.flow,p.payload_length,p.direction,p.sha256 FROM packets p WHERE p.source=?1 ORDER BY p.number",
     )?;
     let mut packet_rows = packet_statement.query([source_number])?;
+    let mut fact_writer = shared::FactWriter::new(expected)?;
     let mut hash = Sha256::new();
     let mut bytes = 0;
     let mut count = 0_u64;
@@ -197,17 +198,15 @@ fn verify_source(
                 context_cache,
                 flow_cache,
             )?;
-            shared::observe_packet(
-                expected,
-                source_number,
-                number,
-                &frame,
-                locator.0,
-                &digest,
-                facts,
-            )?;
+            fact_writer.observe_packet(source_number, number, &frame, locator.0, &digest, facts)?;
             if let Some(transport) = transport {
-                dns::observe(expected, source_number, number, &transport)?;
+                dns::observe(
+                    expected,
+                    &mut fact_writer,
+                    source_number,
+                    number,
+                    &transport,
+                )?;
             }
         }
         capture.collection_summary()
@@ -283,7 +282,8 @@ fn verify_packet_row(
     let context_id: i64 = row.get(7)?;
     let context = context_cache.get(&store.connection, context_id)?;
     let digest: [u8; 32] = Sha256::digest(frame.bytes()).into();
-    let ticks: Option<Vec<u8>> = row.get(4)?;
+    // Both blobs stay valid until the next row, so compare them in place
+    let ticks = row.get_ref(4)?.as_blob_or_null()?;
     let expected_ticks = frame
         .metadata()
         .timestamp()
@@ -291,11 +291,11 @@ fn verify_packet_row(
     if row.get::<_, u64>(1)? != offset
         || row.get::<_, usize>(2)? != frame.bytes().len()
         || row.get::<_, u32>(3)? != frame.metadata().original_len()
-        || ticks.as_deref() != expected_ticks.as_ref().map(<[u8; 8]>::as_slice)
+        || ticks != expected_ticks.as_ref().map(<[u8; 8]>::as_slice)
         || row.get::<_, u64>(5)? != framing
         || row.get::<_, u32>(6)? != format
         || *context != Context::from_metadata(frame.metadata())
-        || digest.as_slice() != row.get::<_, Vec<u8>>(11)?.as_slice()
+        || digest.as_slice() != row.get_ref(11)?.as_blob()?
     {
         return Err(invalid(
             "indexed packet metadata disagrees with original capture",

@@ -5,7 +5,6 @@ use rusqlite::{Connection, Row, params};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs::File, io, path::Path};
 
-const CONTEXT_CACHE_ENTRIES: usize = 4096;
 pub(super) const FRAME_ROW_COLUMNS: &str = "s.sha256,p.number,p.offset,p.length,p.flow,p.original_length,p.ticks,p.framing_offset,p.format,p.context,p.sha256";
 
 pub(super) fn locator_columns(frame: &CapturedFrame) -> Result<(u64, u64, u32)> {
@@ -50,7 +49,7 @@ impl ContextCache {
                     .prepare_cached("SELECT value FROM contexts WHERE id=?1")?
                     .query_row([id], |row| row.get(0))?;
                 let parsed: Context = serde_json::from_str(&raw)?;
-                if self.entries.len() == CONTEXT_CACHE_ENTRIES {
+                if self.entries.len() == super::context::CACHE_ENTRIES {
                     self.entries.clear();
                 }
                 self.entries.insert(id, parsed);

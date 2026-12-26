@@ -1,4 +1,9 @@
 use super::{TestResult, frames, ingest_frames, open_db, temp_store, vlan};
+use l2_capture::{
+    CaptureMetadata, CaptureTimestamp, CapturedFrame, Direction, FcsStatus, TimestampResolution,
+    TimestampSource,
+};
+use l2_pcap::{InterfaceConfig, PcapNgWriter};
 use l2_workbench::store::{Options, Store};
 use rusqlite::Connection;
 
@@ -33,6 +38,56 @@ fn alternating_scope_bounded_cache_entries() -> TestResult {
         (attempts(&conn, "scopes")?, attempts(&conn, "flows")?),
         (2, 2)
     );
+    store.verify_sources()?;
+    Ok(())
+}
+
+#[test]
+fn alternating_directions_reuse_distinct_contexts() -> TestResult {
+    let (tmp, mut store) = temp_store()?;
+    let conn = open_db(tmp.path())?;
+    conn.execute_batch(
+        "CREATE TABLE insert_attempts(table_name TEXT NOT NULL);
+        CREATE TRIGGER count_context_inserts BEFORE INSERT ON contexts
+        BEGIN INSERT INTO insert_attempts VALUES('contexts'); END;",
+    )?;
+    let packet = frames::tcp(false, 100, 2, b"")?;
+    let interface = packet.metadata().interface();
+    let resolution = TimestampResolution::MICROSECOND;
+    let mut writer = PcapNgWriter::new(Vec::new(), 4096)?;
+    writer.add_interface(
+        interface,
+        InterfaceConfig::new(65535, resolution, 0, FcsStatus::Unknown)?,
+    )?;
+    let directions = [Direction::Inbound, Direction::Outbound, Direction::Inbound];
+    for (index, direction) in directions.into_iter().enumerate() {
+        let time = CaptureTimestamp::new(
+            u64::try_from(index)?,
+            resolution,
+            0,
+            TimestampSource::CaptureFile,
+        );
+        let metadata = CaptureMetadata::new(
+            interface,
+            packet.metadata().original_len(),
+            None,
+            Some(time),
+            direction,
+            None,
+            FcsStatus::Unknown,
+        );
+        writer.write_frame(&CapturedFrame::new(packet.bytes().to_vec(), metadata)?)?;
+    }
+    writer.finish()?;
+    let data = writer.into_inner();
+    store.ingest("directions", data.as_slice())?;
+    assert_eq!(attempts(&conn, "contexts")?, 2);
+    let mut actual = Vec::new();
+    store.visit_frames(|_, frame| {
+        actual.push(frame.metadata().direction());
+        Ok(())
+    })?;
+    assert_eq!(actual, directions);
     store.verify_sources()?;
     Ok(())
 }
