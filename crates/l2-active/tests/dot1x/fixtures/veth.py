@@ -100,7 +100,9 @@ def exercise_command(peer, client, net_fd, indices, command, parent_net):
     environment["L2_TEST_PARENT_NET_INODE"] = str(parent_net[1])
     environment["L2_TEST_DOT1X_INTERFACE"] = ns.SOURCE
     environment["L2_TEST_DOT1X_FIXTURE"] = str(HERE)
-    # Arm both packet witnesses before the tested command can send
+    # Load Scapy and prepare the fixed frames before the command's timeout starts
+    # The response still depends on the Start observed by the peer
+    negative_frames = tuple(excluded_frames())
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment
     )
@@ -121,7 +123,7 @@ def exercise_command(peer, client, net_fd, indices, command, parent_net):
                 continue
             count += 1
             if count == 1:
-                for excluded in excluded_frames():
+                for excluded in negative_frames:
                     owned.require_owned_scope(net_fd, indices)
                     if peer.send(excluded) != len(excluded):
                         raise RuntimeError("partial privacy-negative frame send")

@@ -48,7 +48,6 @@ fn owned_namespace_child_performs_one_eapol_start() -> Result<(), Box<dyn Error>
     let selector = InterfaceSelector::new(&std::env::var("L2_TEST_DOT1X_INTERFACE")?)?;
     let info = discover(&selector)?;
     assert_eq!(info.ipv4_assignments(), []);
-    // Allow headroom for the Python fixture's lazy scapy import after Start arrives
     let limits = Limits::new(Duration::from_secs(4), 256, 65_536)?;
     let probe = Dot1xProbe::new(MacAddress::new(info.mac())?, limits)?;
     let helper = support::helper_path()?;
