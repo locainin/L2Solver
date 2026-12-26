@@ -91,6 +91,7 @@ fn invalid_report_never_writes_partial_json() -> Result<()> {
         ("/quality/dropped", json!(1)),
         ("/acquisition_quality/status", json!("sensitive")),
         ("/findings", json!([null])),
+        ("/exposures", json!([{"check_id":"","severity":"warning"}])),
         ("/exposures", json!([{"check_id":null,"severity":null}])),
         ("/schema_version", json!(0)),
     ] {
@@ -124,6 +125,54 @@ fn enforces_sensor_bounds() -> Result<()> {
     );
     let output = aggregate(&paths, &args)?;
     assert!(!output.status.success() && output.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mixed_report_sizes_keep_exact_bytes_and_order() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let paths = CapturePaths::new()?;
+    let mut report = save(&paths, "small", "lldp.pcap", false)?;
+    report
+        .as_object_mut()
+        .ok_or("missing report")?
+        .insert("ignored".to_owned(), Value::String("x".repeat(1024 * 1024)));
+    let large = serde_json::to_vec(&report)?;
+    fs::write(paths.path("large"), &large)?;
+    let small = fs::read(paths.path("small"))?;
+    // Return to the parallel path with different bytes after a small report
+    let mut last = large.clone();
+    last.push(b' ');
+    fs::write(paths.path("last"), &last)?;
+    let sensors = ["first=large", "second=small", "third=last"];
+    let output = aggregate(&paths, &sensors)?;
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    for (index, (label, bytes)) in [("first", &large), ("second", &small), ("third", &last)]
+        .into_iter()
+        .enumerate()
+    {
+        let row = result
+            .pointer(&format!("/sensors/{index}"))
+            .ok_or("sensor missing")?;
+        assert_eq!(row.get("label"), Some(&json!(label)));
+        let digest = l2_core::hex::encode_hex(&Sha256::digest(bytes));
+        assert_eq!(row.get("sha256"), Some(&json!(digest)));
+    }
+
+    // A bad suffix must fail before the next sensor is opened or any output is published
+    fs::OpenOptions::new()
+        .append(true)
+        .open(paths.path("large"))?
+        .write_all(b"!")?;
+    let invalid = aggregate(&paths, &["first=last", "second=large", "third=missing"])?;
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(invalid.stdout, b"");
+    assert!(
+        String::from_utf8(invalid.stderr)?
+            .contains("invalid or oversized sensor report for second")
+    );
     Ok(())
 }
 
