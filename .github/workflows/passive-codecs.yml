@@ -10,6 +10,11 @@ name: Passive codecs
 permissions:
   contents: read
 
+concurrency:
+  # Keep push and manual runs independent of the PR queue
+  group: passive-codecs-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   miri:
     name: Saved bytes under Miri

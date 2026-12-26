@@ -17,8 +17,8 @@ runs:
       with:
         shared-key: ${{ inputs.role }}
         workspaces: ${{ inputs.workspace }}
-        # Packaging observes a fresh build; its registry and source caches remain reusable
-        cache-targets: ${{ inputs.role != 'package' }}
+        # Recompile project code on every run, including the qualification tests
+        cache-workspace-crates: "false"
         cache-bin: "false"
-        # Pull requests restore the trusted default-branch cache without saving one
+        # Only dev publishes dependency caches
         save-if: ${{ github.ref == 'refs/heads/dev' }}

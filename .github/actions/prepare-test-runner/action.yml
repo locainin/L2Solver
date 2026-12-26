@@ -1,16 +1,27 @@
 name: Prepare the isolated Linux test runner
 description: Install the tools and scoped permissions needed by integration tests
+inputs:
+  suite:
+    description: Select tools for tests, active, package or python
+    required: true
 runs:
   using: composite
   steps:
     - name: Install candidate check tools
       shell: bash
+      env:
+        TEST_SUITE: ${{ inputs.suite }}
       run: |
+        case "$TEST_SUITE" in
+          tests|active) tools=(strace) ;;
+          package) tools=(fish zsh) ;;
+          python)  tools=(python3-pytest python3-pytest-subtests python3-yaml heaptrack) ;;
+          *) echo "Unknown test suite" >&2; exit 2 ;;
+        esac
         bash scripts/ci/update-ubuntu-apt.sh
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-          apparmor binutils build-essential curl dbus-user-session ethtool fish gnupg iproute2 iputils-ping \
-          libcap-dev libcap2-bin lsb-release meson ninja-build pkg-config procps python3-pytest \
-          python3-pytest-subtests python3-scapy python3-yaml ripgrep strace tcpdump time xz-utils zsh
+          apparmor binutils build-essential curl dbus-user-session ethtool gnupg iproute2 iputils-ping \
+          libcap2-bin lsb-release procps python3-scapy ripgrep tcpdump time xz-utils "${tools[@]}"
 
     - name: Restore cached Bubblewrap binary
       id: bwrap-cache
@@ -26,6 +37,9 @@ runs:
         if [[ -x "$cached" ]] && [[ $("$cached" --version) == "bubblewrap 0.13.1" ]]; then
           sudo install -m 0755 -- "$cached" /usr/bin/bwrap
         else
+          # Only a source build needs the Bubblewrap build tools
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libcap-dev meson ninja-build pkg-config
           bash scripts/ci/install-bubblewrap.sh
           mkdir -p "$RUNNER_TEMP/bwrap-cache"
           install -m 0755 -- /usr/bin/bwrap "$cached"
@@ -39,6 +53,7 @@ runs:
         key: bwrap-${{ runner.os }}-0.13.1-0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
 
     - name: Install TShark
+      if: inputs.suite == 'tests' || inputs.suite == 'package'
       shell: bash
       run: bash scripts/ci/install-tshark.sh
 

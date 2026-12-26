@@ -5,7 +5,12 @@ nextest-version = "0.9.150"
 [profile.ci.junit]
 path = "junit.xml"
 
-# Start long checkpoint cases early so each hash shard drains evenly
+# Start long checkpoint and export cases while the other worker runs shorter tests
 [[profile.ci.overrides]]
-filter = "test(::relational_interrupt::)"
+filter = "test(::relational_interrupt::) | test(::default_executor_checkpoint_) | test(export::relational::anchored::)"
 priority = 100
+
+# Let shorter tests fill the second worker while these late-finishing cases run
+[[profile.ci.overrides]]
+filter = "test(::default_recovery_retains_) | test(::clear_record_headers_do_not_admit_) | test(::widened_search_still_retains_)"
+priority = 50
