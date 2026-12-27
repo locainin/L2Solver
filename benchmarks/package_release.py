@@ -24,7 +24,7 @@ NOTICE_PATH = ROOT / "NOTICE-JEMALLOC"
 HELPER_NAME = "l2solver-active-helper"
 ACTIVE_NAME = "l2solver-active"
 CAPTURE_NAME = "l2-capture-helper"
-PRODUCTION_FEATURES = ("workbench", "live", "playbook", "daemon")
+PRODUCTION_FEATURES = ("workbench", "image-analysis", "live", "playbook", "daemon")
 # Archive order, provenance keys and permissions are shared with qualification
 EXECUTABLES = {
     "l2solver": ("binary", 0o755),

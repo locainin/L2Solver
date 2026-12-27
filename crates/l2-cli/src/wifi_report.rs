@@ -200,10 +200,10 @@ fn write_summary(
     )?;
     writeln!(
         output,
-        "Findings      {} policy, {} exposures",
-        assessment.findings().len(),
-        assessment.exposures().len()
+        "Findings      {} policy",
+        assessment.findings().len()
     )?;
+    writeln!(output, "Exposures     {}", assessment.exposures().len())?;
     Ok(())
 }
 
@@ -282,19 +282,13 @@ fn write_attack_surface(
         writeln!(output, "  No access points identified")?;
     }
     for exposure in assessment.exposures() {
-        writeln!(
+        crate::presentation::write_exposure(
             output,
-            "INFO     {}  {}",
+            exposure.severity(),
             exposure.id(),
-            exposure.title().escape_debug()
+            exposure.title(),
+            options.evidence.then_some(exposure.evidence_sequences()),
         )?;
-        if options.evidence {
-            writeln!(
-                output,
-                "         Evidence  packets {:?}",
-                exposure.evidence_sequences()
-            )?;
-        }
     }
     Ok(())
 }

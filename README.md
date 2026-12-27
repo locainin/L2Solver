@@ -25,46 +25,39 @@
 
 ## Installation
 
-Requires **Linux**, **Rust 1.96+**, Cargo, `cc`, and `make`. Installs `l2solver` with all production features and its Linux helpers into `$CARGO_HOME/bin` (default `~/.cargo/bin`; pass `--root <DIR>` for a custom prefix).
+Requires **Linux**, **Rust 1.96+**, Cargo, `cc`, and `make`.
 
 ```sh
 git clone https://github.com/locainin/L2Solver.git
 cd L2Solver
 cargo xtask install
-```
 
-Verify:
-
-```sh
+# Verify the installation
 l2solver version --features
 l2solver doctor
 ```
 
-Uninstall:
+The binaries go in `$CARGO_HOME/bin` (usually `~/.cargo/bin`). Run `cargo xtask uninstall` to remove them. If you install with `--root <DIR>`, use the same prefix when uninstalling.
 
-```sh
-cargo xtask uninstall
-```
-
-> Offline analysis runs without root. On Linux, live capture and active Layer 2 checks require `CAP_NET_RAW` on `l2-capture-helper` and `l2solver-active-helper`.
+> Offline analysis runs without root. Live capture and active Layer 2 checks require `CAP_NET_RAW` on their respective helpers.
 
 ---
 
 ## Quick Start
 
-Replace `traffic.pcapng` with any PCAP or PCAPNG capture. All offline workflows run without root access.
+Replace `traffic.pcapng` with a PCAP or PCAPNG file.
 
 ### Audit & inspect captures
 
 ```sh
-# Findings with packet numbers and evidence index
+# Show policy findings and passive exposures with packet references
 l2solver assess traffic.pcapng --evidence
-
-# Generate a standalone HTML report and exit 4 on confirmed findings (CI gating)
-l2solver assess traffic.pcapng --format html --output report.html --evidence --fail-on-findings
 
 # Trace MAC/IP, ARP, DNS, and transport relationships across packets
 l2solver relationships traffic.pcapng
+
+# HTML report for CI (exit 3 if incomplete, otherwise 4 for confirmed policy failures)
+l2solver assess traffic.pcapng --format html --output report.html --evidence --fail-on-findings
 ```
 
 ### Recover artifacts & index large captures
@@ -81,6 +74,9 @@ l2solver workbench index capture.pcapng --directory case-index
 l2solver workbench indexed case-index relationships
 ```
 
+> [!CAUTION]
+> **Treat recovered files as untrusted.** Review `recovered/summary.txt` and `recovered/manifest.json` before opening extracted files.
+
 ### Wi-Fi, baselines & bounded Linux Layer 2 checks
 
 ```sh
@@ -96,9 +92,6 @@ l2solver active stp observe -i eth0 --timeout-ms 5000
 l2solver active stp guard-assess -i eth0 --allow-superior-bpdu --dedicated-interface
 ```
 
-> [!CAUTION]
-> **Treat recovered files as untrusted.** HTTP and FTP payloads, carved binaries, and archive members may be malicious. Review `recovered/summary.txt` and `recovered/manifest.json` before opening extracted files.
-
 ---
 
 ## Capabilities
@@ -112,7 +105,8 @@ l2solver active stp guard-assess -i eth0 --allow-superior-bpdu --dedicated-inter
 <summary>Supported protocols &amp; command groups</summary>
 
 - **Wired protocols:** Ethernet II, 802.3, 802.1Q/802.1ad QinQ, ISL, MPLS, Linux SLL/SLL2, STP/RSTP/MSTP/PVST+, LLDP/LLDP-MED/DCBX, CDP, DTP, VTP, LACP/PAgP/UDLD, 802.1X/EAPOL/MKA, ARP, IPv4/IPv6, ICMPv6 ND/RA, IGMP/MLD, HSRP/VRRP/GLBP, BGP EVPN Type 2, TCP/UDP, DHCPv4/v6, DNS/mDNS/SSDP/NetBIOS.
-- **Recovery & carving:** HTTP/1, FTP, DNS-TCP, SMB2, ZIP, PNG (`image-reachability`), PE, ELF, ASN.1 DER, `aes_gcm`, `scrypt`, `xor_repeat`, `zlib`/`gzip`, bit-plane carriers.
+- **Recovery & carving:** HTTP/1, FTP, DNS-TCP, SMB2, ZIP, PNG, PE, ELF, ASN.1 DER, `aes_gcm`, `scrypt`, `xor_repeat`, `zlib`/`gzip`, bit-plane carriers.
+  - PNG recovery works by default. Pixel analysis requires `image-analysis`, included in the standard install and Linux package.
 - **Offline commands:** `assess`, `wifi assess`, `relationships`, `capture`, `baseline`, `policy`, `history`, `air-history`, `controls`, `report-validate`.
 - **Workbench commands:** `extract`, `refine`, `cache`, `workbench {index, indexed, build, stream, query, records, decode, expand, image-reachability, carrier*, tshark, endpoint, journal, correlate, review}`.
 - **Active & ops commands:** `active`, `interfaces`, `aggregate`, `evidence`, `playbook`, `daemon`, `reports`, `version`, `doctor`, `completions`.
@@ -123,7 +117,7 @@ l2solver active stp guard-assess -i eth0 --allow-superior-bpdu --dedicated-inter
 
 ## Security and Architecture
 
-All parsing, indexing, auditing, and reporting run unprivileged in 100% safe Rust (`unsafe_code = "forbid"`). Linux packet sockets sit behind an `AF_UNIX` + `SO_PEERCRED` boundary in minimal helpers that drop capabilities immediately after binding.
+L2Solver forbids `unsafe` in its own Rust code. The CLI runs unprivileged and delegates packet socket access to separate Linux helpers. The processes communicate over Unix sockets and verify peer identity with `SO_PEERCRED`.
 
 | Binary | Role | Privilege |
 | :--- | :--- | :--- |

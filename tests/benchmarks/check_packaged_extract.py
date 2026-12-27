@@ -1,10 +1,8 @@
 """Unit tests for the packaged ELF linkage and workbench extract smoke check."""
 
 import hashlib
-import json
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -30,11 +28,14 @@ def _write_elf_candidate(directory):
     return directory
 
 
-def test_packaged_extract_smoke(tmp_path, monkeypatch):
+@pytest.mark.parametrize("image_available", [True, False])
+def test_packaged_extract_smoke(tmp_path, monkeypatch, image_available):
     digest = hashlib.sha256(HTTP_BODY).hexdigest()
     script = f"""#!{sys.executable}
 import json, pathlib, sys
 args = sys.argv[1:]
+if args == ["workbench", "image-reachability", "--help"]:
+    raise SystemExit({0 if image_available else 2})
 output = pathlib.Path(args[args.index("--output") + 1])
 required = "--require-tshark" in args
 reused = (output / "manifest.json").exists()
@@ -52,7 +53,11 @@ raise SystemExit(3 if required else 0)
 """
     candidate = _write_candidate(tmp_path / "candidate", script)
     monkeypatch.setattr(check, "check_elf_links", lambda _: None)
-    check.check_packaged_extract(candidate)
+    if image_available:
+        check.check_packaged_extract(candidate)
+    else:
+        with pytest.raises(subprocess.CalledProcessError, match="image-reachability"):
+            check.check_packaged_extract(candidate)
 
 
 def test_elf_missing_library(tmp_path, monkeypatch):

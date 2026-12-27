@@ -98,13 +98,14 @@ fn write_overview(
     )?;
     writeln!(
         output,
-        "Findings     {high} high, {medium} medium, {low} low, {info} info"
-    )
+        "Findings     {} policy ({high} high, {medium} medium, {low} low, {info} info)",
+        report.findings.len()
+    )?;
+    writeln!(output, "Exposures    {}", report.exposures.len())
 }
 
 fn severity_counts(report: &Report) -> (usize, usize, usize, usize) {
-    // Passive exposures are informational until policy makes them findings
-    let mut counts = (0, 0, 0, report.exposures.len());
+    let mut counts = (0, 0, 0, 0);
     for finding in &report.findings {
         match finding.severity {
             Severity::High => counts.0 += 1,
@@ -190,19 +191,13 @@ fn write_attack_surface(
         join_or(protocols, "none fingerprinted")
     )?;
     for exposure in &report.exposures {
-        writeln!(
+        crate::presentation::write_exposure(
             output,
-            "INFO  {}  {}",
-            exposure.check_id.escape_debug(),
-            exposure.title.escape_debug()
+            exposure.severity,
+            &exposure.check_id,
+            &exposure.title,
+            include_evidence.then_some(&exposure.evidence_packets),
         )?;
-        if include_evidence {
-            writeln!(
-                output,
-                "      Evidence  packets {:?}",
-                exposure.evidence_packets
-            )?;
-        }
     }
     Ok(())
 }

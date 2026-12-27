@@ -1,4 +1,4 @@
-"""Lightweight smoke check for packaged ELF linkage and workbench extraction."""
+"""Check packaged ELF linkage, offline extraction and PNG analysis availability."""
 
 import hashlib
 import json
@@ -123,6 +123,12 @@ def check_packaged_extract(candidate):
                 f"missing required tshark exited {required.returncode}, expected 3"
             )
         _check_manifest(required_dir, required=True, tshark_status="partial")
+
+        # Ordinary file recovery also works without the optional pixel classifier
+        subprocess.run(
+            [binary, "workbench", "image-reachability", "--help"],
+            env=env, check=True, stdout=subprocess.DEVNULL, timeout=30,
+        )
 
 
 def main(argv=None):

@@ -385,21 +385,27 @@ fn wifi_policy_unknown_nested_fields() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn wifi_text_retains_advertisement_drift() -> Result<(), Box<dyn Error>> {
+fn wifi_exposure_severity_survives_incomplete_analysis() -> Result<(), Box<dyn Error>> {
     let fixtures = crate::capture_paths::CapturePaths::new()?;
-    let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
-        .args(["wifi", "assess"])
-        .arg(fixtures.path("wifi-drift-radiotap.pcap"))
-        .arg("-v")
-        .output()?;
+    for format in ["text", "html"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+            .args(["wifi", "assess"])
+            .arg(fixtures.path("wifi-drift-radiotap.pcap"))
+            .args(["-v", "--format", format, "--fail-on-findings"])
+            .output()?;
 
-    assert_eq!(output.status.code(), Some(3));
-    let text = String::from_utf8(output.stdout)?;
-    assert!(text.contains("ssid_conflict=CorpWiFi-Lab"));
-    assert!(text.contains("ssid_inconsistent=true"));
-    assert!(text.contains("channel_changed=true"));
-    assert!(text.contains("WIFI-IDENTITY-DRIFT"));
-    assert!(text.contains("WIFI-CHANNEL-DRIFT"));
+        assert_eq!(output.status.code(), Some(3));
+        let text = String::from_utf8(output.stdout)?;
+        assert!(text.contains("ssid_conflict=CorpWiFi-Lab"));
+        assert!(text.contains("ssid_inconsistent=true"));
+        assert!(text.contains("channel_changed=true"));
+        assert!(
+            text.contains("HIGH     Exposure  WIFI-IDENTITY-DRIFT"),
+            "{text}"
+        );
+        assert!(text.contains("HIGH     Exposure  WIFI-ENC-OPEN"));
+        assert!(text.contains("LOW      Exposure  WIFI-CHANNEL-DRIFT"));
+    }
     Ok(())
 }
 

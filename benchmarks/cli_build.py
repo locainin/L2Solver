@@ -5,8 +5,10 @@ import shutil
 import subprocess
 from itertools import combinations
 
+from benchmarks.package_release import PRODUCTION_FEATURES
+
 PROFILES = {
-    "production": ("workbench", "live", "playbook", "daemon"),
+    "production": PRODUCTION_FEATURES,
     "lean": ("live",),
     "reporting": (),
 }
@@ -15,6 +17,9 @@ VARIANTS = {**PROFILES, "workbench": ("workbench",)}
 # Keep installer names for existing history and omit development-only fixtures
 for size in range(1, len(PROFILES["production"])):
     for group in combinations(PROFILES["production"], size):
+        # Cargo enables workbench implicitly for image analysis, so count that build once
+        if "image-analysis" in group and "workbench" not in group:
+            continue
         if group not in VARIANTS.values():
             VARIANTS["-".join(group)] = group
 
