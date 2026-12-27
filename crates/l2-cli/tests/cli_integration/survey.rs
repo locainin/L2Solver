@@ -185,15 +185,9 @@ mod json {
 mod identity {
     use super::*;
 
-    #[test]
-    fn preserves_outer_and_claimed_macs() -> Result<(), Box<dyn Error>> {
-        let source = crate::captures::LLDP;
-        let mut capture = source
-            .get(..24)
-            .ok_or("missing PCAP global header")?
-            .to_vec();
-        let outer = [0x02, 0, 0, 0, 0, 1];
-        let claimed = [0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+    use crate::pcap_support::{append_pcap_record, empty_pcap};
+
+    fn address_claim(outer: [u8; 6], claimed: [u8; 6]) -> Vec<u8> {
         let mut frame = vec![0xff; 6];
         frame.extend_from_slice(&outer);
         frame.extend_from_slice(&0x0806_u16.to_be_bytes());
@@ -202,13 +196,53 @@ mod identity {
         frame.extend_from_slice(&[192, 0, 2, 7]);
         frame.extend_from_slice(&[0; 6]);
         frame.extend_from_slice(&[192, 0, 2, 1]);
-        let length = u32::try_from(frame.len())?;
-        capture.extend_from_slice(&1_u32.to_le_bytes());
-        capture.extend_from_slice(&0_u32.to_le_bytes());
-        capture.extend_from_slice(&length.to_le_bytes());
-        capture.extend_from_slice(&length.to_le_bytes());
-        capture.extend_from_slice(&frame);
+        frame
+    }
 
+    #[test]
+    fn arp_exposure_keeps_severity_without_failing_policy() -> Result<(), Box<dyn Error>> {
+        let mut capture = empty_pcap();
+        for id in [1, 2] {
+            let mac = [2, 0, 0, 0, 0, id];
+            append_pcap_record(&mut capture, u32::from(id), 0, &address_claim(mac, mac))?;
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("conflict.pcap");
+        std::fs::write(&path, capture)?;
+        for format in ["json", "text", "html"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+                .arg("assess")
+                .arg(&path)
+                .args(["--format", format, "--fail-on-findings", "--evidence"])
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            if format == "json" {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                assert_eq!(report.get("findings"), Some(&serde_json::json!([])));
+                assert_eq!(
+                    report.pointer("/exposures/0/severity"),
+                    Some(&serde_json::json!("medium"))
+                );
+            } else {
+                let text = String::from_utf8(output.stdout)?;
+                assert!(
+                    text.contains("MEDIUM   Exposure  ARP-CONFLICT-001"),
+                    "{text}"
+                );
+                assert!(text.contains("Findings     0 policy (0 high, 0 medium, 0 low, 0 info)"));
+                assert!(text.contains("Exposures    1"));
+                assert!(text.contains("packets [1, 2]"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_outer_and_claimed_macs() -> Result<(), Box<dyn Error>> {
+        let mut capture = empty_pcap();
+        let outer = [0x02, 0, 0, 0, 0, 1];
+        let claimed = [0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        append_pcap_record(&mut capture, 1, 0, &address_claim(outer, claimed))?;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("arp.pcap");
         std::fs::write(&path, capture)?;
