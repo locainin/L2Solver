@@ -46,6 +46,7 @@ fn build_spec_features() -> Result<(), Box<dyn Error>> {
         feature_set,
         [
             "l2-cli/workbench",
+            "l2-cli/image-analysis",
             "l2-cli/live",
             "l2-cli/playbook",
             "l2-cli/daemon",

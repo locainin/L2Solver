@@ -20,7 +20,7 @@ use crate::process::CommandSpec;
 
 const PACKAGES: &[&str] = &["l2-cli", "l2-helper", "l2-active-cli", "l2-active-linux"];
 // Match the official Linux release production feature set (benchmarks/package_release.py)
-const FEATURES: &str = "l2-cli/workbench,l2-cli/live,l2-cli/playbook,l2-cli/daemon,l2-helper/live";
+const FEATURES: &str = "l2-cli/workbench,l2-cli/image-analysis,l2-cli/live,l2-cli/playbook,l2-cli/daemon,l2-helper/live";
 const BINARIES: &[&str] = &[
     "l2solver",
     "l2-capture-helper",

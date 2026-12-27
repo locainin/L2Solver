@@ -100,6 +100,7 @@ def test_zero_limits_fail_before_build(option):
 def test_installer_features(tmp_path):
     from benchmarks.cli_build import PROFILES
 
+    assert "image-analysis" in PROFILES["production"]
     for variant, features in PROFILES.items():
         command = profile.build_command(tmp_path, variant, 1, "debug")
         actual = command[command.index("--features") + 1].split(",") if features else []
@@ -323,8 +324,9 @@ def test_matrix_has_each_shipping_combination_once(monkeypatch):
     variants = profile.parse_args().variant
     expected = {
         frozenset(group)
-        for n in range(5)
+        for n in range(len(PROFILES["production"]) + 1)
         for group in combinations(PROFILES["production"], n)
+        if "image-analysis" not in group or "workbench" in group
     }
     assert len(variants) == len(expected)
     assert {frozenset(profile.VARIANTS[v]) for v in variants} == expected

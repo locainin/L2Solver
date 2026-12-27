@@ -82,7 +82,7 @@ def test_package_contents(tmp_path):
     build_recipe = (
         "cargo build --locked --release --package l2-cli --package l2-active-cli "
         "--package l2-active-linux --package l2-helper --no-default-features "
-        "--features l2-cli/workbench,l2-cli/live,l2-cli/playbook,l2-cli/daemon "
+        "--features l2-cli/workbench,l2-cli/image-analysis,l2-cli/live,l2-cli/playbook,l2-cli/daemon "
         "--bin l2solver --bin l2solver-active "
         "--bin l2solver-active-helper --bin l2-capture-helper --target x86_64-unknown-linux-gnu"
     )
@@ -262,7 +262,7 @@ def setup_cargo_fixture(tmp_path, monkeypatch, case="complete"):
         (source / "src/bin" / f"{name}.rs").write_text(text)
     if case != "wrong-features":
         with (source / "Cargo.toml").open("a") as manifest:
-            manifest.write("[features]\nworkbench=[]\nlive=[]\nplaybook=[]\ndaemon=[]\n")
+            manifest.write("[features]\nworkbench=[]\nimage-analysis=[]\nlive=[]\nplaybook=[]\ndaemon=[]\n")
     monkeypatch.setattr(packager, "ROOT", source)
     monkeypatch.setattr(packager, "OBSERVED_BUILD_COMMAND", (
         "cargo", "build", "--offline", "--bins", "--all-features", "--message-format=json-render-diagnostics",
