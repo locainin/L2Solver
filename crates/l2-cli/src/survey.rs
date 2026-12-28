@@ -8,7 +8,7 @@ use crate::{
     outcome::AssessmentOutcome,
     output as output_limits, survey_report,
 };
-use l2_audit::{AssessmentProfile, Policy, Report, SourceLabelMap, Survey, Verdict};
+use l2_audit::{AssessmentProfile, Policy, Report, SourceLabelMap, Survey, SurveyLimits, Verdict};
 #[cfg(feature = "live")]
 use l2_io::{LinkEvent, LinkIo};
 use std::{error::Error, io::Write, path::Path};
@@ -115,6 +115,28 @@ pub fn assess(
     };
     policy.validate()?;
 
+    // Select retention before reading the first frame, including for non-seekable input
+    if options.summary_only {
+        let survey = Survey::summary_with_limits(SurveyLimits::default());
+        let summary = collect_input(&options.input, survey)?.finish_summary(
+            &policy,
+            options.profile,
+            &labels,
+        )?;
+        let outcome = AssessmentOutcome {
+            complete: summary.collection_complete(),
+            failed_findings: summary.failed_findings(),
+        };
+        json::render(
+            json::summary(&summary),
+            &summary.quality,
+            outcome.complete,
+            output,
+            destination,
+        )?;
+        return Ok(outcome);
+    }
+
     let report = collect_input(&options.input, Survey::new())?
         .finish_with_profile_and_source_labels(&policy, options.profile, &labels)?;
     let outcome = AssessmentOutcome {
@@ -136,7 +158,13 @@ pub fn assess(
             )?;
         }
         OutputFormat::Json => {
-            json::render(&report, options.summary_only, output, destination)?;
+            json::render(
+                &report,
+                &report.quality,
+                outcome.complete,
+                output,
+                destination,
+            )?;
         }
         OutputFormat::Html => {
             let mut report_options = options.report.clone();

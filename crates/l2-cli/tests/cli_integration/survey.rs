@@ -67,16 +67,31 @@ mod policy {
         assert!(output.status.success());
         assert!(String::from_utf8(output.stdout)?.contains("VLAN-002"));
 
-        let ci = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_l2solver"));
+        command
             .arg("assess")
             .arg(fixtures.path("lldp.pcap"))
             .arg("--policy")
             .arg(&policy)
-            .arg("--ci")
-            .output()?;
-
+            .arg("--ci");
+        let ci = command.output()?;
         assert_eq!(ci.status.code(), Some(4));
         assert!(String::from_utf8(ci.stdout)?.contains("VLAN-002"));
+
+        let compact = command
+            .args(["--format", "json", "--summary-only"])
+            .output()?;
+        assert_eq!(compact.status.code(), Some(4));
+        let report: serde_json::Value = serde_json::from_slice(&compact.stdout)?;
+        assert!(
+            report
+                .get("findings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|row| {
+                    row.get("check_id").and_then(serde_json::Value::as_str) == Some("VLAN-002")
+                        && row.get("verdict").and_then(serde_json::Value::as_str) == Some("fail")
+                }))
+        );
         Ok(())
     }
 }
