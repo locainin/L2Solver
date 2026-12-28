@@ -29,7 +29,7 @@ impl Hash for CommunicationKey {
             match address {
                 NetworkAddress::Ipv4(bytes) => {
                     state.write_u8(4);
-                    state.write(&bytes);
+                    state.write_u32(u32::from_ne_bytes(bytes));
                 }
                 NetworkAddress::Ipv6(bytes) => {
                     state.write_u8(6);
@@ -37,11 +37,22 @@ impl Hash for CommunicationKey {
                 }
             }
         }
-        state.write(&self.source_mac);
-        state.write(&self.destination_mac);
-        self.protocol.hash(state);
+        // Group fixed-width fields into two native words for the randomized table hash
+        let [s0, s1, s2, s3, s4, s5] = self.source_mac;
+        let [d0, d1, d2, d3, d4, d5] = self.destination_mac;
+        let fragmented = u8::from(self.fragmented);
+        state.write_u64(u64::from_ne_bytes([
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            self.protocol,
+            fragmented,
+        ]));
+        state.write_u64(u64::from_ne_bytes([d0, d1, d2, d3, d4, d5, 0, 0]));
         self.ports.hash(state);
-        self.fragmented.hash(state);
     }
 }
 
