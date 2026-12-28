@@ -64,7 +64,7 @@ def test_prebuilt_runs_saved_assessment(tmp_path):
         "import pathlib, sys\n"
         "assert sys.argv[1] == 'assess' and sys.argv[3:] == ['--format', 'json']\n"
         "assert pathlib.Path(sys.argv[2]).is_file()\n"
-        'print(\'{"interfaces":[{"frames":3}],"forensics":{"ip_frames_parsed":3}}\')\n'
+        'print(\'{"quality":{"malformed":0},"analysis_complete":true,"interfaces":[{"frames":3}],"forensics":{"ip_frames_parsed":3}}\')\n'
     )
     binary.chmod(0o700)
     result = subprocess.check_output(
@@ -131,7 +131,7 @@ def test_saved_fixtures(tmp_path, kind):
 def test_history_and_budget(tmp_path):
     binary = tmp_path / "fixture"
     binary.write_text(
-        '#!/bin/sh\necho \'{"interfaces":[{"frames":1}],"forensics":{"ip_frames_parsed":1}}\'\n'
+        '#!/bin/sh\necho \'{"quality":{"malformed":0},"analysis_complete":true,"interfaces":[{"frames":1}],"forensics":{"ip_frames_parsed":1}}\'\n'
     )
     binary.chmod(0o700)
     history = tmp_path / "history.jsonl"
@@ -160,12 +160,17 @@ def test_history_and_budget(tmp_path):
     assert len(rows) == 2 and rows[-1] == result
 
 
-def test_real_offline_suite():
+@pytest.fixture
+def bench_binary():
     import os
 
     binary = os.environ.get("L2SOLVER_BENCH_BINARY")
     if not binary:
         pytest.skip("set L2SOLVER_BENCH_BINARY for offline smoke")
+    return binary
+
+
+def test_real_offline_suite(bench_binary):
     result = json.loads(
         subprocess.check_output(
             [
@@ -173,7 +178,7 @@ def test_real_offline_suite():
                 "-m",
                 "benchmarks.cli_resources",
                 "--binary",
-                binary,
+                bench_binary,
                 "--records",
                 "7",
                 "--suite",
@@ -182,6 +187,7 @@ def test_real_offline_suite():
     )["prebuilt"]
     for kind in ("mixed", "malformed", "multi"):
         assert result[kind]["records_per_second"] > 0
+    assert result["runtime"]["cpu_ns_per_frame"] > 0
     assert result["aggregate"]["reports_per_second"] > 0
     assert result["aggregate"]["sensors"] == 16
     assert (
@@ -230,7 +236,7 @@ def test_minimum_and_missing_metric():
 def test_changed_binary_is_rejected(tmp_path):
     binary = tmp_path / "changing"
     binary.write_text(
-        '#!/bin/sh\ntouch "$0.replacement"\nmv "$0.replacement" "$0"\necho \'{"interfaces":[{"frames":1}],"forensics":{"ip_frames_parsed":1}}\'\n'
+        '#!/bin/sh\ntouch "$0.replacement"\nmv "$0.replacement" "$0"\necho \'{"quality":{"malformed":0},"analysis_complete":true,"interfaces":[{"frames":1}],"forensics":{"ip_frames_parsed":1}}\'\n'
     )
     binary.chmod(0o700)
     result = subprocess.run(
@@ -538,4 +544,84 @@ def test_heaptrack_profile_selects_largest_trace_when_multiple_exist(tmp_path, m
     monkeypatch.setattr(cli_heap.subprocess, "check_output", fake_check_output)
     result = cli_heap.profile(tmp_path, None, "reporting", "mixed", ["true"], frames=2)
     assert seen == ["trace.200.zst"]
-    assert result == {"allocations": 8, "peak_heap_bytes": 64, "allocations_per_frame": 4.0}
+    assert result == {
+        "allocations": 8,
+        "peak_heap_bytes": 64,
+        "allocations_per_frame": 4.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "quality,complete",
+    [
+        (None, True),
+        ({}, True),
+        ({"malformed": 0}, False),
+        ({"malformed": 1}, True),
+        ({"malformed": False}, True),
+    ],
+)
+def test_http_requires_complete_quality(quality, complete):
+    report = {
+        "interfaces": [{"frames": 1}],
+        "forensics": {"ip_frames_parsed": 1},
+        "quality": quality,
+        "analysis_complete": complete,
+    }
+    with pytest.raises(ValueError, match="quality"):
+        profile.validate_report(report, 1)
+
+
+def test_cpu_per_frame_uses_paired_samples(tmp_path, monkeypatch):
+    samples = (
+        {
+            "wall_seconds": 10,
+            "user_seconds": user,
+            "system_seconds": system,
+            "max_rss_kib": 100,
+        }
+        for user, system in [(9, 1), (1, 7), (2, 2)]
+    )
+    monkeypatch.setattr(profile, "measure", lambda *args, **kwargs: next(samples))
+    result = profile.measure_median(
+        ["true"], tmp_path, warmup=0, samples=3, records=1000
+    )
+    assert result["cpu_ns_per_frame"] == 8_000_000
+    assert result["cpu_percent"] == 80
+
+
+def test_measure_preserves_child_output_and_cpu(tmp_path):
+    timing = profile.measure(
+        [sys.executable, "-c", "print(sum(range(100000)))"], tmp_path
+    )
+    assert (tmp_path / "stdout").read_bytes() == b"4999950000\n"
+    assert timing["user_seconds"] + timing["system_seconds"] > 0
+    assert timing["max_rss_kib"] > 0
+
+
+def test_replay_rejects_bad_first_sample(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    binary = tmp_path / "binary"
+    binary.touch()
+    complete = iter([False, True])
+
+    def measure(*args, **kwargs):
+        report = {
+            "interfaces": [{"frames": 1}],
+            "forensics": {"ip_frames_parsed": 1},
+            "quality": {"malformed": 0},
+            "analysis_complete": next(complete),
+        }
+        (tmp_path / "stdout").write_text(json.dumps(report))
+        return {
+            "wall_seconds": 1,
+            "user_seconds": 1,
+            "system_seconds": 0,
+            "max_rss_kib": 100,
+        }
+
+    monkeypatch.setattr(profile, "measure", measure)
+    args = SimpleNamespace(warmup=0, samples=2, records=1, suite=False)
+    with pytest.raises(ValueError, match="quality"):
+        profile.replay(binary, tmp_path, args, {}, "prebuilt")
