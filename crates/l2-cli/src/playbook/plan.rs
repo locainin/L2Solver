@@ -217,7 +217,7 @@ impl Action {
                 if std::iter::once(packet)
                     .chain(also)
                     .chain(compare)
-                    .any(|n| !(1..=l2_pcap::MAX_RECORD_COUNT).contains(n))
+                    .any(|&n| n == 0)
                 {
                     return Err("invalid packet index".into());
                 }

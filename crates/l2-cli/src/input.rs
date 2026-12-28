@@ -239,3 +239,11 @@ fn require_regular(metadata: &std::fs::Metadata) -> io::Result<()> {
     }
     Err(invalid_regular_input())
 }
+
+/// Stream through clean EOF for commands with independently bounded retained state
+pub fn streaming_capture(
+    path: &Path,
+) -> Result<l2_pcap::CaptureSource<CaptureReader>, Box<dyn Error>> {
+    l2_pcap::CaptureSource::with_limits(capture(path)?, l2_pcap::CaptureLimits::STREAMING)
+        .map_err(|error| capture_error(path, error))
+}

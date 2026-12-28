@@ -10,7 +10,6 @@ use l2_capture::CapturedFrame;
 use l2_codecs::passive::{RedundancyVersion, redundancy_version};
 use l2_core::FrameField;
 use l2_discovery::TransportHeader;
-use l2_pcap::CaptureSource;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -166,7 +165,7 @@ fn select(
     wanted: &BTreeSet<u32>,
     options: &CaptureFieldsOptions,
 ) -> Result<BTreeMap<u32, Packet>, Box<dyn Error>> {
-    let mut source = CaptureSource::new(input::capture(path)?)?;
+    let mut source = input::streaming_capture(path)?;
     let mut index = 0_u32;
     let mut selected = BTreeMap::new();
     // Validate even the unread tail before making any selected record visible

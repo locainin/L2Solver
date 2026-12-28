@@ -75,11 +75,11 @@ pub(super) fn capture_packet_index(value: &str) -> Result<u32, String> {
     value
         .parse::<u32>()
         .ok()
-        .filter(|index| (1..=l2_pcap::MAX_RECORD_COUNT).contains(index))
+        .filter(|&index| index != 0)
         .ok_or_else(|| {
             format!(
                 "packet index must be from 1 to {}",
-                l2_pcap::MAX_RECORD_COUNT
+                l2_pcap::ABSOLUTE_MAX_RECORD_COUNT
             )
         })
 }

@@ -202,6 +202,7 @@ struct CaptureSource {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = super::model::STREAMING_HELP)]
 struct AssessmentArgs {
     #[command(flatten)]
     source: CaptureSource,
