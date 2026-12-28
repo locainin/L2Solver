@@ -12,6 +12,7 @@ pub struct BoundedWriter<W> {
     limit: usize,
     written: usize,
     artifact: &'static str,
+    hint: &'static str,
 }
 
 pub use l2_io::BrokenPipeWriter;
@@ -30,6 +31,7 @@ impl<W> BoundedWriter<W> {
             limit,
             written: 0,
             artifact,
+            hint: "",
         }
     }
 }
@@ -40,8 +42,8 @@ impl<W: Write> Write for BoundedWriter<W> {
         let remaining = self.limit - self.written();
         if bytes.len() > remaining {
             return Err(io::Error::other(format!(
-                "{} output exceeds {} bytes",
-                self.artifact, self.limit
+                "{} output exceeds {} bytes{}",
+                self.artifact, self.limit, self.hint
             )));
         }
         let count = self.inner.write(bytes)?;
@@ -126,7 +128,8 @@ impl Destination {
             Self::Staged => output,
             Self::Stdout => &mut document,
         };
-        let bounded = BoundedWriter::named(sink, MAX_SURVEY_JSON_BYTES, "survey JSON");
+        let mut bounded = BoundedWriter::named(sink, MAX_SURVEY_JSON_BYTES, "survey JSON");
+        bounded.hint = ". Use --summary-only for compact JSON without packet details";
         // Batch the small serde writes before charging the budget, including the newline
         let mut chunks = io::BufWriter::with_capacity(64 * 1024, bounded);
         let result = write_json_line(value, &mut chunks).and_then(|()| Ok(chunks.flush()?));

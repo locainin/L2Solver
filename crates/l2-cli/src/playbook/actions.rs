@@ -73,6 +73,7 @@ impl Job<'_> {
         writer: &mut impl Write,
     ) -> Result<AssessmentOutcome> {
         let options = SurveyOptions {
+            summary_only: false,
             input: SurveyInput::File(self.resolve(capture)),
             policy: policy.map(|p| self.resolve(p)),
             format: self.step.format(),

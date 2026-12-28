@@ -151,6 +151,7 @@ mod display_source {
 
     fn options(input: SurveyInput) -> SurveyOptions {
         SurveyOptions {
+            summary_only: false,
             input,
             policy: None,
             sources: Vec::new(),

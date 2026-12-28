@@ -13,6 +13,9 @@ use l2_audit::{AssessmentProfile, Policy, Report, SourceLabelMap, Survey, Verdic
 use l2_io::{LinkEvent, LinkIo};
 use std::{error::Error, io::Write, path::Path};
 
+mod json;
+pub use json::{ReportKind, SUMMARY_SCHEMA};
+
 pub struct PreparedAssessment {
     pub report: Report,
     pub source_label: String,
@@ -149,23 +152,12 @@ pub fn render(
             )?;
         }
         OutputFormat::Json => {
-            #[derive(serde::Serialize)]
-            struct AssessmentJson<'a> {
-                #[serde(flatten)]
-                report: &'a Report,
-                analysis_complete: bool,
-                acquisition_quality: crate::source_collection::AcquisitionQuality,
-                dropped_count_semantics: &'static str,
-            }
-            let report = AssessmentJson {
-                report: &assessment.report,
-                analysis_complete: assessment.report.collection_complete(),
-                acquisition_quality: crate::source_collection::AcquisitionQuality::unverified(
-                    assessment.report.quality.acquisition_authority,
-                ),
-                dropped_count_semantics: "conservative_lower_bound",
-            };
-            destination.write_assessment(&report, output)?;
+            json::render(
+                &assessment.report,
+                options.summary_only,
+                output,
+                destination,
+            )?;
         }
         OutputFormat::Html => {
             let mut report_options = options.report.clone();

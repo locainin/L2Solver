@@ -93,6 +93,7 @@ pub struct ReportOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurveyOptions {
     pub input: SurveyInput,
+    pub summary_only: bool,
     pub policy: Option<PathBuf>,
     pub sources: Vec<SourceMapping>,
     pub source_label: Option<String>,

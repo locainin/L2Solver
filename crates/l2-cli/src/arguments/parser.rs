@@ -206,6 +206,9 @@ struct CaptureSource {
 struct AssessmentArgs {
     #[command(flatten)]
     source: CaptureSource,
+    /// Write compact JSON without packet details or inventory (full JSON limit is 32 MiB)
+    #[arg(long, conflicts_with_all = ["evidence", "verbosity"])]
+    summary_only: bool,
     /// Read assessment policy from this JSON file
     #[arg(long, value_name = "POLICY")]
     policy: Option<PathBuf>,
@@ -440,8 +443,12 @@ impl TopCommand {
 impl AssessmentArgs {
     fn finish(self) -> Result<SurveyOptions, clap::Error> {
         let input = self.source.finish()?;
+        if self.summary_only && self.report.format != OutputFormat::Json {
+            return Err(usage_error("--summary-only requires --format json"));
+        }
         Ok(SurveyOptions {
             input,
+            summary_only: self.summary_only,
             policy: self.policy,
             sources: self.sources,
             source_label: self.source_label,

@@ -430,8 +430,25 @@ mod resource_limits {
 
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(output.stdout.len(), 0);
-        assert!(
-            String::from_utf8(output.stderr)?.contains("survey JSON output exceeds 33554432 bytes")
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("survey JSON output exceeds 33554432 bytes"));
+        assert!(error.contains("--summary-only"));
+        let target = path.with_extension("json");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_l2solver"));
+        command
+            .arg("assess")
+            .arg(&path)
+            .args(["--format", "json", "--output"])
+            .arg(&target);
+        let failed = command.output()?;
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(failed.stdout.is_empty() && !target.exists());
+        let summary = command.arg("--summary-only").output()?;
+        assert_eq!(summary.status.code(), Some(3), "{summary:?}");
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(target)?)?;
+        assert_eq!(
+            value.get("analysis_complete"),
+            Some(&serde_json::json!(false))
         );
         Ok(())
     }
