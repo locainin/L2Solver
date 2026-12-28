@@ -272,8 +272,11 @@ pub enum Operation {
         associated_data: OperandRef,
         tag_layout: AesGcmTagLayout,
     },
-    /// Derive bytes from the current input password and an explicit salt kept hidden in receipts
-    /// Reports retain the password's SHA-256 fingerprint and the derived output
+    /// Use the current evidence bytes as the password input to scrypt
+    ///
+    /// Treat reports as sensitive. Receipts retain unsalted SHA-256 fingerprints
+    /// of the input and literal salt for provenance. A final scrypt step leaves
+    /// the derived bytes in the report on success and its input on failure
     ScryptDerive {
         salt: OperandRef,
         log_n: u8,
