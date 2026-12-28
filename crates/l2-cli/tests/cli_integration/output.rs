@@ -277,3 +277,29 @@ fn failed_render_preserves_prior() -> Result<(), Box<dyn Error>> {
     assert_eq!(destination, b"first\ntrue\n");
     Ok(())
 }
+
+#[test]
+fn staged_assessment_checks_flush_and_short_writes() -> Result<(), Box<dyn Error>> {
+    let value = "x".repeat(70_000);
+    let mut stdout = Vec::new();
+    output::Destination::Stdout.write_assessment(&value, &mut stdout)?;
+    let mut staged = InterruptedOnce::default();
+    output::Destination::Staged.write_assessment(&value, &mut staged)?;
+    assert_eq!(staged.bytes, stdout);
+    assert!(stdout.ends_with(b"\"\n"));
+    for limit in [0, 1, 65_536, stdout.len() - 1] {
+        let mut sink = FailAfter::new(limit);
+        assert!(
+            output::Destination::Staged
+                .write_assessment(&value, &mut sink)
+                .is_err()
+        );
+        assert_eq!(sink.accepted, limit);
+    }
+    let error = output::Destination::Staged
+        .write_assessment(&value, &mut FailedFlush)
+        .err()
+        .ok_or("missing flush error")?;
+    assert_eq!(error.to_string(), "flush failed");
+    Ok(())
+}

@@ -135,6 +135,7 @@ pub fn render(
     options: &SurveyOptions,
     assessment: &PreparedAssessment,
     output: &mut impl Write,
+    destination: output_limits::Destination,
 ) -> Result<(), Box<dyn Error>> {
     // Every output format is derived from one completed report
     match options.format {
@@ -164,7 +165,7 @@ pub fn render(
                 ),
                 dropped_count_semantics: "conservative_lower_bound",
             };
-            output_limits::write_json(&report, output, output_limits::MAX_SURVEY_JSON_BYTES)?;
+            destination.write_assessment(&report, output)?;
         }
         OutputFormat::Html => {
             let mut report_options = options.report.clone();

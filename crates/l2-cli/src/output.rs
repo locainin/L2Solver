@@ -107,3 +107,35 @@ pub fn write_json_named(
 ) -> Result<(), Box<dyn Error>> {
     write_bounded(output, limit, artifact, |doc| write_json_line(value, doc))
 }
+
+/// Only the publisher can guarantee that a partial render stays private
+#[derive(Clone, Copy)]
+pub enum Destination {
+    Stdout,
+    Staged,
+}
+
+impl Destination {
+    pub(crate) fn write_assessment(
+        self,
+        value: &impl serde::Serialize,
+        output: &mut impl Write,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut document = Vec::new();
+        let sink: &mut dyn Write = match self {
+            Self::Staged => output,
+            Self::Stdout => &mut document,
+        };
+        let bounded = BoundedWriter::named(sink, MAX_SURVEY_JSON_BYTES, "survey JSON");
+        // Batch the small serde writes before charging the budget, including the newline
+        let mut chunks = io::BufWriter::with_capacity(64 * 1024, bounded);
+        let result = write_json_line(value, &mut chunks).and_then(|()| Ok(chunks.flush()?));
+        // Discard pending bytes on failure instead of retrying on drop
+        let _ = chunks.into_parts();
+        result?;
+        if matches!(self, Self::Stdout) {
+            output.write_all(&document)?;
+        }
+        Ok(())
+    }
+}

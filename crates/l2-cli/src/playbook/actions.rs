@@ -86,7 +86,12 @@ impl Job<'_> {
             },
         };
         let assessment = survey::assess(&options)?;
-        survey::render(&options, &assessment, writer)?;
+        survey::render(
+            &options,
+            &assessment,
+            writer,
+            crate::output::Destination::Staged,
+        )?;
         Ok(assessment.outcome)
     }
 
