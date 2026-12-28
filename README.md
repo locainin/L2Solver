@@ -60,6 +60,40 @@ l2solver relationships traffic.pcapng
 l2solver assess traffic.pcapng --format html --output report.html --evidence --fail-on-findings
 ```
 
+### Saved capture and report limits
+
+| Command or resource | Limit |
+| --- | --- |
+| Saved input to `assess`, `history`, `air-history`, `capture fields`, `capture compare` and `capture tcp-range` | 4,294,967,295 records and 2⁶³ − 1 bytes per file. Packet numbers start at 1. The reader validates through the end of the capture. |
+| Capture records | 65,535 bytes per frame and 1 MiB per PCAPNG block |
+| Wired assessment inventory | 64 interfaces, 65,536 MAC facts, 16,384 forensic records and 1,024 DNS messages |
+| Evidence in a wired assessment | 131,072 packet references and up to 256 embedded packets totaling at most 4 MiB |
+| Wired assessment JSON | 32 MiB per report including the final newline |
+| `history` and `air-history` | 4,096 occupied windows, each 1,000 ms by default |
+| `aggregate` | 2–16 sensor reports, each at most 32 MiB |
+| `evidence` | Up to 1 GiB of combined payloads, 256 artifacts and 1,024 links. PEM keys must be nonempty and at most 64 KiB. |
+| `extract` and `refine` | Configurable defaults of 512 MiB for recovery memory and 2 GiB for stage files. Refinement allows 4 GiB of source reads by default. |
+
+The streaming commands keep their own retention limits. The library's default `CaptureSource::new` reader still limits input to 1,000,000 records and 256 MiB. A recovery memory budget covers the specified work and does not cap total process RSS.
+
+Linux builds with `workbench` ask jemalloc to use regular pages for application data. This can reduce peak RSS on hosts that automatically allocate transparent huge pages. For large inventories, the host page policy can improve CPU time at the cost of more memory. To compare one run with that policy, use `_RJEM_MALLOC_CONF=thp:default l2solver assess traffic.pcapng --format json`. The override applies only to that process.
+
+**Wired JSON** defaults to the full schema 8 report. An oversized report exits 1 without emitting a partial document or replacing a destination. To keep counts and outcomes for a large inventory, request a summary explicitly.
+
+```sh
+l2solver assess traffic.pcapng --format json --summary-only --output summary.json
+l2solver report-validate summary.json
+```
+
+Schema 9 identifies the summary with `report_kind = "wired_summary"`. It retains frame and protocol counts, finding IDs and verdicts, exposure IDs, severities, quality, limits and completion status. The `omitted` field lists the excluded details, including the inventory, policy, coverage and packet evidence. Summary mode runs the same policy checks and accounts for the same retention limits. It skips building packet references, copying raw evidence and formatting individual communication and ARP rows. The summary uses the same exit status and works with `report-validate`, `aggregate` and the local report service. Check `analysis_complete` and `resource_limits.reached` separately. Exhausting optional packet storage alone can leave analysis complete.
+
+**History exit status** describes source collection by default. Frames beyond the window limit still contribute to totals. Check `unbinned_limit` in wired JSON or `overflow_frames` in wireless text. Add `--strict-windows` to return 3 on window overflow while preserving the report. Increase `--window-ms` to cover a longer interval. Untimed frames have separate counters.
+
+```sh
+l2solver history traffic.pcapng --strict-windows --window-ms 2000
+l2solver air-history wlan.pcapng --strict-windows --window-ms 2000
+```
+
 ### Recover artifacts & index large captures
 
 ```sh
