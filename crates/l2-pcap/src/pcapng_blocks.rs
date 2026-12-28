@@ -6,7 +6,7 @@ use crate::{
     Error, MAX_BLOCK_LENGTH,
     header::{ByteOrder, decode_u16, decode_u32, field},
     pcapng_options::{OptionScope, visit_options},
-    reader::{read_exact_counted, read_optional_header},
+    reader::{checked_input_end, read_body, read_exact_counted, read_optional_header},
 };
 
 pub const SECTION_HEADER_BLOCK: u32 = 0x0a0d_0d0a;
@@ -168,30 +168,13 @@ pub fn read_block_into<R: Read>(
             length: declared_length,
         })?;
     let remaining = declared_length_usize - prefix_length;
-    let attempted = input_bytes
-        .checked_add(u64::try_from(remaining).unwrap_or(u64::MAX))
-        .ok_or(Error::InputLimitExceeded {
-            attempted: u64::MAX,
-            limit: max_input_bytes,
-        })?;
-    if attempted > max_input_bytes {
-        return Err(Error::InputLimitExceeded {
-            attempted,
-            limit: max_input_bytes,
-        });
-    }
-
+    let end = checked_input_end(*input_bytes, remaining, max_input_bytes)?;
     prepare_block_buffer(bytes, header, order, prefix_length, declared_length_usize)?;
     let body = bytes
         .get_mut(prefix_length..declared_length_usize)
         .ok_or(Error::InvalidHeaderLayout)?;
-    read_exact_counted(
-        reader,
-        body,
-        input_bytes,
-        "PCAPNG block body",
-        max_input_bytes,
-    )?;
+    read_body(reader, body, "PCAPNG block body")?;
+    *input_bytes = end;
     let trailing = read_u32(bytes, declared_length_usize - BLOCK_TRAILER_LENGTH, order)?;
     if trailing != declared_length {
         return Err(Error::BlockLengthMismatch {

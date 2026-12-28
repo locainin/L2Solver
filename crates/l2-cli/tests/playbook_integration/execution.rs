@@ -198,7 +198,7 @@ fn rejects_ambiguous_steps() -> Result<(), Box<dyn Error>> {
         EXTENDED.replace("[\"snapshot\"]", "['snapshot','snapshot']"),
         EXTENDED.replace("packet = 1", "packet = 0"),
         EXTENDED.replace("packet = 1", "packet = 1\nshell = 'echo'"),
-        EXTENDED.replace("packet = 1", "packet = 1\ncompare = 1000001"),
+        EXTENDED.replace("packet = 1", "packet = 1\ncompare = 4294967296"),
         EXTENDED.replace("fields.json", "base.json.receipt.json"),
         EXTENDED.replace("max_parallel = 2", "max_parallel = 5"),
         EXTENDED.replace("max_parallel = 2", "max_output_bytes = 33554433"),

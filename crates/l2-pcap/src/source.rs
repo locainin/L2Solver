@@ -9,11 +9,12 @@ use crate::{
 /// A capture reader selected from the first four bytes of the source
 pub struct CaptureSource<R: Read> {
     reader: SourceReader<R>,
+    packet: Option<CapturedFrame>,
 }
 
 enum SourceReader<R: Read> {
-    Classic(CaptureReader<PrefixedReader<R>>),
-    PcapNg(PcapNgReader<PrefixedReader<R>>),
+    Classic(CaptureReader<R>),
+    PcapNg(PcapNgReader<R>),
 }
 
 impl<R: Read> CaptureSource<R> {
@@ -45,17 +46,16 @@ impl<R: Read> CaptureSource<R> {
             "capture format prefix",
             limits.max_input_bytes(),
         )?;
-        let reader = PrefixedReader {
-            prefix,
-            prefix_position: 0,
-            reader,
-        };
+        // Replay detection bytes only while parsing the first header
         let source = if prefix == [0x0a, 0x0d, 0x0d, 0x0a] {
-            SourceReader::PcapNg(PcapNgReader::with_limits(reader, limits)?)
+            SourceReader::PcapNg(PcapNgReader::with_prefix(reader, limits, &prefix)?)
         } else {
-            SourceReader::Classic(CaptureReader::with_limits(reader, limits)?)
+            SourceReader::Classic(CaptureReader::with_prefix(reader, limits, &prefix)?)
         };
-        Ok(Self { reader: source })
+        Ok(Self {
+            reader: source,
+            packet: None,
+        })
     }
 
     /// Read the next packet from the selected capture format
@@ -63,11 +63,28 @@ impl<R: Read> CaptureSource<R> {
     /// # Errors
     ///
     /// Returns the selected reader's bounded parse, input, or I/O errors
+    #[inline]
     pub fn next_packet(&mut self) -> Result<Option<CapturedFrame>, Error> {
+        let bytes = self
+            .packet
+            .take()
+            .map(CapturedFrame::into_bytes)
+            .unwrap_or_default();
         match &mut self.reader {
-            SourceReader::Classic(reader) => reader.next_packet(),
-            SourceReader::PcapNg(reader) => reader.next_packet(),
+            SourceReader::Classic(reader) => reader.next_packet_with_buffer(bytes),
+            SourceReader::PcapNg(reader) => reader.next_packet_with_buffer(bytes),
         }
+    }
+
+    /// Borrow the next packet, reusing its storage on the next read
+    ///
+    /// Use [`Self::next_packet`] when a frame must outlive another read
+    ///
+    /// # Errors
+    /// Returns the same bounded parse, input, and I/O errors as [`Self::next_packet`]
+    pub fn next_packet_ref(&mut self) -> Result<Option<&CapturedFrame>, Error> {
+        self.packet = self.next_packet()?;
+        Ok(self.packet.as_ref())
     }
 
     /// Return collection declarations observed so far, without assuming absent counters are zero
@@ -77,37 +94,5 @@ impl<R: Read> CaptureSource<R> {
             SourceReader::Classic(_) => crate::CollectionSummary::default(),
             SourceReader::PcapNg(reader) => reader.collection_summary(),
         }
-    }
-}
-
-struct PrefixedReader<R: Read> {
-    prefix: [u8; 4],
-    prefix_position: usize,
-    reader: R,
-}
-
-impl<R: Read> Read for PrefixedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        if self.prefix_position < self.prefix.len() {
-            let remaining = self
-                .prefix
-                .get(self.prefix_position..)
-                .ok_or_else(|| std::io::Error::other("capture prefix range"))?;
-            let count = remaining.len().min(buffer.len());
-            let source = remaining
-                .get(..count)
-                .ok_or_else(|| std::io::Error::other("capture prefix range"))?;
-            let destination = buffer
-                .get_mut(..count)
-                .ok_or_else(|| std::io::Error::other("capture destination range"))?;
-            destination.copy_from_slice(source);
-            self.prefix_position += count;
-            // Report the replayed prefix before asking the underlying reader for more bytes
-            return Ok(count);
-        }
-        self.reader.read(buffer)
     }
 }

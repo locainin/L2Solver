@@ -45,6 +45,7 @@ pub fn decode_enhanced_packet(
     section: u32,
     interfaces: &[InterfaceDescription],
     block_offset: u64,
+    packet_bytes: &mut Vec<u8>,
 ) -> Result<DecodedPacket, Error> {
     if bytes.len() < ENHANCED_PACKET_MIN_LENGTH {
         return Err(invalid_block_length(ENHANCED_PACKET_BLOCK, bytes.len()));
@@ -52,7 +53,7 @@ pub fn decode_enhanced_packet(
     let interface_index = read_u32(bytes, 8, order)?;
     let interface = interface(interfaces, section, interface_index)?;
     let fields = read_timestamped_fields(ENHANCED_PACKET_BLOCK, bytes, order)?;
-    decode_packet(bytes, order, interface, block_offset, fields)
+    decode_packet(bytes, order, interface, block_offset, fields, packet_bytes)
 }
 
 /// Decode one obsolete Packet Block using the active section's interface table
@@ -62,6 +63,7 @@ pub fn decode_packet_block(
     section: u32,
     interfaces: &[InterfaceDescription],
     block_offset: u64,
+    packet_bytes: &mut Vec<u8>,
 ) -> Result<DecodedPacketBlock, Error> {
     if bytes.len() < PACKET_BLOCK_MIN_LENGTH {
         return Err(invalid_block_length(PACKET_BLOCK, bytes.len()));
@@ -70,7 +72,7 @@ pub fn decode_packet_block(
     let drops_count = read_u16(bytes, 10, order)?;
     let interface = interface(interfaces, section, interface_index)?;
     let fields = read_timestamped_fields(PACKET_BLOCK, bytes, order)?;
-    let decoded = decode_packet(bytes, order, interface, block_offset, fields)?;
+    let decoded = decode_packet(bytes, order, interface, block_offset, fields, packet_bytes)?;
     Ok(DecodedPacketBlock {
         frame: decoded.frame,
         drops_count,
@@ -112,12 +114,14 @@ fn interface(
         })
 }
 
+#[inline]
 fn decode_packet(
     bytes: &[u8],
     order: ByteOrder,
     interface: &InterfaceDescription,
     block_offset: u64,
     packet: PacketFields,
+    packet_bytes: &mut Vec<u8>,
 ) -> Result<DecodedPacket, Error> {
     validate_packet_lengths(
         packet.captured_length,
@@ -170,6 +174,7 @@ fn decode_packet(
     );
     let frame = build_captured_frame(
         bytes,
+        packet_bytes,
         PACKET_DATA_START,
         captured_length,
         interface,
@@ -207,6 +212,7 @@ pub fn decode_simple_packet(
     order: ByteOrder,
     interfaces: &[InterfaceDescription],
     block_offset: u64,
+    packet_bytes: &mut Vec<u8>,
 ) -> Result<CapturedFrame, Error> {
     if bytes.len() < SIMPLE_PACKET_MIN_LENGTH {
         return Err(invalid_block_length(SIMPLE_PACKET_BLOCK, bytes.len()));
@@ -236,6 +242,7 @@ pub fn decode_simple_packet(
     }
     build_captured_frame(
         bytes,
+        packet_bytes,
         SIMPLE_PACKET_DATA_START,
         captured_length,
         interface,
@@ -252,8 +259,10 @@ pub fn decode_simple_packet(
     clippy::too_many_arguments,
     reason = "internal helper unifies EPB, PB, and SPB frame metadata construction"
 )]
+#[inline]
 fn build_captured_frame(
     bytes: &[u8],
+    packet_bytes: &mut Vec<u8>,
     data_start: usize,
     captured_length: usize,
     interface: &InterfaceDescription,
@@ -267,10 +276,11 @@ fn build_captured_frame(
     let data_end = data_start
         .checked_add(captured_length)
         .ok_or(Error::InvalidHeaderLayout)?;
-    let packet_bytes = bytes
+    let payload = bytes
         .get(data_start..data_end)
-        .ok_or(Error::InvalidHeaderLayout)?
-        .to_vec();
+        .ok_or(Error::InvalidHeaderLayout)?;
+    packet_bytes.clear();
+    packet_bytes.extend_from_slice(payload);
     let data_offset = block_offset
         .checked_add(u64::try_from(data_start).map_err(|_| Error::InvalidHeaderLayout)?)
         .ok_or(Error::InvalidHeaderLayout)?;
@@ -292,7 +302,7 @@ fn build_captured_frame(
         Some(identity) => metadata.with_linux_interface(identity),
         None => metadata,
     };
-    CapturedFrame::new(packet_bytes, metadata).map_err(Error::from)
+    CapturedFrame::new(std::mem::take(packet_bytes), metadata).map_err(Error::from)
 }
 
 fn validate_packet_lengths(

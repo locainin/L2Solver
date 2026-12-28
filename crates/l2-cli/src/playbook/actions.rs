@@ -73,6 +73,7 @@ impl Job<'_> {
         writer: &mut impl Write,
     ) -> Result<AssessmentOutcome> {
         let options = SurveyOptions {
+            summary_only: false,
             input: SurveyInput::File(self.resolve(capture)),
             policy: policy.map(|p| self.resolve(p)),
             format: self.step.format(),
@@ -85,9 +86,7 @@ impl Job<'_> {
                 Profile::Full => AssessmentProfile::Full,
             },
         };
-        let assessment = survey::assess(&options)?;
-        survey::render(&options, &assessment, writer)?;
-        Ok(assessment.outcome)
+        survey::assess(&options, writer, crate::output::Destination::Staged)
     }
 
     fn write(&self, writer: &mut impl Write) -> Result<AssessmentOutcome> {

@@ -130,3 +130,45 @@ fn default_embedded_byte_budget() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn summary_accounts_for_omitted_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    use l2_audit::{AssessmentProfile, SourceLabelMap};
+
+    // An oversized first packet must leave room for a later packet that fits exactly
+    let limits = SurveyLimits::default()
+        .with_evidence_references(2)?
+        .with_embedded_bytes(14)?
+        .with_embedded_packets(1)?;
+    let mut survey = Survey::summary_with_limits(limits);
+    let mut reader = l2_pcap::CaptureReader::new(captures::LLDP)?;
+    survey.observe(&reader.next_packet()?.ok_or("missing packet")?)?;
+    for suffix in 1..=2 {
+        survey.observe(&ethernet_frame(suffix)?)?;
+    }
+    let summary = survey.finish_summary(
+        &Policy::default(),
+        AssessmentProfile::Full,
+        &SourceLabelMap::default(),
+    )?;
+    assert_eq!(summary.quality.frames, 3);
+    for limit in [
+        ResourceLimit::EmbeddedBytes,
+        ResourceLimit::EmbeddedPackets,
+        ResourceLimit::EvidenceReferences,
+    ] {
+        assert!(summary.resource_limits.is_reached(limit), "{limit:?}");
+    }
+    assert!(!summary.collection_complete());
+    let json = serde_json::to_value(summary)?;
+    assert_eq!(
+        json.pointer("/forensics/ip_frames_seen"),
+        Some(&serde_json::json!(2))
+    );
+    assert_eq!(
+        json.pointer("/forensics/ip_frames_parsed"),
+        Some(&serde_json::json!(0))
+    );
+    assert!(json.get("evidence").is_none() && json.get("evidence_refs").is_none());
+    Ok(())
+}

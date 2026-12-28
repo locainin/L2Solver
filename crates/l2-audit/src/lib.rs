@@ -59,4 +59,4 @@ pub use source::{
     MAX_SOURCE_LABEL_BYTES, MAX_SOURCE_LABELS, SourceLabelMap, SourceLabelMapError,
     StableSourceLabel, valid_source_label,
 };
-pub use survey::{Survey, SurveyLimits};
+pub use survey::{Survey, SurveyLimits, SurveySummary};

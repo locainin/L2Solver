@@ -54,6 +54,14 @@ impl<R: Read> PcapNgReader<R> {
     /// Returns an error for malformed block framing, unsupported section versions,
     /// malformed limits, or input I/O
     pub fn with_limits(reader: R, limits: CaptureLimits) -> Result<Self, Error> {
+        Self::with_prefix(reader, limits, &[])
+    }
+
+    pub(super) fn with_prefix(
+        reader: R,
+        limits: CaptureLimits,
+        prefix: &[u8],
+    ) -> Result<Self, Error> {
         let mut capture = Self {
             reader,
             input_bytes: 0,
@@ -69,7 +77,7 @@ impl<R: Read> PcapNgReader<R> {
             terminated: false,
         };
         let Some(block) = read_block_into(
-            &mut capture.reader,
+            &mut prefix.chain(&mut capture.reader),
             &mut capture.input_bytes,
             None,
             limits.max_input_bytes(),
@@ -104,11 +112,18 @@ impl<R: Read> PcapNgReader<R> {
     /// Returns an error for malformed block framing, invalid packet metadata,
     /// invalid options, budget violations, or input I/O
     pub fn next_packet(&mut self) -> Result<Option<CapturedFrame>, Error> {
+        self.next_packet_with_buffer(Vec::new())
+    }
+
+    pub(super) fn next_packet_with_buffer(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<Option<CapturedFrame>, Error> {
         if self.terminated {
             return Err(Error::ReaderTerminated);
         }
 
-        let result = self.read_next_packet();
+        let result = self.read_next_packet(bytes);
         if result.is_err() {
             self.terminated = true;
         }
@@ -127,7 +142,7 @@ impl<R: Read> PcapNgReader<R> {
         self.collection_summary
     }
 
-    fn read_next_packet(&mut self) -> Result<Option<CapturedFrame>, Error> {
+    fn read_next_packet(&mut self, mut bytes: Vec<u8>) -> Result<Option<CapturedFrame>, Error> {
         let mut skipped_non_packet: u32 = 0;
         loop {
             let Some(block) = read_block_into(
@@ -156,7 +171,9 @@ impl<R: Read> PcapNgReader<R> {
                 *remaining -= block_length;
             }
 
-            if let Some(frame) = self.decode_packet_block_if_packet(block, block_offset)? {
+            if let Some(frame) =
+                self.decode_packet_block_if_packet(block, block_offset, &mut bytes)?
+            {
                 self.records_read += 1;
                 return Ok(Some(frame));
             }
@@ -175,6 +192,7 @@ impl<R: Read> PcapNgReader<R> {
         &mut self,
         block: Block,
         block_offset: u64,
+        packet_bytes: &mut Vec<u8>,
     ) -> Result<Option<CapturedFrame>, Error> {
         let block_bytes = self
             .block_buffer
@@ -188,6 +206,7 @@ impl<R: Read> PcapNgReader<R> {
                     self.section,
                     &self.current_interfaces,
                     block_offset,
+                    packet_bytes,
                 )?;
                 self.collection_summary
                     .observe_packet_block_drops(decoded.drops_count);
@@ -200,6 +219,7 @@ impl<R: Read> PcapNgReader<R> {
                     self.section,
                     &self.current_interfaces,
                     block_offset,
+                    packet_bytes,
                 )?;
                 if let Some(drops) = packet.drops_count {
                     let total = self
@@ -217,6 +237,7 @@ impl<R: Read> PcapNgReader<R> {
                 block.order,
                 &self.current_interfaces,
                 block_offset,
+                packet_bytes,
             )
             .map(Some),
             _ => Ok(None),

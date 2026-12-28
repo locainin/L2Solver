@@ -9,7 +9,7 @@ mod trailers;
 
 pub use dns::{DnsAddressUse, DnsObservation, DnsResponseMatch};
 pub use model::{
-    ArpBindingChange, ArpObservation, ForensicReport, ForensicScope, IpCommunication, TrailingData,
-    TrailingProtocol,
+    ArpBindingChange, ArpObservation, ForensicCounts, ForensicReport, ForensicScope,
+    IpCommunication, TrailingData, TrailingProtocol,
 };
 pub use tracker::ForensicTracker;

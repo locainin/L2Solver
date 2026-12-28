@@ -11,6 +11,8 @@ use std::{path::PathBuf, time::Duration};
 
 pub use l2_audit::MAX_SOURCE_LABEL_BYTES;
 
+pub(super) const STREAMING_HELP: &str = "Saved captures support up to 4,294,967,295 records and 2^63 - 1 input bytes. Each frame is limited to 65,535 bytes and each PCAPNG block to 1 MiB. The complete input is validated.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     #[default]
@@ -91,6 +93,7 @@ pub struct ReportOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurveyOptions {
     pub input: SurveyInput,
+    pub summary_only: bool,
     pub policy: Option<PathBuf>,
     pub sources: Vec<SourceMapping>,
     pub source_label: Option<String>,
@@ -185,6 +188,7 @@ pub struct CaptureCompareOptions {
 #[cfg(feature = "workbench")]
 /// A directional TCP payload range within an explicit capture-record window
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
+#[command(after_help = STREAMING_HELP)]
 pub struct CaptureTcpOptions {
     /// Capture path or - for standard input
     #[arg(value_name = "CAPTURE")]
@@ -372,6 +376,7 @@ pub enum CompletionShell {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, clap::Args, Default)]
+#[command(after_help = STREAMING_HELP)]
 pub struct CaptureFieldsOptions {
     #[arg(value_name = "CAPTURE")]
     pub capture: PathBuf,
@@ -545,6 +550,7 @@ pub enum Operations {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, clap::Args)]
+#[command(after_help = STREAMING_HELP)]
 pub struct HistoryOptions {
     #[arg(value_name = "FILE")]
     pub capture: PathBuf,

@@ -33,6 +33,7 @@ pub(super) enum CaptureCommand {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = crate::arguments::model::STREAMING_HELP)]
 pub(super) struct CaptureCompareArgs {
     /// Capture path or - for standard input
     #[arg(value_name = "CAPTURE")]

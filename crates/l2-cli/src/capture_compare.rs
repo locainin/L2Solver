@@ -6,7 +6,6 @@ use crate::{
 };
 use l2_capture::{CapturedFrame, InterfaceId, LinkType};
 use l2_cli::byte_compare::{self, ByteComparison, CompareOptions};
-use l2_pcap::CaptureSource;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{error::Error, io::Write};
@@ -118,13 +117,13 @@ pub fn run(options: &CaptureCompareOptions, output: &mut impl Write) -> Result<(
 fn read_selected_packets(
     options: &CaptureCompareOptions,
 ) -> Result<(CapturedFrame, CapturedFrame), Box<dyn Error>> {
-    let reader = input::capture(&options.capture)?;
-    let mut capture = CaptureSource::new(reader)?;
+    let mut capture = input::streaming_capture(&options.capture)?;
     let mut packet_index = 0_u32;
     let mut left = None;
     let mut right = None;
 
-    while let Some(packet) = capture.next_packet()? {
+    // Retain only the requested frames while validating the entire capture
+    while let Some(packet) = capture.next_packet_ref()? {
         packet_index = packet_index
             .checked_add(1)
             .ok_or("capture packet index overflow")?;
@@ -132,7 +131,7 @@ fn read_selected_packets(
             left = Some(packet.clone());
         }
         if packet_index == options.right_packet {
-            right = Some(packet);
+            right = Some(packet.clone());
         }
     }
 

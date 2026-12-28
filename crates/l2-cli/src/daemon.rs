@@ -49,6 +49,8 @@ struct Counts {
 #[derive(serde::Deserialize)]
 struct Envelope {
     schema_version: Option<u64>,
+    report_kind: Option<crate::survey::ReportKind>,
+    omitted: Option<Entries>,
     tool_version: Option<String>,
     interfaces: Option<Entries>,
     findings: Option<Entries>,
@@ -76,6 +78,18 @@ struct Assessment {
 impl Envelope {
     fn supported(&self) -> bool {
         match (self.schema_version, &self.summary, &self.sensors) {
+            (Some(version), None, None) if version == u64::from(crate::survey::SUMMARY_SCHEMA) => {
+                matches!(
+                    self.report_kind,
+                    Some(crate::survey::ReportKind::WiredSummary)
+                ) && self.omitted.as_ref().is_some_and(|items| !items.is_empty())
+                    && self.tool_version.is_some()
+                    && self.interfaces.is_some()
+                    && self.findings.is_some()
+                    && self.analysis_complete.is_some()
+                    && self.quality.as_ref().is_some_and(|q| q.frames.is_some())
+            }
+            _ if self.report_kind.is_some() => false,
             (Some(_), None, None) => {
                 self.tool_version.is_some()
                     && self.interfaces.is_some()

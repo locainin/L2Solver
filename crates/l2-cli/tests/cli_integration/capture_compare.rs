@@ -193,8 +193,20 @@ fn parser_packet_indices_outside_ceiling() {
         "--left-packet",
         "1",
         "--right-packet",
-        "1000001",
+        "4294967296",
     ]);
+    assert!(
+        parse(&argument_list(&[
+            "capture",
+            "compare",
+            "-",
+            "--left-packet",
+            "1000001",
+            "--right-packet",
+            "4294967295"
+        ]))
+        .is_ok()
+    );
 }
 
 #[test]

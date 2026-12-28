@@ -67,16 +67,31 @@ mod policy {
         assert!(output.status.success());
         assert!(String::from_utf8(output.stdout)?.contains("VLAN-002"));
 
-        let ci = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_l2solver"));
+        command
             .arg("assess")
             .arg(fixtures.path("lldp.pcap"))
             .arg("--policy")
             .arg(&policy)
-            .arg("--ci")
-            .output()?;
-
+            .arg("--ci");
+        let ci = command.output()?;
         assert_eq!(ci.status.code(), Some(4));
         assert!(String::from_utf8(ci.stdout)?.contains("VLAN-002"));
+
+        let compact = command
+            .args(["--format", "json", "--summary-only"])
+            .output()?;
+        assert_eq!(compact.status.code(), Some(4));
+        let report: serde_json::Value = serde_json::from_slice(&compact.stdout)?;
+        assert!(
+            report
+                .get("findings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|row| {
+                    row.get("check_id").and_then(serde_json::Value::as_str) == Some("VLAN-002")
+                        && row.get("verdict").and_then(serde_json::Value::as_str) == Some("fail")
+                }))
+        );
         Ok(())
     }
 }
@@ -430,8 +445,25 @@ mod resource_limits {
 
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(output.stdout.len(), 0);
-        assert!(
-            String::from_utf8(output.stderr)?.contains("survey JSON output exceeds 33554432 bytes")
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("survey JSON output exceeds 33554432 bytes"));
+        assert!(error.contains("--summary-only"));
+        let target = path.with_extension("json");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_l2solver"));
+        command
+            .arg("assess")
+            .arg(&path)
+            .args(["--format", "json", "--output"])
+            .arg(&target);
+        let failed = command.output()?;
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(failed.stdout.is_empty() && !target.exists());
+        let summary = command.arg("--summary-only").output()?;
+        assert_eq!(summary.status.code(), Some(3), "{summary:?}");
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(target)?)?;
+        assert_eq!(
+            value.get("analysis_complete"),
+            Some(&serde_json::json!(false))
         );
         Ok(())
     }

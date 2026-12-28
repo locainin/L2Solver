@@ -280,6 +280,18 @@ impl ResourceLimitStatus {
     }
 }
 impl Quality {
+    pub(crate) fn collection_complete(
+        &self,
+        limits: &ResourceLimitStatus,
+        counts: &crate::forensics::ForensicCounts,
+    ) -> bool {
+        self.frames != 0
+            && self.clean()
+            && !limits.collection_incomplete()
+            && counts.ip_frames_seen == counts.ip_frames_parsed
+            && counts.dns_candidates_seen == counts.dns_messages_parsed
+    }
+
     /// Whether the collected sample has no reported integrity or loss indicators
     #[must_use]
     pub const fn clean(&self) -> bool {
@@ -380,10 +392,14 @@ impl Report {
     /// This does not independently verify whether the source lost packets
     #[must_use]
     pub fn collection_complete(&self) -> bool {
-        self.quality.frames != 0
-            && self.quality.clean()
-            && !self.resource_limits.collection_incomplete()
-            && self.forensics.ip_frames_seen == self.forensics.ip_frames_parsed
-            && self.forensics.dns_candidates_seen == self.forensics.dns_messages_parsed
+        self.quality.collection_complete(
+            &self.resource_limits,
+            &crate::forensics::ForensicCounts {
+                ip_frames_seen: self.forensics.ip_frames_seen,
+                ip_frames_parsed: self.forensics.ip_frames_parsed,
+                dns_candidates_seen: self.forensics.dns_candidates_seen,
+                dns_messages_parsed: self.forensics.dns_messages_parsed,
+            },
+        )
     }
 }

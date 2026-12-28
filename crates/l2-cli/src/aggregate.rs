@@ -91,6 +91,10 @@ struct Report {
     analysis_complete: bool,
     acquisition_quality: Acquisition,
     schema_version: Option<u32>,
+    #[serde(rename = "report_kind")]
+    kind: Option<crate::survey::ReportKind>,
+    // Check the declaration without retaining arbitrary report strings
+    omitted: Option<Vec<serde::de::IgnoredAny>>,
     quality: Option<WiredQuality>,
     interfaces: Option<Vec<Interface>>,
     findings: Option<Vec<Finding>>,
@@ -136,7 +140,7 @@ fn distributions(
                 .filter(|&n| n <= interface.frames)
                 .ok_or("protocol count exceeds interface frames")?;
         }
-        // Schema 8 also records decoded STP frames separately
+        // Wired reports also record decoded STP frames separately
         if interface.stp_frames > 0 {
             counts.entry(Protocol::Stp).or_insert(interface.stp_frames);
         }
@@ -345,9 +349,17 @@ impl WifiSummary {
 
 impl Report {
     fn summarize(self, label: &str, sha256: String) -> Result<Sensor<'_>, Box<dyn Error>> {
+        let wired = match (self.schema_version, &self.kind) {
+            (Some(8), None) => true,
+            (
+                Some(crate::survey::SUMMARY_SCHEMA),
+                Some(crate::survey::ReportKind::WiredSummary),
+            ) => self.interfaces.is_some() && self.omitted.is_some_and(|items| !items.is_empty()),
+            _ => false,
+        };
         let (kind, frames, findings, exposures) =
             match (self.quality, self.summary, self.assessment) {
-                (Some(q), None, None) if self.schema_version == Some(8) => {
+                (Some(q), None, None) if wired => {
                     let forensic = self.forensics.ok_or("missing forensic counters")?;
                     let limits = self.resource_limits.ok_or("missing resource limits")?;
                     if q.acquisition_authority != self.acquisition_quality.authority
@@ -365,6 +377,7 @@ impl Report {
                 }
                 (None, Some(q), Some(a))
                     if self.schema_version.is_none()
+                        && self.kind.is_none()
                         && self.findings.is_none()
                         && self.exposures.is_none()
                         && self.forensics.is_none()

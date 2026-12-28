@@ -1,13 +1,16 @@
 //! A terminal survey cannot export partially updated inventory after a limit error
 
 mod limits;
+mod summary;
+
+pub use summary::SurveySummary;
 
 pub use limits::SurveyLimits;
 
 use crate::{
-    AssessmentProfile, AuditError, EvidenceLocator, EvidenceRef, InterfaceObservation,
-    LinuxInterfaceEvidence, PacketEvidence, PlannerInput, Policy, Quality, Report, ResourceLimit,
-    ResourceLimitStatus, SourceLabelMap, assess_with_input,
+    AssessmentProfile, AssessmentResult, AuditError, EvidenceLocator, EvidenceRef,
+    InterfaceObservation, LinuxInterfaceEvidence, PacketEvidence, PlannerInput, Policy, Quality,
+    Report, ResourceLimit, ResourceLimitStatus, SourceLabelMap, assess_with_input,
     assessment::assess_validated_with_source_labels, forensics::ForensicTracker, inventory,
 };
 use l2_capture::{CaptureLocator, CaptureTimestamp, CapturedFrame};
@@ -18,13 +21,15 @@ use std::collections::BTreeMap;
 
 const MAX_INTERFACES: usize = 64;
 
-pub struct Survey {
+/// A summary collection can only be finished as a summary, never as a full evidence report
+pub struct Survey<const SUMMARY_ONLY: bool = false> {
     interfaces: BTreeMap<(u32, u32), InterfaceObservation>,
     evidence_refs: Vec<EvidenceRef>,
     evidence: Vec<PacketEvidence>,
-    limits: SurveyLimits,
+    remaining_references: usize,
+    remaining_packets: usize,
+    remaining_bytes: usize,
     resource_limits: ResourceLimitStatus,
-    embedded_bytes: usize,
     quality: Quality,
     inventory: inventory::InventoryTracker,
     forensics: ForensicTracker,
@@ -47,13 +52,98 @@ impl Survey {
     /// Construct a passive collection with runtime retention limits
     #[must_use]
     pub fn with_limits(limits: SurveyLimits) -> Self {
+        Self::start(limits)
+    }
+
+    /// Account for evidence limits without storing packet bytes or references
+    #[must_use]
+    pub fn summary_with_limits(limits: SurveyLimits) -> Survey<true> {
+        Survey::start(limits)
+    }
+
+    /// Evaluate explicit policy over the collected observations
+    /// # Errors
+    /// Rejects invalid policy or a collection that failed earlier
+    pub fn finish(self, policy: &Policy) -> Result<Report, AuditError> {
+        self.finish_with_profile(policy, AssessmentProfile::Opportunistic)
+    }
+
+    /// Evaluate explicit policy using the selected active-check planning profile
+    /// # Errors
+    /// Rejects invalid policy or a collection that failed earlier
+    pub fn finish_with_profile(
+        self,
+        policy: &Policy,
+        profile: AssessmentProfile,
+    ) -> Result<Report, AuditError> {
+        self.finish_with_profile_and_optional_source_labels(policy, profile, None)
+    }
+
+    /// Evaluate policy using checked runtime labels for capture interfaces
+    ///
+    /// # Errors
+    /// Rejects an invalid policy, an incomplete source mapping, or a collection
+    /// that failed earlier
+    pub fn finish_with_profile_and_source_labels(
+        self,
+        policy: &Policy,
+        profile: AssessmentProfile,
+        labels: &SourceLabelMap,
+    ) -> Result<Report, AuditError> {
+        self.finish_with_profile_and_optional_source_labels(policy, profile, Some(labels))
+    }
+
+    fn finish_with_profile_and_optional_source_labels(
+        self,
+        policy: &Policy,
+        profile: AssessmentProfile,
+        labels: Option<&SourceLabelMap>,
+    ) -> Result<Report, AuditError> {
+        let evaluated = self.evaluate(policy, profile, labels)?;
+        let assessment = evaluated.assessment;
+        Ok(Report {
+            schema_version: 8,
+            tool_version: env!("CARGO_PKG_VERSION").into(),
+            assessment_profile: profile,
+            policy: policy.clone(),
+            interfaces: evaluated.interfaces,
+            network_model: assessment.network_model,
+            forensics: evaluated.forensics.finish(),
+            port_roles: assessment.port_roles,
+            exposures: assessment.exposures,
+            findings: assessment.findings,
+            coverage: assessment.coverage,
+            coverage_summary: assessment.coverage_summary,
+            plan: assessment.plan,
+            quality: evaluated.quality,
+            resource_limits: evaluated.resource_limits,
+            evidence_refs: evaluated.evidence_refs,
+            evidence: evaluated.evidence,
+        })
+    }
+}
+
+// Both report forms use the same policy evaluation and collection status
+struct Evaluated {
+    assessment: AssessmentResult,
+    interfaces: Vec<InterfaceObservation>,
+    quality: Quality,
+    resource_limits: ResourceLimitStatus,
+    forensics: ForensicTracker,
+    evidence_refs: Vec<EvidenceRef>,
+    evidence: Vec<PacketEvidence>,
+}
+
+impl<const SUMMARY_ONLY: bool> Survey<SUMMARY_ONLY> {
+    fn start(limits: SurveyLimits) -> Self {
         Self {
             interfaces: BTreeMap::new(),
             evidence_refs: Vec::new(),
             evidence: Vec::new(),
-            limits,
+            remaining_references: limits.evidence_references,
+            remaining_packets: limits.embedded_packets,
+            remaining_bytes: limits.embedded_bytes,
             resource_limits: ResourceLimitStatus::default(),
-            embedded_bytes: 0,
             quality: Quality::default(),
             inventory: inventory::InventoryTracker::new(
                 limits.mac_facts,
@@ -116,44 +206,12 @@ impl Survey {
         Ok(())
     }
 
-    /// Evaluate explicit policy over the collected observations
-    /// # Errors
-    /// Rejects invalid policy or a collection that failed earlier
-    pub fn finish(self, policy: &Policy) -> Result<Report, AuditError> {
-        self.finish_with_profile(policy, AssessmentProfile::Opportunistic)
-    }
-
-    /// Evaluate explicit policy using the selected active-check planning profile
-    /// # Errors
-    /// Rejects invalid policy or a collection that failed earlier
-    pub fn finish_with_profile(
-        self,
-        policy: &Policy,
-        profile: AssessmentProfile,
-    ) -> Result<Report, AuditError> {
-        self.finish_with_profile_and_optional_source_labels(policy, profile, None)
-    }
-
-    /// Evaluate policy using checked runtime labels for capture interfaces
-    ///
-    /// # Errors
-    /// Rejects an invalid policy, an incomplete source mapping, or a collection
-    /// that failed earlier
-    pub fn finish_with_profile_and_source_labels(
-        self,
-        policy: &Policy,
-        profile: AssessmentProfile,
-        labels: &SourceLabelMap,
-    ) -> Result<Report, AuditError> {
-        self.finish_with_profile_and_optional_source_labels(policy, profile, Some(labels))
-    }
-
-    fn finish_with_profile_and_optional_source_labels(
+    fn evaluate(
         mut self,
         policy: &Policy,
         profile: AssessmentProfile,
         labels: Option<&SourceLabelMap>,
-    ) -> Result<Report, AuditError> {
+    ) -> Result<Evaluated, AuditError> {
         if self.terminated {
             return Err(AuditError::Terminated);
         }
@@ -185,22 +243,12 @@ impl Survey {
         for resource in assessment.resource_limits.reached() {
             self.resource_limits.mark(*resource);
         }
-        Ok(Report {
-            schema_version: 8,
-            tool_version: env!("CARGO_PKG_VERSION").into(),
-            assessment_profile: profile,
-            policy: policy.clone(),
+        Ok(Evaluated {
+            assessment,
             interfaces,
-            network_model: assessment.network_model,
-            forensics: self.forensics.finish(),
-            port_roles: assessment.port_roles,
-            exposures: assessment.exposures,
-            findings: assessment.findings,
-            coverage: assessment.coverage,
-            coverage_summary: assessment.coverage_summary,
-            plan: assessment.plan,
             quality: self.quality,
             resource_limits: self.resource_limits,
+            forensics: self.forensics,
             evidence_refs: self.evidence_refs,
             evidence: self.evidence,
         })
@@ -252,7 +300,7 @@ impl Survey {
             packet,
             &frame,
             sequence,
-            self.evidence_refs.len() < self.limits.evidence_references,
+            self.remaining_references != 0,
             &mut self.resource_limits,
         );
         if changed {
@@ -262,22 +310,28 @@ impl Survey {
     }
 
     fn record_evidence(&mut self, sequence: u64, packet: &CapturedFrame) {
-        if self.evidence_refs.len() < self.limits.evidence_references {
-            self.evidence_refs.push(evidence_ref(sequence, packet));
+        if self.remaining_references != 0 {
+            self.remaining_references -= 1;
+            if !SUMMARY_ONLY {
+                self.evidence_refs.push(evidence_ref(sequence, packet));
+            }
         } else {
             self.resource_limits.mark(ResourceLimit::EvidenceReferences);
         }
-        let attempted_bytes = self.embedded_bytes.saturating_add(packet.captured_len());
-        if self.evidence.len() >= self.limits.embedded_packets {
+        // A packet that exceeds the byte budget leaves its slot available for a smaller one
+        if self.remaining_packets == 0 {
             self.resource_limits.mark(ResourceLimit::EmbeddedPackets);
-        } else if attempted_bytes > self.limits.embedded_bytes {
+        } else if packet.captured_len() > self.remaining_bytes {
             self.resource_limits.mark(ResourceLimit::EmbeddedBytes);
         } else {
-            self.evidence.push(PacketEvidence {
-                sequence,
-                raw_bytes: packet.bytes().to_vec(),
-            });
-            self.embedded_bytes = attempted_bytes;
+            self.remaining_bytes -= packet.captured_len();
+            self.remaining_packets -= 1;
+            if !SUMMARY_ONLY {
+                self.evidence.push(PacketEvidence {
+                    sequence,
+                    raw_bytes: packet.bytes().to_vec(),
+                });
+            }
         }
     }
 }

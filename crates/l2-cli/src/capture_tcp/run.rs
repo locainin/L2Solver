@@ -5,7 +5,6 @@ use crate::{
     arguments::{CaptureTcpOptions, OutputFormat},
     input, output,
 };
-use l2_pcap::CaptureSource;
 use std::{error::Error, io::Write};
 
 const MAX_REPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -28,8 +27,7 @@ pub fn run(options: &CaptureTcpOptions, output: &mut impl Write) -> Result<bool,
 }
 
 fn collect(options: &CaptureTcpOptions) -> Result<CaptureTcpReport, Box<dyn Error>> {
-    let mut capture = CaptureSource::new(input::capture(&options.capture)?)
-        .map_err(|error| input::capture_error(&options.capture, error))?;
+    let mut capture = input::streaming_capture(&options.capture)?;
     let mut packet_index = 0_u32;
     let mut selection = None;
     while let Some(packet) = capture

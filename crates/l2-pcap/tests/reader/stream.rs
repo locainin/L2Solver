@@ -100,3 +100,39 @@ fn fragmented_reads_reassemble_records() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn interruptions_reset_after_each_successful_read() -> TestResult {
+    use l2_pcap::MAX_CONSECUTIVE_INTERRUPTS;
+
+    struct Bursts<'a> {
+        bytes: &'a [u8],
+        remaining: u32,
+    }
+    impl Read for Bursts<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.remaining = MAX_CONSECUTIVE_INTERRUPTS - 1;
+            self.bytes.read(buffer)
+        }
+    }
+
+    let bytes = le_packet(64, 1, &[9], 1);
+    let mut reader = CaptureReader::new(Bursts {
+        bytes: &bytes,
+        remaining: MAX_CONSECUTIVE_INTERRUPTS - 1,
+    })?;
+    assert_eq!(reader.next_packet()?.ok_or("missing frame")?.bytes(), &[9]);
+    assert!(reader.next_packet()?.is_none());
+    assert!(matches!(
+        CaptureReader::new(Bursts {
+            bytes: &bytes,
+            remaining: MAX_CONSECUTIVE_INTERRUPTS
+        }),
+        Err(Error::InterruptedLimitExceeded { .. })
+    ));
+    Ok(())
+}

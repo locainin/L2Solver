@@ -95,7 +95,7 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
         // Rendering streams to a private inode; only a successful complete render is published
         return Ok(publish::create(path, |file| {
             let mut buffer = io::BufWriter::new(file);
-            let outcome = execute(command, &mut buffer)
+            let outcome = execute(command, &mut buffer, output::Destination::Staged)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             buffer.flush()?;
             Ok(outcome)
@@ -106,7 +106,7 @@ fn run(command: &Command) -> Result<RunOutcome, Box<dyn Error>> {
     let sink = output::BrokenPipeWriter::new(io::stdout().lock());
     let mut stdout = io::BufWriter::new(sink);
     // Closed output becomes a sink while the command finishes its semantic result
-    let outcome = execute(command, &mut stdout)?;
+    let outcome = execute(command, &mut stdout, output::Destination::Stdout)?;
     stdout.flush().map_err(|error| -> Box<dyn Error> {
         match command {
             #[cfg(any(feature = "workbench", feature = "live"))]
@@ -146,7 +146,11 @@ fn execute_operation(
     Ok(RunOutcome::Completed)
 }
 
-fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
+fn execute(
+    command: &Command,
+    output: &mut impl Write,
+    destination: output::Destination,
+) -> Result<RunOutcome, Box<dyn Error>> {
     // One dispatcher keeps exit semantics identical across compatibility aliases
     match command {
         #[cfg(any(feature = "workbench", feature = "live"))]
@@ -205,7 +209,7 @@ fn execute(command: &Command, output: &mut impl Write) -> Result<RunOutcome, Box
         Command::CaptureTcp(options) => Ok(completion_outcome(capture_tcp::run(options, output)?)),
         #[cfg(feature = "workbench")]
         Command::Workbench(command) => Ok(completion_outcome(workbench::run(command, output)?)),
-        Command::Assess(options) => assess(options, output),
+        Command::Assess(options) => assess(options, output, destination),
         Command::BaselineCreate {
             capture,
             output: path,
@@ -253,14 +257,11 @@ fn validate_policy(path: &Path, output: &mut impl Write) -> Result<RunOutcome, B
 fn assess(
     options: &arguments::SurveyOptions,
     output: &mut impl Write,
+    destination: output::Destination,
 ) -> Result<RunOutcome, Box<dyn Error>> {
     // Compute the semantic result before presentation can encounter a closed pipe
-    let assessment = survey::assess(options)?;
-    let outcome = assessment
-        .outcome
-        .process_outcome(options.report.fail_on_findings);
-    survey::render(options, &assessment, output)?;
-    Ok(outcome)
+    let outcome = survey::assess(options, output, destination)?;
+    Ok(outcome.process_outcome(options.report.fail_on_findings))
 }
 
 fn inspect_capture(path: &Path, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {

@@ -213,11 +213,17 @@ fn forced_command_only_returns_the_configured_snapshot() -> Result {
 }
 
 #[test]
-fn reads_wireless_and_combined_snapshots() -> Result {
+fn reads_summary_wireless_and_combined_snapshots() -> Result {
     let fixture = Fixture::new()?;
     let folder = fixture.directory.path();
     fs::write(folder.join("radio.pcap"), captures::WIFI_DRIFT)?;
     let binary = env!("CARGO_BIN_EXE_l2solver");
+    let summary = Command::new(binary)
+        .current_dir(folder)
+        .args(["assess", "input.pcap", "--format", "json", "--summary-only"])
+        .output()?;
+    assert!(summary.status.success());
+    fs::write(folder.join("summary.json"), &summary.stdout)?;
     let wifi = Command::new(binary)
         .current_dir(folder)
         .args(["wifi", "assess", "radio.pcap", "--format", "json"])
@@ -237,6 +243,7 @@ fn reads_wireless_and_combined_snapshots() -> Result {
     assert_eq!(combined.status.code(), Some(3));
     fs::write(folder.join("combined.json"), &combined.stdout)?;
     for (name, bytes) in [
+        ("summary.json", summary.stdout),
         ("radio.json", wifi.stdout),
         ("combined.json", combined.stdout),
     ] {
@@ -248,7 +255,7 @@ fn reads_wireless_and_combined_snapshots() -> Result {
         assert!(output.status.success(), "{name}");
         assert_eq!(output.stdout, bytes);
     }
-    // All three production formats must also project into registry metadata
+    // All production formats must also project into registry metadata
     let mut service = Command::new(binary)
         .current_dir(folder)
         .args([
@@ -262,6 +269,8 @@ fn reads_wireless_and_combined_snapshots() -> Result {
             "radio.json",
             "--report",
             "combined.json",
+            "--report",
+            "summary.json",
             "--max-clients",
             "1",
             "--duration",
@@ -275,8 +284,8 @@ fn reads_wireless_and_combined_snapshots() -> Result {
         .get("reports")
         .and_then(serde_json::Value::as_array)
         .ok_or("no reports")?;
-    assert_eq!(entries.len(), 3);
-    for (report, kind) in entries.iter().zip(["wired", "wifi", "aggregate"]) {
+    assert_eq!(entries.len(), 4);
+    for (report, kind) in entries.iter().zip(["wired", "wifi", "aggregate", "wired"]) {
         assert_eq!(
             report.get("kind").and_then(serde_json::Value::as_str),
             Some(kind)

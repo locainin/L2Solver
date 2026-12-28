@@ -26,6 +26,11 @@ impl CapturedFrame {
     /// absolute frame limit or [`FrameError::CapturedLengthExceedsOriginal`]
     /// when the source length is inconsistent. Metadata is already validated
     /// before it can be stored in this frame
+    #[expect(
+        clippy::inline_always,
+        reason = "avoid copying frame metadata through a separate result on every packet"
+    )]
+    #[inline(always)]
     pub fn new(bytes: Vec<u8>, metadata: CaptureMetadata) -> Result<Self, FrameError> {
         if bytes.len() > MAX_FRAME_LENGTH {
             return Err(FrameError::FrameTooLong {
@@ -33,13 +38,8 @@ impl CapturedFrame {
                 max: MAX_FRAME_LENGTH,
             });
         }
-        let Ok(captured_len) = u32::try_from(bytes.len()) else {
-            return Err(FrameError::FrameTooLong {
-                length: bytes.len(),
-                max: MAX_FRAME_LENGTH,
-            });
-        };
-        if captured_len > metadata.original_len() {
+        // An original length larger than usize already covers any retained buffer
+        if bytes.len() > usize::try_from(metadata.original_len()).unwrap_or(usize::MAX) {
             return Err(FrameError::CapturedLengthExceedsOriginal {
                 captured: bytes.len(),
                 original: metadata.original_len(),
@@ -52,6 +52,12 @@ impl CapturedFrame {
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Consume the frame and return its original allocation for reuse
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 
     /// Borrow the canonical metadata associated with the retained bytes

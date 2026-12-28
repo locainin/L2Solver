@@ -9,7 +9,6 @@ mod timing;
 use crate::{input, replay_time};
 use l2_capture::CapturedFrame;
 use l2_codecs::passive::{FingerprintStatus, Protocol};
-use l2_pcap::CaptureSource;
 use serde::Serialize;
 use std::{collections::BTreeMap, error::Error, io::Write, path::Path};
 use timing::Correlations;
@@ -238,13 +237,12 @@ pub fn run(
     if path == Path::new("-") {
         return Err("history requires a saved capture file".into());
     }
-    let mut source = CaptureSource::new(input::capture(path)?)
-        .map_err(|error| input::capture_error(path, error))?;
+    let mut source = input::streaming_capture(path)?;
     let mut timeline = Timeline::default();
     let mut summary = Summary::default();
     let width = i128::from(window_ms) * 1_000_000;
     while let Some(frame) = source
-        .next_packet()
+        .next_packet_ref()
         .map_err(|error| input::capture_error(path, error))?
     {
         let time = frame.metadata().timestamp().map(replay_time::nanoseconds);
@@ -253,7 +251,7 @@ pub fn run(
             totals: &mut summary,
             bin,
         }
-        .observe(&frame, time);
+        .observe(frame, time);
     }
     let report = Report {
         schema_version: 1,
