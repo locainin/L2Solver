@@ -288,28 +288,42 @@ const fn timestamp_resolution(nanoseconds: bool) -> TimestampResolution {
 
 #[inline]
 fn read_chunk<R: Read>(reader: &mut R, destination: &mut [u8]) -> Result<usize, Error> {
-    let mut interrupted: u32 = 0;
-    loop {
+    let read = match reader.read(destination) {
+        Ok(read) => read,
+        Err(error) => retry_interrupted(reader, destination, error)?,
+    };
+    if read > destination.len() {
+        return Err(Error::ReaderContractViolation {
+            returned: read,
+            requested: destination.len(),
+        });
+    }
+    Ok(read)
+}
+
+// Keep error handling out of the common buffered read. The first failed call
+// counts toward the limit and a successful short read starts a fresh budget
+#[cold]
+fn retry_interrupted(
+    reader: &mut impl Read,
+    destination: &mut [u8],
+    mut error: io::Error,
+) -> Result<usize, Error> {
+    for interrupted in 1..=MAX_CONSECUTIVE_INTERRUPTS {
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(Error::Io(error));
+        }
+        if interrupted == MAX_CONSECUTIVE_INTERRUPTS {
+            break;
+        }
         match reader.read(destination) {
-            Ok(read) if read <= destination.len() => return Ok(read),
-            Ok(read) => {
-                return Err(Error::ReaderContractViolation {
-                    returned: read,
-                    requested: destination.len(),
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                interrupted = interrupted.saturating_add(1);
-                if interrupted >= MAX_CONSECUTIVE_INTERRUPTS {
-                    return Err(Error::InterruptedLimitExceeded {
-                        limit: MAX_CONSECUTIVE_INTERRUPTS,
-                    });
-                }
-                // Retry the same destination after a bounded interrupt
-            }
-            Err(error) => return Err(Error::Io(error)),
+            Ok(read) => return Ok(read),
+            Err(next) => error = next,
         }
     }
+    Err(Error::InterruptedLimitExceeded {
+        limit: MAX_CONSECUTIVE_INTERRUPTS,
+    })
 }
 
 pub fn read_exact_counted<R: Read>(
