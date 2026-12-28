@@ -216,6 +216,15 @@ pub struct TrailingData {
     pub nonzero_bytes: usize,
 }
 
+/// Coverage counters available before sorting or formatting any retained records
+#[derive(Serialize)]
+pub struct ForensicCounts {
+    pub ip_frames_seen: u64,
+    pub ip_frames_parsed: u64,
+    pub dns_candidates_seen: u64,
+    pub dns_messages_parsed: u64,
+}
+
 /// Bounded literal observations, kept separate from policy failures and severity scores
 #[derive(Debug, Serialize)]
 pub struct ForensicReport {
