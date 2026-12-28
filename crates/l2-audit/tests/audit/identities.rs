@@ -96,3 +96,40 @@ fn identity_limit_marks_inventory_incomplete() -> Result<(), Box<dyn std::error:
     assert!(!report.collection_complete());
     Ok(())
 }
+
+#[test]
+fn interleaved_claims_keep_first_evidence_and_sorted_arp() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mac = [2, 0, 0, 0, 0, 1];
+    let mut survey = Survey::new();
+    // Cross several index nodes, then revisit claims in a different order
+    for host in (1..=64).rev().chain([1, 33, 64, 33]) {
+        survey.observe(&arp_frame(mac, mac, [192, 0, 2, host])?)?;
+    }
+
+    let report = survey.finish(&Policy::default())?;
+    let identities = &report
+        .interfaces
+        .first()
+        .ok_or("missing interface")?
+        .identities;
+    assert_eq!(identities.len(), 64);
+    assert_eq!(report.forensics.arp_observations.len(), 64);
+    for (host, observation) in (1..=64).zip(&report.forensics.arp_observations) {
+        let address = NetworkAddress::Ipv4([192, 0, 2, host]);
+        let identity = identities
+            .iter()
+            .find(|item| item.address == Some(address))
+            .ok_or("missing claim")?;
+        let frames = match host {
+            1 | 64 => 2,
+            33 => 3,
+            _ => 1,
+        };
+        let first = u64::from(65 - host);
+        assert_eq!(observation.sender_address, address);
+        assert_eq!((observation.frames, observation.packet), (frames, first));
+        assert_eq!((identity.frames, identity.packet), (frames, first));
+    }
+    Ok(())
+}
