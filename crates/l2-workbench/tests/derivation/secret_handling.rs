@@ -1,6 +1,10 @@
 use super::support::{TestResult, constrained, recipe};
 use l2_workbench::{
-    derivation::{Constraint, Operation, Recipe, SecretBytes, run},
+    derivation::{
+        Constraint, DerivationLimits, DerivationStatus, Operation, Recipe, SecretBytes, run,
+        run_with_selected_input,
+    },
+    evidence::Case,
     validation::Validator,
 };
 use serde_json::json;
@@ -53,12 +57,14 @@ fn authenticated_decryption_key_identity_retained() -> TestResult {
 }
 
 #[test]
-fn scrypt_password_identity_used_receipts() -> TestResult {
-    let password = b"private password";
-    let salt = b"private salt".to_vec();
-    let salt_hash = l2_workbench::sha256(&salt);
+fn scrypt_receipt_identifies_retained_input() -> TestResult {
+    const INPUT: &str = "private password";
+    const SALT: &str = "private salt";
+    let mut case = Case::new();
+    let input = case.add_bytes_node("candidate", INPUT.as_bytes(), Vec::new(), json!({}))?;
+    let salt_hash = l2_workbench::sha256(SALT.as_bytes());
     let rec = recipe(vec![Operation::ScryptDerive {
-        salt: SecretBytes::new(salt.clone()).into(),
+        salt: SecretBytes::new(SALT.as_bytes().to_vec()).into(),
         log_n: 4,
         r: 1,
         p: 1,
@@ -68,24 +74,40 @@ fn scrypt_password_identity_used_receipts() -> TestResult {
     let serialized_rec = serde_json::to_value(&rec)?;
     assert_eq!(
         serialized_rec.pointer("/steps/0/salt/byte_length"),
-        Some(&json!(salt.len()))
+        Some(&json!(SALT.len()))
     );
     assert_eq!(
         serialized_rec.pointer("/steps/0/salt/sha256"),
         Some(&json!(salt_hash))
     );
-    assert!(!serialized_rec.to_string().contains("private salt"));
-    assert!(!format!("{rec:?}").contains("private salt"));
+    assert!(!serialized_rec.to_string().contains(SALT));
+    assert!(!format!("{rec:?}").contains(SALT));
 
-    let report = run(password, &rec)?;
+    let report = run_with_selected_input(input, &rec, &case, DerivationLimits::default())?;
+    assert_eq!(report.status, DerivationStatus::Completed);
+    // The receipt identifies the blob that existed before the scrypt step
+    let blob = case
+        .node(input)
+        .and_then(|node| node.blob.as_deref())
+        .ok_or("missing input blob")?;
+    assert_eq!(blob, format!("sha256:{}", report.input_sha256));
     let report_json = serde_json::to_value(&report)?;
+    assert_eq!(
+        report_json.pointer("/steps/0/input_sha256"),
+        Some(&json!(report.input_sha256))
+    );
     assert_eq!(
         report_json.pointer("/steps/0/operation/salt/sha256"),
         Some(&json!(salt_hash))
     );
-    for secret in ["private password", "private salt"] {
-        assert!(!report_json.to_string().contains(secret));
-        assert!(!format!("{report:?}").contains(secret));
+    // Raw byte vectors appear as numeric arrays in both JSON and debug output
+    let encoded = report_json.to_string();
+    let debug = format!("{report:?}");
+    for secret in [INPUT, SALT] {
+        assert!(!encoded.contains(secret));
+        assert!(!debug.contains(secret));
+        assert!(!encoded.contains(&serde_json::to_string(secret.as_bytes())?));
+        assert!(!debug.contains(&format!("{:?}", secret.as_bytes())));
     }
     Ok(())
 }

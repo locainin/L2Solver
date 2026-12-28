@@ -315,13 +315,13 @@ const fn misconfiguration_descriptor(
             "HSRP-AUTH-001",
             Severity::High,
             "HSRP lacks authentication or uses default 'cisco' credentials",
-            "Configure MD5 authentication and restrict HSRP to trusted router interfaces",
+            "Restrict HSRP to trusted router interfaces and enable keyed MD5 only where the platform and policy permit it",
         ),
         MisconfigurationKind::HsrpPlaintextAuth => (
             "HSRP-AUTH-002",
             Severity::Medium,
             "HSRP uses plaintext authentication",
-            "Upgrade HSRP groups to MD5 authentication to prevent passive credential capture",
+            "Remove plaintext authentication and restrict HSRP to trusted router interfaces. Use keyed MD5 only where the platform and policy permit it",
         ),
         MisconfigurationKind::VrrpNoAuth => (
             "VRRP-AUTH-001",

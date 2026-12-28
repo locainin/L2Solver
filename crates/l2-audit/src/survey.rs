@@ -472,18 +472,5 @@ fn evidence_ref(sequence: u64, packet: &CapturedFrame) -> EvidenceRef {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        output.push(hex_digit(byte >> 4));
-        output.push(hex_digit(byte & 0x0f));
-    }
-    output
-}
-
-fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => char::from(b'0' + value),
-        10..=15 => char::from(b'a' + (value - 10)),
-        _ => '?',
-    }
+    l2_core::hex::encode_hex(&Sha256::digest(bytes))
 }

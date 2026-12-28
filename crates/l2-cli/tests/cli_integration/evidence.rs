@@ -145,6 +145,35 @@ fn detached_signature_binds_manifest() -> Result {
     let verify = ["verify", "out", "--public-key", "pub", "--signature", "sig"];
     fs::write(root.join("input"), "abc")?;
     cli(root, &["create", "out", "--capture", "input"], true)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("key", root.join("linked"))?;
+        let mut linked = sign;
+        linked[3] = "linked";
+        cli(root, &linked, false)?;
+        assert!(!root.join("sig").exists());
+    }
+    let mut bytes = fs::read(root.join("key"))?;
+    for len in [65_537, 0] {
+        bytes.resize(len, b'\n');
+        fs::write(root.join("invalid"), &bytes)?;
+        cli(
+            root,
+            &[
+                "sign",
+                "out",
+                "--private-key",
+                "invalid",
+                "--signature",
+                "sig",
+            ],
+            false,
+        )?;
+        assert!(!root.join("sig").exists());
+    }
+    let mut exact = fs::read(root.join("key"))?;
+    exact.resize(65_536, b'\n');
+    fs::write(root.join("key"), exact)?;
     cli(root, &sign, true)?;
     cli(root, &sign, false)?;
     cli(root, &verify, true)?;
