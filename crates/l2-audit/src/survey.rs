@@ -22,9 +22,10 @@ pub struct Survey {
     interfaces: BTreeMap<(u32, u32), InterfaceObservation>,
     evidence_refs: Vec<EvidenceRef>,
     evidence: Vec<PacketEvidence>,
-    limits: SurveyLimits,
+    remaining_references: usize,
+    remaining_packets: usize,
+    remaining_bytes: usize,
     resource_limits: ResourceLimitStatus,
-    embedded_bytes: usize,
     quality: Quality,
     inventory: inventory::InventoryTracker,
     forensics: ForensicTracker,
@@ -51,9 +52,10 @@ impl Survey {
             interfaces: BTreeMap::new(),
             evidence_refs: Vec::new(),
             evidence: Vec::new(),
-            limits,
+            remaining_references: limits.evidence_references,
+            remaining_packets: limits.embedded_packets,
+            remaining_bytes: limits.embedded_bytes,
             resource_limits: ResourceLimitStatus::default(),
-            embedded_bytes: 0,
             quality: Quality::default(),
             inventory: inventory::InventoryTracker::new(
                 limits.mac_facts,
@@ -250,7 +252,7 @@ impl Survey {
             packet,
             &frame,
             sequence,
-            self.evidence_refs.len() < self.limits.evidence_references,
+            self.remaining_references != 0,
             &mut self.resource_limits,
         );
         if changed {
@@ -260,22 +262,24 @@ impl Survey {
     }
 
     fn record_evidence(&mut self, sequence: u64, packet: &CapturedFrame) {
-        if self.evidence_refs.len() < self.limits.evidence_references {
+        if self.remaining_references != 0 {
+            self.remaining_references -= 1;
             self.evidence_refs.push(evidence_ref(sequence, packet));
         } else {
             self.resource_limits.mark(ResourceLimit::EvidenceReferences);
         }
-        let attempted_bytes = self.embedded_bytes.saturating_add(packet.captured_len());
-        if self.evidence.len() >= self.limits.embedded_packets {
+        // A packet that exceeds the byte budget leaves its slot available for a smaller one
+        if self.remaining_packets == 0 {
             self.resource_limits.mark(ResourceLimit::EmbeddedPackets);
-        } else if attempted_bytes > self.limits.embedded_bytes {
+        } else if packet.captured_len() > self.remaining_bytes {
             self.resource_limits.mark(ResourceLimit::EmbeddedBytes);
         } else {
+            self.remaining_bytes -= packet.captured_len();
+            self.remaining_packets -= 1;
             self.evidence.push(PacketEvidence {
                 sequence,
                 raw_bytes: packet.bytes().to_vec(),
             });
-            self.embedded_bytes = attempted_bytes;
         }
     }
 }
