@@ -45,7 +45,6 @@ struct IdentityKey {
 
 // Counts apply across all interfaces so a multi-interface file keeps one process budget
 pub struct InventoryTracker {
-    mac_facts: usize,
     max_mac_facts: usize,
     max_neighbors: usize,
     max_protocol_identities: usize,
@@ -69,7 +68,6 @@ impl InventoryTracker {
         max_stp_transitions: usize,
     ) -> Self {
         Self {
-            mac_facts: 0,
             max_mac_facts,
             max_neighbors,
             max_protocol_identities,
@@ -112,21 +110,14 @@ pub fn ethernet(
     let scope = (interface.section, interface.index);
     // MAC and VLAN facts are independent observations from the same valid frame
     let mac_key = (scope.0, scope.1, frame.source);
-    // A small capture often repeats the same source on one or two interfaces
-    let known = if tracker.mac_keys.len() <= DIRECT_LOOKUP_LIMIT {
-        tracker.mac_keys.iter().any(|key| *key == mac_key)
-    } else {
-        tracker.mac_keys.contains(&mac_key)
-    };
-    if !known
-        && reserve(
-            &mut tracker.mac_facts,
-            tracker.max_mac_facts,
-            status,
-            ResourceLimit::MacFacts,
-        )
-    {
-        tracker.mac_keys.insert(mac_key);
+    // Use the set as the budget counter. At capacity only an unseen MAC is a loss
+    let known_small = tracker.mac_keys.len() <= DIRECT_LOOKUP_LIMIT
+        && tracker.mac_keys.iter().any(|key| *key == mac_key);
+    if tracker.mac_keys.len() >= tracker.max_mac_facts {
+        if !known_small && !tracker.mac_keys.contains(&mac_key) {
+            status.mark(ResourceLimit::MacFacts);
+        }
+    } else if !known_small && tracker.mac_keys.insert(mac_key) {
         interface.macs.push(mac(frame.source));
         changed = true;
     }
@@ -300,9 +291,7 @@ pub fn sort_interfaces(interfaces: &mut [InterfaceObservation]) {
         interface
             .vlans
             .sort_by(|left, right| left.tags.cmp(&right.tags));
-        interface.neighbors.sort_by(|left, right| {
-            (&left.chassis_id, &left.port_id).cmp(&(&right.chassis_id, &right.port_id))
-        });
+        // Neighbor insertion already maintains chassis and port order
         interface.identities.sort_by(|left, right| {
             (
                 left.protocol,

@@ -22,26 +22,27 @@ pub(super) struct CommunicationKey {
 
 impl Hash for CommunicationKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // The address family fixes the IP width, and both MACs are always six bytes
-        // Avoid four array length prefixes while retaining the map's randomized hasher
+        // The common IPv4 pair fits a single word. Keep the family marker so
+        // longer addresses and optional ports have unambiguous boundaries
         self.scope.hash(state);
-        for address in [self.source, self.destination] {
-            match address {
-                NetworkAddress::Ipv4(bytes) => {
-                    state.write_u8(4);
-                    state.write(&bytes);
-                }
-                NetworkAddress::Ipv6(bytes) => {
-                    state.write_u8(6);
-                    state.write(&bytes);
-                }
-            }
+        if let (NetworkAddress::Ipv4(src), NetworkAddress::Ipv4(dst)) =
+            (self.source, self.destination)
+        {
+            state.write_u8(4);
+            state.write_u64(
+                (u64::from(u32::from_ne_bytes(src)) << 32) | u64::from(u32::from_ne_bytes(dst)),
+            );
+        } else {
+            state.write_u8(6);
+            self.source.hash(state);
+            self.destination.hash(state);
         }
+        // MACs have fixed width and need no array length prefix
         state.write(&self.source_mac);
         state.write(&self.destination_mac);
-        self.protocol.hash(state);
-        self.ports.hash(state);
+        state.write_u8(self.protocol);
         self.fragmented.hash(state);
+        self.ports.hash(state);
     }
 }
 

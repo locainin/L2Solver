@@ -157,6 +157,8 @@ impl Survey {
         if self.terminated {
             return Err(AuditError::Terminated);
         }
+        // The lookup tables have no role in assessment or report assembly
+        drop(self.inventory);
         let mut interfaces: Vec<_> = self.interfaces.into_values().collect();
         inventory::sort_interfaces(&mut interfaces);
         let planner_input = PlannerInput::from_interfaces(&interfaces).with_profile(profile);

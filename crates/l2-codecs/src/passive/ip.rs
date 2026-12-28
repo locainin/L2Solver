@@ -103,6 +103,7 @@ pub fn ip_header(frame: &EthernetFrame<'_>) -> Option<IpHeader> {
 ///
 /// The identifier must have `EtherType` semantics for this link-layer format
 #[must_use]
+#[inline]
 pub fn ip_header_from_payload(protocol: u16, payload: &[u8]) -> Option<IpHeader> {
     let mut header = match protocol {
         0x0800 => ipv4_header(payload)?,
@@ -135,9 +136,10 @@ pub fn ip_packet<'a>(frame: &EthernetFrame<'a>) -> Option<IpPacket<'a>> {
 ///
 /// The identifier must have `EtherType` semantics for this link-layer format
 #[must_use]
+#[inline]
 pub fn ip_packet_from_payload(protocol: u16, payload: &[u8]) -> Option<IpPacket<'_>> {
     let header = ip_header_from_payload(protocol, payload)?;
-    let bytes = payload.get(..header.total_len)?;
+    let (bytes, trailing_bytes) = payload.split_at_checked(header.total_len)?;
     let transport = if header.fragmented {
         None
     } else {
@@ -150,7 +152,7 @@ pub fn ip_packet_from_payload(protocol: u16, payload: &[u8]) -> Option<IpPacket<
         transport,
         fragmented: header.fragmented,
         declared_len: header.total_len,
-        trailing_bytes: payload.get(header.total_len..)?,
+        trailing_bytes,
     })
 }
 

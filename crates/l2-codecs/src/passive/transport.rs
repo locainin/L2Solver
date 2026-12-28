@@ -28,6 +28,7 @@ pub struct TransportPacket<'a> {
     pub trailing_bytes: &'a [u8],
 }
 
+#[inline]
 pub fn parse(protocol: u8, ip: &[u8], offset: usize) -> Option<TransportPacket<'_>> {
     let body = ip.get(offset..)?;
     let (header, header_len, total_len) = match protocol {

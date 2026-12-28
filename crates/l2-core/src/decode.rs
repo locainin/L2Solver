@@ -14,6 +14,7 @@ const VLAN_TAG_LEN: usize = 4;
 ///
 /// Returns [`DecodeError`] when the input is too long, truncated, reserved, or
 /// declares more payload or VLAN data than the bounded decoder can accept
+#[inline]
 pub fn decode(input: &[u8]) -> Result<EthernetFrame<'_>, DecodeError> {
     // Reject oversized captures before reading any fields or allocating tag storage
     if input.len() > MAX_FRAME_LEN {

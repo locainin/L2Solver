@@ -94,3 +94,28 @@ fn ordinary_traffic_vlan_scopes_and_unparsed_ip() -> TestResult {
     assert!(!bad.collection_complete());
     Ok(())
 }
+
+#[test]
+fn scope_keeps_unmarked_and_priority_tagged_traffic_separate() -> TestResult {
+    use l2_capture::{FcsStatus, VlanAuxData};
+
+    // Exercise table lookups after multiple source scopes have been observed
+    let bytes = traffic(SECOND_MAC, ADDRESS);
+    let aux = Some(VlanAuxData {
+        tpid: 0x8100,
+        tci: 0,
+    });
+    let packets = [
+        cap(bytes.clone(), 0)?,
+        cap(bytes.clone(), 1)?,
+        cap_meta(bytes.clone(), (1, 0), None, FcsStatus::Unknown)?,
+        cap(tagged(&bytes, 0)?, 0)?,
+        cap_meta(bytes.clone(), (0, 0), aux, FcsStatus::Unknown)?,
+        cap_meta(tagged(&bytes, 0)?, (0, 0), aux, FcsStatus::Unknown)?,
+    ];
+    let report = assess(packets.iter().chain(packets.iter().rev()).cloned())?;
+    let rows = &report.forensics.communications;
+    assert_eq!(rows.len(), packets.len());
+    assert!(rows.iter().all(|row| row.frames == 2));
+    Ok(())
+}

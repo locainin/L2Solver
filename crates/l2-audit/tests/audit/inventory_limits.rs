@@ -230,3 +230,20 @@ fn survey_sorts_inventory_before_export() -> Result<(), Box<dyn std::error::Erro
     assert_eq!((low.packet, high.packet), (2, 1));
     Ok(())
 }
+
+#[test]
+fn repeated_macs_at_capacity_are_complete() -> Result<(), Box<dyn std::error::Error>> {
+    for count in [2_u8, 12] {
+        let limits = SurveyLimits::default().with_mac_facts(usize::from(count))?;
+        let mut survey = Survey::with_limits(limits);
+        for suffix in (1..=count).chain([1, count]) {
+            survey.observe(&captured(ethernet([2, 0, 0, 0, 0, suffix], 0x88b5, &[]))?)?;
+        }
+        let report = survey.finish(&Policy::default())?;
+        let interface = report.interfaces.first().ok_or("interface")?;
+        assert_eq!(interface.macs.len(), usize::from(count));
+        assert!(!report.resource_limits.is_reached(ResourceLimit::MacFacts));
+        assert!(report.collection_complete());
+    }
+    Ok(())
+}

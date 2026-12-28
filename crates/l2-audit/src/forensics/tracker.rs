@@ -183,17 +183,13 @@ impl ForensicTracker {
     ) -> bool {
         // Coverage includes valid headers whose facts cannot be retained
         self.ip_frames_seen += 1;
-        let ip = ip_packet_from_payload(protocol, payload);
-        self.ip_frames_parsed += u64::from(ip.is_some());
-        let dns = ip.and_then(dns::udp_message);
-        if let Some(decoding) = &dns {
-            self.dns.count(decoding);
-        }
-        let Some(ip) = ip else {
+        let Some(ip) = ip_packet_from_payload(protocol, payload) else {
             return false;
         };
+        self.ip_frames_parsed += 1;
         let mut changed = false;
-        if let Some(decoding) = dns {
+        if let Some(decoding) = dns::udp_message(ip) {
+            self.dns.count(&decoding);
             changed |= self.dns_observe(
                 scope,
                 (context.payload_offset, context.packet),
@@ -220,7 +216,9 @@ impl ForensicTracker {
             changed |= self.followup(scope, frame, ip, context.packet, can_reference, status);
         }
         changed |= self.dns_followup(scope, ip, context.packet, can_reference, status);
-        if let Some(transport) = ip.transport {
+        if let Some(transport) = ip.transport
+            && !transport.trailing_bytes.is_empty()
+        {
             // These bytes lie inside the declared IP envelope, before any possible FCS
             let offset =
                 context.payload_offset + transport.payload_offset + transport.payload.len();
