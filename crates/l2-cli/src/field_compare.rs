@@ -169,12 +169,12 @@ fn select(
     let mut index = 0_u32;
     let mut selected = BTreeMap::new();
     // Validate even the unread tail before making any selected record visible
-    while let Some(frame) = source.next_packet()? {
+    while let Some(frame) = source.next_packet_ref()? {
         index = index
             .checked_add(1)
             .ok_or("capture packet index overflow")?;
         if wanted.contains(&index) {
-            let mut projection = inspect(&frame);
+            let mut projection = inspect(frame);
             // A requested category can narrow the profile, never widen it
             projection.retain(|name, _| {
                 visible(options.redaction, name)
@@ -185,7 +185,7 @@ fn select(
                 index,
                 Packet {
                     index: u64::from(index),
-                    ranges: ranges::locate(&frame, &projection),
+                    ranges: ranges::locate(frame, &projection),
                     fields: projection,
                 },
             );

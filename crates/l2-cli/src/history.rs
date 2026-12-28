@@ -239,7 +239,7 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool,
     let mut summary = Summary::default();
     let width = i128::from(window_ms) * 1_000_000;
     while let Some(frame) = source
-        .next_packet()
+        .next_packet_ref()
         .map_err(|error| input::capture_error(path, error))?
     {
         let time = frame.metadata().timestamp().map(replay_time::nanoseconds);
@@ -248,7 +248,7 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool,
             totals: &mut summary,
             bin,
         }
-        .observe(&frame, time);
+        .observe(frame, time);
     }
     let report = Report {
         schema_version: 1,

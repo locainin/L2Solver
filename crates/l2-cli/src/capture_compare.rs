@@ -122,7 +122,8 @@ fn read_selected_packets(
     let mut left = None;
     let mut right = None;
 
-    while let Some(packet) = capture.next_packet()? {
+    // Retain only the requested frames while validating the entire capture
+    while let Some(packet) = capture.next_packet_ref()? {
         packet_index = packet_index
             .checked_add(1)
             .ok_or("capture packet index overflow")?;
@@ -130,7 +131,7 @@ fn read_selected_packets(
             left = Some(packet.clone());
         }
         if packet_index == options.right_packet {
-            right = Some(packet);
+            right = Some(packet.clone());
         }
     }
 

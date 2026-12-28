@@ -1,4 +1,4 @@
-//! Survey orchestration only consumes receive-side events
+//! Survey orchestration for saved captures and live receive events
 
 #[cfg(feature = "live")]
 use crate::survey_stats;
@@ -9,7 +9,8 @@ use crate::{
     output as output_limits, survey_report,
 };
 use l2_audit::{AssessmentProfile, Policy, Report, SourceLabelMap, Survey, Verdict};
-use l2_io::{LinkEvent, LinkIo, ReplayLink};
+#[cfg(feature = "live")]
+use l2_io::{LinkEvent, LinkIo};
 use std::{error::Error, io::Write, path::Path};
 
 pub struct PreparedAssessment {
@@ -34,15 +35,21 @@ fn from_file_with_profile_and_source_labels(
     profile: AssessmentProfile,
     labels: &SourceLabelMap,
 ) -> Result<Report, Box<dyn Error>> {
-    // Replay uses the same receive event model as a live source
-    let mut link = ReplayLink::new(input::capture(path)?)
-        .map_err(|error| input::capture_error(path, error))?;
-    collect(&mut link)
-        .map_err(|error| input::boxed_capture_error(path, error))?
+    let mut source = input::streaming_capture(path)?;
+    let mut survey = Survey::new();
+    while let Some(packet) = source
+        .next_packet_ref()
+        .map_err(|error| input::capture_error(path, error))?
+    {
+        survey.observe(packet)?;
+    }
+    // PCAPNG statistics may follow the last packet
+    finish_collection(survey, source.collection_summary())?
         .finish_with_profile_and_source_labels(policy, profile, labels)
         .map_err(Into::into)
 }
 
+#[cfg(feature = "live")]
 fn collect<L: LinkIo>(link: &mut L) -> Result<Survey, Box<dyn Error>> {
     let mut survey = Survey::new();
     loop {
@@ -55,36 +62,40 @@ fn collect<L: LinkIo>(link: &mut L) -> Result<Survey, Box<dyn Error>> {
                 survey.record_quality(0, true)?;
                 return Ok(survey);
             }
-            None => {
-                let quality = link.collection_summary();
-                survey.record_acquisition_authority(quality.authority())?;
-                let section_drops = quality
-                    .capture_dropped
-                    .checked_add(quality.interface_dropped)
-                    .ok_or("source loss counters exceed survey accounting range")?;
-                let statistics_drops = quality
-                    .interface_statistics_interface_dropped
-                    .unwrap_or(0)
-                    .checked_add(quality.interface_statistics_os_dropped.unwrap_or(0))
-                    .ok_or("interface loss statistics exceed survey accounting range")?;
-                // Different declarations may cover the same lost packets
-                let drops = [
-                    section_drops,
-                    quality.packet_block_packets_dropped,
-                    quality.enhanced_packet_packets_dropped.unwrap_or(0),
-                    statistics_drops,
-                ]
-                .into_iter()
-                .max()
-                .unwrap_or(0);
-                survey.record_quality(
-                    drops,
-                    l2_audit::capture_collection::reports_incomplete_collection(quality),
-                )?;
-                return Ok(survey);
-            }
+            None => return finish_collection(survey, link.collection_summary()),
         }
     }
+}
+
+fn finish_collection(
+    mut survey: Survey,
+    quality: l2_pcap::CollectionSummary,
+) -> Result<Survey, Box<dyn Error>> {
+    survey.record_acquisition_authority(quality.authority())?;
+    let section_drops = quality
+        .capture_dropped
+        .checked_add(quality.interface_dropped)
+        .ok_or("source loss counters exceed survey accounting range")?;
+    let statistics_drops = quality
+        .interface_statistics_interface_dropped
+        .unwrap_or(0)
+        .checked_add(quality.interface_statistics_os_dropped.unwrap_or(0))
+        .ok_or("interface loss statistics exceed survey accounting range")?;
+    // Different declarations may cover the same lost packets
+    let drops = [
+        section_drops,
+        quality.packet_block_packets_dropped,
+        quality.enhanced_packet_packets_dropped.unwrap_or(0),
+        statistics_drops,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    survey.record_quality(
+        drops,
+        l2_audit::capture_collection::reports_incomplete_collection(quality),
+    )?;
+    Ok(survey)
 }
 
 pub fn assess(options: &SurveyOptions) -> Result<PreparedAssessment, Box<dyn Error>> {
