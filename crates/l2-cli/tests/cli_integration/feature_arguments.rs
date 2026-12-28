@@ -157,3 +157,26 @@ fn capture_paths_require_a_separator_for_option_names() -> Result<(), clap::Erro
     }
     Ok(())
 }
+
+#[test]
+fn command_tree_exposes_nested_options_before_help() -> Result<(), &'static str> {
+    let root = command();
+    let fields = root
+        .find_subcommand("capture")
+        .and_then(|parent| parent.find_subcommand("fields"))
+        .ok_or("missing capture fields")?;
+    assert!(
+        fields
+            .get_arguments()
+            .any(|arg| arg.get_long() == Some("packet"))
+    );
+    for name in ["assess", "survey"] {
+        let assessment = root.find_subcommand(name).ok_or("missing assessment")?;
+        assert!(
+            assessment
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some("summary-only"))
+        );
+    }
+    Ok(())
+}

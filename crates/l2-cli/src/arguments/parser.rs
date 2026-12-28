@@ -39,6 +39,29 @@ struct Cli {
     command: TopCommand,
 }
 
+// Share the assessment definitions with the full help and completion tree
+#[derive(Debug, Parser)]
+#[command(name = "l2solver")]
+enum AssessmentCommand {
+    /// Assess an offline capture or a bounded live interface
+    #[command(
+        long_about = "Assess an offline capture or a bounded live interface.\n\nPass CAPTURE to read a capture file, or use --interface to capture from a live interface. These input modes are mutually exclusive. Live capture requires exactly one limit: --duration (1s to 5m) or --packets (1 to 10000).\n\nProduction builds include live capture. Custom Cargo builds must enable it with `cargo build -p l2-cli --features live`.\n\nReports go to standard output by default. Use --format to choose text, JSON, or HTML. Use --output FILE to write the report to a file instead."
+    )]
+    Assess(AssessmentArgs),
+    #[command(hide = true)]
+    Survey(AssessmentArgs),
+}
+
+impl AssessmentCommand {
+    fn finish(self) -> Result<Command, clap::Error> {
+        match self {
+            Self::Assess(arguments) | Self::Survey(arguments) => {
+                arguments.finish().map(Command::Assess)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum TopCommand {
     #[command(flatten)]
@@ -95,11 +118,8 @@ enum TopCommand {
     },
     /// Show MAC/IP, ARP, DNS, and transport relationships in one capture
     Relationships(CapturePath),
-    /// Assess an offline capture or a bounded live interface
-    #[command(
-        long_about = "Assess an offline capture or a bounded live interface.\n\nPass CAPTURE to read a capture file, or use --interface to capture from a live interface. These input modes are mutually exclusive. Live capture requires exactly one limit: --duration (1s to 5m) or --packets (1 to 10000).\n\nProduction builds include live capture. Custom Cargo builds must enable it with `cargo build -p l2-cli --features live`.\n\nReports go to standard output by default. Use --format to choose text, JSON, or HTML. Use --output FILE to write the report to a file instead."
-    )]
-    Assess(AssessmentArgs),
+    #[command(flatten)]
+    Assessment(AssessmentCommand),
     /// Create or compare a typed observation baseline
     Baseline {
         #[command(subcommand)]
@@ -137,8 +157,6 @@ enum TopCommand {
     // Older scripts can keep using these names without duplicating the public commands
     #[command(hide = true)]
     Inspect(CapturePath),
-    #[command(hide = true)]
-    Survey(AssessmentArgs),
     #[command(hide = true)]
     Observe(CapturePath),
     #[command(hide = true)]
@@ -341,6 +359,14 @@ where
     T: Into<OsString> + Clone,
 {
     let mut arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    // A direct assessment need not build unrelated command trees
+    if arguments
+        .get(1)
+        .and_then(|arg| arg.to_str())
+        .is_some_and(AssessmentCommand::has_subcommand)
+    {
+        return AssessmentCommand::try_parse_from(arguments)?.finish();
+    }
     normalize_legacy_wifi(&mut arguments);
     Cli::try_parse_from(arguments)?.command.finish()
 }
@@ -402,9 +428,7 @@ impl TopCommand {
             #[cfg(feature = "workbench")]
             Self::Cache { command } => Ok(Command::Cache(command)),
             Self::Completions { shell } => Ok(Command::Completions(shell)),
-            Self::Assess(arguments) | Self::Survey(arguments) => {
-                arguments.finish().map(Command::Assess)
-            }
+            Self::Assessment(command) => command.finish(),
             Self::Baseline { command } => Ok(command.finish()),
             Self::Capture { command } => command.finish(),
             #[cfg(feature = "workbench")]
