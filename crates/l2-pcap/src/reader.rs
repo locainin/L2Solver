@@ -48,11 +48,19 @@ impl<R: Read> CaptureReader<R> {
     /// Returns an error for an incomplete header, unsupported format, malformed limits,
     /// unsupported metadata, or input I/O failure
     pub fn with_limits(reader: R, limits: CaptureLimits) -> Result<Self, Error> {
+        Self::with_prefix(reader, limits, &[])
+    }
+
+    pub(super) fn with_prefix(
+        reader: R,
+        limits: CaptureLimits,
+        prefix: &[u8],
+    ) -> Result<Self, Error> {
         let mut reader = reader;
         let mut bytes = [0; GLOBAL_HEADER_LENGTH];
         let mut input_bytes = 0;
         read_exact_counted(
-            &mut reader,
+            &mut prefix.chain(&mut reader),
             &mut bytes,
             &mut input_bytes,
             "global header",

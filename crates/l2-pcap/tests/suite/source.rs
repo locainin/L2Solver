@@ -126,3 +126,38 @@ fn partial_read_ends_borrowed_and_owned_iteration() -> Result<(), Box<dyn std::e
     }
     Ok(())
 }
+
+#[test]
+fn detection_counts_prefix_once_against_byte_limit() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{common::pcapng as ng, reader::common as classic, support::Fragmented};
+    use l2_pcap::{CaptureLimits, Error};
+
+    let pcap = classic::le_packet(64, 1, &[7; 16], 16);
+    let pcapng = ng::concat(&[
+        ng::shb_idb(ng::BE, 64, &[]),
+        ng::simple_packet(ng::BE, &[7; 16], 16),
+    ]);
+    for data in [pcap, pcapng] {
+        let length = u64::try_from(data.len())?;
+        let mut exact = CaptureSource::with_limits(
+            Fragmented {
+                inner: data.as_slice(),
+                limit: 1,
+            },
+            CaptureLimits::new(length, 1)?,
+        )?;
+        assert_eq!(
+            exact.next_packet_ref()?.ok_or("missing frame")?.bytes(),
+            &[7; 16]
+        );
+        assert!(exact.next_packet_ref()?.is_none());
+
+        let mut short =
+            CaptureSource::with_limits(data.as_slice(), CaptureLimits::new(length - 1, 1)?)?;
+        assert!(matches!(
+            short.next_packet_ref(),
+            Err(Error::InputLimitExceeded { .. })
+        ));
+    }
+    Ok(())
+}

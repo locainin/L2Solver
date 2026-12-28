@@ -54,6 +54,14 @@ impl<R: Read> PcapNgReader<R> {
     /// Returns an error for malformed block framing, unsupported section versions,
     /// malformed limits, or input I/O
     pub fn with_limits(reader: R, limits: CaptureLimits) -> Result<Self, Error> {
+        Self::with_prefix(reader, limits, &[])
+    }
+
+    pub(super) fn with_prefix(
+        reader: R,
+        limits: CaptureLimits,
+        prefix: &[u8],
+    ) -> Result<Self, Error> {
         let mut capture = Self {
             reader,
             input_bytes: 0,
@@ -69,7 +77,7 @@ impl<R: Read> PcapNgReader<R> {
             terminated: false,
         };
         let Some(block) = read_block_into(
-            &mut capture.reader,
+            &mut prefix.chain(&mut capture.reader),
             &mut capture.input_bytes,
             None,
             limits.max_input_bytes(),
