@@ -22,36 +22,26 @@ pub(super) struct CommunicationKey {
 
 impl Hash for CommunicationKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // The address family fixes the IP width, and both MACs are always six bytes
-        // Avoid four array length prefixes while retaining the map's randomized hasher
+        // The common IPv4 pair fits a single word. Keep the family marker so
+        // longer addresses and optional ports have unambiguous boundaries
         self.scope.hash(state);
-        for address in [self.source, self.destination] {
-            match address {
-                NetworkAddress::Ipv4(bytes) => {
-                    state.write_u8(4);
-                    state.write_u32(u32::from_ne_bytes(bytes));
-                }
-                NetworkAddress::Ipv6(bytes) => {
-                    state.write_u8(6);
-                    state.write(&bytes);
-                }
-            }
+        if let (NetworkAddress::Ipv4(src), NetworkAddress::Ipv4(dst)) =
+            (self.source, self.destination)
+        {
+            state.write_u8(4);
+            state.write_u64(
+                (u64::from(u32::from_ne_bytes(src)) << 32) | u64::from(u32::from_ne_bytes(dst)),
+            );
+        } else {
+            state.write_u8(6);
+            self.source.hash(state);
+            self.destination.hash(state);
         }
-        // Group fixed-width fields into two native words for the randomized table hash
-        let [s0, s1, s2, s3, s4, s5] = self.source_mac;
-        let [d0, d1, d2, d3, d4, d5] = self.destination_mac;
-        let fragmented = u8::from(self.fragmented);
-        state.write_u64(u64::from_ne_bytes([
-            s0,
-            s1,
-            s2,
-            s3,
-            s4,
-            s5,
-            self.protocol,
-            fragmented,
-        ]));
-        state.write_u64(u64::from_ne_bytes([d0, d1, d2, d3, d4, d5, 0, 0]));
+        // MACs have fixed width and need no array length prefix
+        state.write(&self.source_mac);
+        state.write(&self.destination_mac);
+        state.write_u8(self.protocol);
+        self.fragmented.hash(state);
         self.ports.hash(state);
     }
 }

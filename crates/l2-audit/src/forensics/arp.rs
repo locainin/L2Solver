@@ -6,10 +6,11 @@ use super::{
 use crate::{ResourceLimit, ResourceLimitStatus, inventory};
 use l2_core::EthernetFrame;
 use l2_discovery::{ArpPacket, IpPacket, NetworkAddress};
+use std::hash::{Hash, Hasher};
 
 pub(super) type BindingKey = (ScopeKey, NetworkAddress);
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct ArpKey {
     scope: ScopeKey,
     source_mac: [u8; 6],
@@ -18,6 +19,19 @@ pub(super) struct ArpKey {
     sender_ip: [u8; 4],
     target_mac: [u8; 6],
     target_ip: [u8; 4],
+}
+
+impl Hash for ArpKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // The observation key has fixed Ethernet and IPv4 widths after the scope
+        self.scope.hash(state);
+        state.write(&self.source_mac);
+        state.write_u16(self.operation);
+        state.write(&self.sender_mac);
+        state.write_u32(u32::from_ne_bytes(self.sender_ip));
+        state.write(&self.target_mac);
+        state.write_u32(u32::from_ne_bytes(self.target_ip));
+    }
 }
 
 pub(super) struct BindingState {
