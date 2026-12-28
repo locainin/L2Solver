@@ -14,8 +14,6 @@ use serde::Serialize;
 use std::{collections::BTreeMap, error::Error, io::Write, path::Path};
 use timing::Correlations;
 
-const MAX_BINS: usize = 4096;
-
 #[derive(Default, Serialize)]
 struct Bin {
     index: i128,
@@ -77,7 +75,7 @@ impl Timeline {
         }
         // Floor division keeps earlier packets on the negative side of the origin
         let index = (now - *self.origin.get_or_insert(now)).div_euclid(width);
-        if self.bins.len() == MAX_BINS && !self.bins.contains_key(&index) {
+        if self.bins.len() == replay_time::MAX_WINDOWS && !self.bins.contains_key(&index) {
             summary.unbinned_limit += 1;
             return None;
         }
@@ -224,11 +222,16 @@ impl Recorder<'_> {
     }
 }
 
-/// Write the aggregate JSON report and return false for declared incomplete collection
+/// Report collection loss and optionally signal overflow of the retained windows
 ///
 /// # Errors
 /// Returns errors for zero windows, non-file sources, invalid captures or failed writes
-pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
+pub fn run(
+    path: &Path,
+    window_ms: u64,
+    strict_windows: bool,
+    output: &mut impl Write,
+) -> Result<bool, Box<dyn Error>> {
     if window_ms == 0 {
         return Err("history requires a positive window in milliseconds".into());
     }
@@ -262,5 +265,7 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool,
     };
     serde_json::to_writer(&mut *output, &report)?;
     writeln!(output)?;
-    Ok(!l2_audit::capture_collection::reports_incomplete_collection(report.source_collection))
+    let complete =
+        !l2_audit::capture_collection::reports_incomplete_collection(report.source_collection);
+    Ok(complete && (!strict_windows || report.summary.unbinned_limit == 0))
 }

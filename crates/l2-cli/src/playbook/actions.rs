@@ -105,7 +105,7 @@ impl Job<'_> {
                 return self.wired(capture, policy.as_deref(), *profile, writer);
             }
             Action::Wifi { capture, policy } => {
-                outcome = wifi::run(
+                return wifi::run(
                     &WifiOptions {
                         input: SurveyInput::File(self.resolve(capture)),
                         policy: policy.as_ref().map(|p| self.resolve(p)),
@@ -113,19 +113,19 @@ impl Job<'_> {
                         report: report_options(),
                     },
                     writer,
-                )?;
+                );
             }
             Action::Inspect { capture } => {
                 outcome.complete =
                     inspect_capture(&self.resolve(capture), writer)? == RunOutcome::Completed;
             }
             Action::History { capture, window_ms } => {
-                outcome.complete =
-                    crate::history::run(&self.resolve(capture), window_ms.get(), writer)?;
+                let path = self.resolve(capture);
+                outcome.complete = crate::history::run(&path, window_ms.get(), false, writer)?;
             }
             Action::AirHistory { capture, window_ms } => {
-                outcome.complete =
-                    crate::air_history::run(&self.resolve(capture), window_ms.get(), writer)?;
+                let path = self.resolve(capture);
+                outcome.complete = crate::air_history::run(&path, window_ms.get(), false, writer)?;
             }
             Action::Controls { file, previous } => {
                 let previous = previous.as_ref().map(|name| self.resolve(name));

@@ -14,8 +14,6 @@ use std::{
     path::Path,
 };
 
-const MAX_WINDOWS: usize = 4096;
-
 #[derive(Default)]
 struct Samples {
     count: u64,
@@ -107,7 +105,7 @@ impl History {
         let width = i128::from(window_ms);
         let start = elapsed.div_euclid(width * 1_000_000) * width;
         // Keep accepting late samples for retained windows after reaching the cap
-        if self.windows.len() == MAX_WINDOWS && !self.windows.contains_key(&start) {
+        if self.windows.len() == replay_time::MAX_WINDOWS && !self.windows.contains_key(&start) {
             return &mut self.overflow;
         }
         self.windows.entry(start).or_default()
@@ -143,7 +141,12 @@ impl History {
 ///
 /// # Errors
 /// Returns capture, option validation or output errors
-pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
+pub fn run(
+    path: &Path,
+    window_ms: u64,
+    strict_windows: bool,
+    output: &mut impl Write,
+) -> Result<bool, Box<dyn Error>> {
     if path == Path::new("-") {
         return Err("air-history requires a saved capture file".into());
     }
@@ -161,5 +164,6 @@ pub fn run(path: &Path, window_ms: u64, output: &mut impl Write) -> Result<bool,
         history.bin(time, window_ms).observe(&frame);
     }
     history.write(window_ms, output)?;
-    Ok(source_collection::text(link.collection_summary(), output)?)
+    let complete = source_collection::text(link.collection_summary(), output)?;
+    Ok(complete && (!strict_windows || history.overflow.frames == 0))
 }

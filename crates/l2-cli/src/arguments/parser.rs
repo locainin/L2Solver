@@ -174,7 +174,7 @@ struct RefineArgs {
     #[arg(long)]
     salvage: bool,
     /// Set the aggregate source and manifest read limit for this invocation
-    #[arg(long, value_name = "SIZE", default_value = "4GiB", value_parser = value::parse_byte_size)]
+    #[arg(long, value_name = "SIZE", default_value = format!("{}GiB", RecoveryOptions::SOURCE_GIB), value_parser = value::parse_byte_size)]
     source_read_limit: u64,
     #[command(flatten)]
     recovery: RecoveryOptions,

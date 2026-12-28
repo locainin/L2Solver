@@ -516,3 +516,19 @@ fn separates_checksum_evidence_and_transition_timing() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn strict_windows_preserve_late_frames_and_report_overflow() -> Result<()> {
+    let limit = u32::try_from(crate::replay_time::MAX_WINDOWS)?;
+    let records = (0..limit).chain([0]).map(|i| (i * 1000, vec![0; 14]));
+    let mut data = capture(records)?;
+    let exact = report(&data, &["--strict-windows"])?;
+    assert_eq!(exact.pointer("/bins/0/frames"), Some(&json!(2)));
+    crate::pcap_support::append_pcap_record(&mut data, limit, 0, &[0; 14])?;
+    let strict = history(&data, &["--strict-windows"])?;
+    assert_eq!(strict.status.code(), Some(3));
+    let output: Value = serde_json::from_slice(&strict.stdout)?;
+    assert_eq!(output, report(&data, &[])?);
+    assert_eq!(output.get("unbinned_limit"), Some(&json!(1)));
+    Ok(())
+}

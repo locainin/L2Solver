@@ -62,6 +62,14 @@ fn extraction_uses_shared_recovery_defaults() -> Result<(), Box<dyn std::error::
     };
 
     assert_eq!(options.capture, Path::new("traffic.pcapng"));
+    let Command::Refine(refine) = parse_from(["l2solver", "refine", "source.bin"])? else {
+        return Err("refinement command".into());
+    };
+    assert_eq!(
+        options.recovery,
+        l2_cli::arguments::RecoveryOptions::default()
+    );
+    assert_eq!(refine.recovery, options.recovery);
     assert_eq!(options.recovery.profile, RecoveryProfile::Normal);
     assert_eq!(options.recovery.progress, ProgressMode::Auto);
     assert_eq!(options.recovery.jobs, None);

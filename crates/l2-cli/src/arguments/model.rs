@@ -293,21 +293,28 @@ pub struct RecoveryOptions {
     #[arg(
         long,
         value_name = "SIZE",
-        default_value = "512MiB",
+        default_value = format!("{}MiB", RecoveryOptions::MEMORY_MIB),
         value_parser = super::value::parse_byte_size
     )]
     pub memory_limit: u64,
     /// Set the aggregate byte limit for refinement source and manifest reads
-    #[arg(skip = 4_u64 * 1024 * 1024 * 1024)]
+    #[arg(skip = RecoveryOptions::default().source_read_limit)]
     pub source_read_limit: u64,
     /// Limit stage files; `SQLite` state has a separate allowance
     #[arg(
         long,
         value_name = "SIZE",
-        default_value = "2GiB",
+        default_value = format!("{}GiB", RecoveryOptions::CACHE_GIB),
         value_parser = super::value::parse_byte_size
     )]
     pub cache_max_bytes: u64,
+}
+
+#[cfg(feature = "workbench")]
+impl RecoveryOptions {
+    const MEMORY_MIB: u64 = 512;
+    pub(super) const SOURCE_GIB: u64 = 4;
+    const CACHE_GIB: u64 = 2;
 }
 
 #[cfg(feature = "workbench")]
@@ -322,9 +329,9 @@ impl Default for RecoveryOptions {
             jobs: None,
             quiet: false,
             verbosity: 0,
-            memory_limit: 512 * 1024 * 1024,
-            source_read_limit: 4 * 1024 * 1024 * 1024,
-            cache_max_bytes: 2 * 1024 * 1024 * 1024,
+            memory_limit: Self::MEMORY_MIB << 20,
+            source_read_limit: Self::SOURCE_GIB << 30,
+            cache_max_bytes: Self::CACHE_GIB << 30,
         }
     }
 }
@@ -541,6 +548,9 @@ pub enum Operations {
 pub struct HistoryOptions {
     #[arg(value_name = "FILE")]
     pub capture: PathBuf,
+    /// Exit with status 3 if frames fall outside the 4,096 retained windows
+    #[arg(long)]
+    pub strict_windows: bool,
     /// Width of each time bucket in milliseconds
     #[arg(long, default_value_t=1000,value_parser=clap::value_parser!(u64).range(1..))]
     pub window_ms: u64,
