@@ -7,12 +7,7 @@ use sha2::{Digest, Sha256};
 /// Hash exact byte contents without assigning meaning or source authenticity
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = [0_u8; 64];
-    for (pair, byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
-        *pair = [encode_nibble(byte >> 4), encode_nibble(byte & 0x0f)];
-    }
-    String::from_utf8(hex.to_vec()).unwrap_or_default()
+    l2_core::hex::encode_hex(&Sha256::digest(bytes))
 }
 
 /// Stream canonical serde JSON directly into a lowercase SHA-256 hex digest
@@ -37,10 +32,7 @@ pub fn sha256_matches(bytes: &[u8], digest: &str) -> bool {
 
 /// Stored identities use the lowercase spelling produced by the digest writer
 pub fn is_sha256_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == 64 && l2_core::hex::is_lowercase_hex(value)
 }
 
 /// Parse the canonical lowercase hexadecimal form of a SHA-256 digest

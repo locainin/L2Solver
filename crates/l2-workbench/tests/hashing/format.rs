@@ -24,6 +24,7 @@ fn lowercase_digest_hex_format() {
 #[test]
 fn digest_matching_checks_exact_bytes_and_canonical_lowercase() {
     let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(crate::hashing::sha256(b"abc"), digest);
     assert!(sha256_matches(b"abc", digest));
     assert!(!sha256_matches(b"abd", digest));
     assert!(!sha256_matches(b"abc", &digest.to_ascii_uppercase()));
