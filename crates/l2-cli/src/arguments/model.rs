@@ -548,6 +548,9 @@ pub enum Operations {
 pub struct HistoryOptions {
     #[arg(value_name = "FILE")]
     pub capture: PathBuf,
+    /// Exit with status 3 if frames fall outside the 4,096 retained windows
+    #[arg(long)]
+    pub strict_windows: bool,
     /// Width of each time bucket in milliseconds
     #[arg(long, default_value_t=1000,value_parser=clap::value_parser!(u64).range(1..))]
     pub window_ms: u64,

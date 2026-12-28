@@ -93,6 +93,17 @@ fn bounds_sparse_history() -> Result<()> {
     let text = report(&file, &[])?;
     assert_eq!(text.matches("start_ms=").count(), 4096);
     assert!(text.contains("overflow_frames=1"));
+    for (window, code) in [("1000", 3), ("2000", 0)] {
+        let strict = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+            .arg("air-history")
+            .arg(file.path())
+            .args(["--strict-windows", "--window-ms", window])
+            .output()?;
+        assert_eq!(strict.status.code(), Some(code), "{strict:?}");
+        if code == 3 {
+            assert_eq!(strict.stdout, text.as_bytes());
+        }
+    }
     assert!(text.contains("unsupported_link=1"));
     Ok(())
 }

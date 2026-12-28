@@ -124,10 +124,12 @@ fn execute_operation(
     use arguments::Operations;
     match options {
         Operations::History(args) => {
-            return history::run(&args.capture, args.window_ms, output).map(completion_outcome);
+            return history::run(&args.capture, args.window_ms, args.strict_windows, output)
+                .map(completion_outcome);
         }
         Operations::AirHistory(args) => {
-            return air_history::run(&args.capture, args.window_ms, output).map(completion_outcome);
+            return air_history::run(&args.capture, args.window_ms, args.strict_windows, output)
+                .map(completion_outcome);
         }
         Operations::Controls {
             file,
