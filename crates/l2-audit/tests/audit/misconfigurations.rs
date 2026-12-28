@@ -136,6 +136,19 @@ fn detects_hsrp_default_and_plaintext_auth() -> Result<(), Box<dyn Error>> {
             .iter()
             .any(|e| e.check_id == "HSRP-AUTH-002" && e.severity == Severity::Medium)
     );
+    for exposure in report
+        .exposures
+        .iter()
+        .filter(|e| e.check_id.starts_with("HSRP-AUTH-"))
+    {
+        let guidance = exposure.limitations.join(" ");
+        assert!(
+            guidance.contains("platform")
+                && guidance.contains("policy")
+                && guidance.contains("trusted router interfaces"),
+            "{guidance}"
+        );
+    }
     Ok(())
 }
 
