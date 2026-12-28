@@ -9,6 +9,7 @@ use crate::{
 /// A capture reader selected from the first four bytes of the source
 pub struct CaptureSource<R: Read> {
     reader: SourceReader<R>,
+    packet: Option<CapturedFrame>,
 }
 
 enum SourceReader<R: Read> {
@@ -55,7 +56,10 @@ impl<R: Read> CaptureSource<R> {
         } else {
             SourceReader::Classic(CaptureReader::with_limits(reader, limits)?)
         };
-        Ok(Self { reader: source })
+        Ok(Self {
+            reader: source,
+            packet: None,
+        })
     }
 
     /// Read the next packet from the selected capture format
@@ -63,11 +67,28 @@ impl<R: Read> CaptureSource<R> {
     /// # Errors
     ///
     /// Returns the selected reader's bounded parse, input, or I/O errors
+    #[inline]
     pub fn next_packet(&mut self) -> Result<Option<CapturedFrame>, Error> {
+        let bytes = self
+            .packet
+            .take()
+            .map(CapturedFrame::into_bytes)
+            .unwrap_or_default();
         match &mut self.reader {
-            SourceReader::Classic(reader) => reader.next_packet(),
-            SourceReader::PcapNg(reader) => reader.next_packet(),
+            SourceReader::Classic(reader) => reader.next_packet_with_buffer(bytes),
+            SourceReader::PcapNg(reader) => reader.next_packet_with_buffer(bytes),
         }
+    }
+
+    /// Borrow the next packet, reusing its storage on the next read
+    ///
+    /// Use [`Self::next_packet`] when a frame must outlive another read
+    ///
+    /// # Errors
+    /// Returns the same bounded parse, input, and I/O errors as [`Self::next_packet`]
+    pub fn next_packet_ref(&mut self) -> Result<Option<&CapturedFrame>, Error> {
+        self.packet = self.next_packet()?;
+        Ok(self.packet.as_ref())
     }
 
     /// Return collection declarations observed so far, without assuming absent counters are zero

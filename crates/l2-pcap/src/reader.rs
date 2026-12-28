@@ -85,11 +85,18 @@ impl<R: Read> CaptureReader<R> {
     /// Returns an error for a partial record, malformed lengths or timestamps, an input or record
     /// budget violation, an I/O failure, or a reader that already reported an earlier error
     pub fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
+        self.next_packet_with_buffer(Vec::new())
+    }
+
+    pub(super) fn next_packet_with_buffer(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<Option<Packet>, Error> {
         if self.terminated {
             return Err(Error::ReaderTerminated);
         }
 
-        match self.read_next_packet() {
+        match self.read_next_packet(bytes) {
             Ok(packet) => Ok(packet),
             Err(error) => {
                 self.terminated = true;
@@ -98,7 +105,7 @@ impl<R: Read> CaptureReader<R> {
         }
     }
 
-    fn read_next_packet(&mut self) -> Result<Option<Packet>, Error> {
+    fn read_next_packet(&mut self, mut bytes: Vec<u8>) -> Result<Option<Packet>, Error> {
         let record_offset = self.input_bytes;
         let Some(header_bytes) = read_optional_header(
             &mut self.reader,
@@ -118,33 +125,19 @@ impl<R: Read> CaptureReader<R> {
         }
 
         let fields = decode_record_fields(&header_bytes, self.header)?;
-        // A valid microsecond fraction is below one million, so normalization fits in u32
         // Check the budget and integer conversion before allocating any packet bytes
         let payload_length =
             usize::try_from(fields.captured_length).map_err(|_| Error::LengthOverflow {
                 length: fields.captured_length,
             })?;
-        let attempted = self
-            .input_bytes
-            .checked_add(u64::from(fields.captured_length))
-            .ok_or_else(|| Error::InputLimitExceeded {
-                attempted: u64::MAX,
-                limit: self.limits.max_input_bytes(),
-            })?;
-        if attempted > self.limits.max_input_bytes() {
-            return Err(Error::InputLimitExceeded {
-                attempted,
-                limit: self.limits.max_input_bytes(),
-            });
-        }
-        let mut bytes = vec![0; payload_length];
-        read_exact_counted(
-            &mut self.reader,
-            &mut bytes,
-            &mut self.input_bytes,
-            "packet payload",
+        let end = checked_input_end(
+            self.input_bytes,
+            payload_length,
             self.limits.max_input_bytes(),
         )?;
+        bytes.resize(payload_length, 0);
+        read_body(&mut self.reader, &mut bytes, "packet payload")?;
+        self.input_bytes = end;
 
         self.records_read += 1;
         let timestamp_ticks = u64::from(fields.seconds)
@@ -221,12 +214,8 @@ pub fn read_optional_header<const N: usize>(
                 limit: max_input_bytes,
             });
         }
-        *input_bytes = input_bytes
-            .checked_add(u64::try_from(read).unwrap_or(u64::MAX))
-            .ok_or(Error::InputLimitExceeded {
-                attempted: u64::MAX,
-                limit: max_input_bytes,
-            })?;
+        // read_chunk enforces the remaining budget, apart from the probe rejected above
+        *input_bytes += u64::try_from(read).unwrap_or(u64::MAX);
         received += read;
         if received == N {
             return Ok(Some(bytes));
@@ -238,6 +227,7 @@ pub fn read_optional_header<const N: usize>(
     })
 }
 
+#[inline]
 fn decode_record_fields(
     header: &[u8; RECORD_HEADER_LENGTH],
     global: GlobalHeader,
@@ -321,14 +311,30 @@ pub fn read_exact_counted<R: Read>(
     section: &'static str,
     max_input_bytes: u64,
 ) -> Result<(), Error> {
-    // The whole destination must fit, even when the reader returns short chunks
-    let length = u64::try_from(destination.len()).unwrap_or(u64::MAX);
-    if length > max_input_bytes.saturating_sub(*processed) {
-        return Err(Error::InputLimitExceeded {
-            attempted: processed.saturating_add(length),
-            limit: max_input_bytes,
-        });
+    let end = checked_input_end(*processed, destination.len(), max_input_bytes)?;
+    read_body(reader, destination, section)?;
+    *processed = end;
+    Ok(())
+}
+
+// Check the whole body before allocation. Overflow saturates above every legal input limit
+// because CaptureLimits caps the input at the largest signed file offset
+#[inline]
+pub fn checked_input_end(processed: u64, length: usize, limit: u64) -> Result<u64, Error> {
+    let attempted = processed.saturating_add(u64::try_from(length).unwrap_or(u64::MAX));
+    if attempted > limit {
+        return Err(Error::InputLimitExceeded { attempted, limit });
     }
+    Ok(attempted)
+}
+
+// The caller commits the validated end offset only on success. A short body is terminal
+#[inline]
+pub fn read_body<R: Read>(
+    reader: &mut R,
+    destination: &mut [u8],
+    section: &'static str,
+) -> Result<(), Error> {
     let expected = destination.len();
     let mut remaining = destination;
     while !remaining.is_empty() {
@@ -340,8 +346,6 @@ pub fn read_exact_counted<R: Read>(
                 received: expected - remaining.len(),
             });
         }
-        // read_chunk rejects over-reporting, and the full length fits the byte budget
-        *processed += u64::try_from(read).unwrap_or(u64::MAX);
         remaining = remaining.split_at_mut(read).1;
     }
     Ok(())
