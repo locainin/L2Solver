@@ -3,15 +3,32 @@ use l2_core::{EthernetFrame, VlanTag, VlanTags};
 use l2_discovery::NetworkAddress;
 use l2_discovery::link::{CookedFrame, NetworkEnvelope};
 use serde::Serialize;
+use std::hash::{Hash, Hasher};
 
 /// Stack-allocated internal copy of [`ForensicScope`] avoiding hot-path heap allocations
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct ScopeKey {
     section: u32,
     interface: u32,
     vlan_ids: VlanTags,
     vlan_aux: Option<(u16, u16)>,
     cooked_ifindex: Option<u32>,
+}
+
+impl Hash for ScopeKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64((u64::from(self.section) << 32) | u64::from(self.interface));
+        // Most frames have no additional scope. A presence bit separates this case
+        // from tagged VLAN 0, auxiliary metadata and cooked interface indices
+        let extended =
+            !self.vlan_ids.is_empty() || self.vlan_aux.is_some() || self.cooked_ifindex.is_some();
+        extended.hash(state);
+        if extended {
+            self.vlan_ids.hash(state);
+            self.vlan_aux.hash(state);
+            self.cooked_ifindex.hash(state);
+        }
+    }
 }
 
 impl ScopeKey {
