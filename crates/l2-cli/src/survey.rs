@@ -16,30 +16,21 @@ use std::{error::Error, io::Write, path::Path};
 mod json;
 pub use json::{ReportKind, SUMMARY_SCHEMA};
 
-pub struct PreparedAssessment {
-    pub report: Report,
-    pub source_label: String,
-    pub interface: Option<String>,
-    pub outcome: AssessmentOutcome,
-}
-
 pub fn from_file(path: &Path, policy: &Policy) -> Result<Report, Box<dyn Error>> {
-    from_file_with_profile_and_source_labels(
-        path,
-        policy,
-        AssessmentProfile::Opportunistic,
-        &SourceLabelMap::default(),
-    )
+    read_file(path, Survey::new())?
+        .finish_with_profile_and_source_labels(
+            policy,
+            AssessmentProfile::Opportunistic,
+            &SourceLabelMap::default(),
+        )
+        .map_err(Into::into)
 }
 
-fn from_file_with_profile_and_source_labels(
+fn read_file<const SUMMARY: bool>(
     path: &Path,
-    policy: &Policy,
-    profile: AssessmentProfile,
-    labels: &SourceLabelMap,
-) -> Result<Report, Box<dyn Error>> {
+    mut survey: Survey<SUMMARY>,
+) -> Result<Survey<SUMMARY>, Box<dyn Error>> {
     let mut source = input::streaming_capture(path)?;
-    let mut survey = Survey::new();
     while let Some(packet) = source
         .next_packet_ref()
         .map_err(|error| input::capture_error(path, error))?
@@ -47,14 +38,14 @@ fn from_file_with_profile_and_source_labels(
         survey.observe(packet)?;
     }
     // PCAPNG statistics may follow the last packet
-    finish_collection(survey, source.collection_summary())?
-        .finish_with_profile_and_source_labels(policy, profile, labels)
-        .map_err(Into::into)
+    finish_collection(survey, source.collection_summary())
 }
 
 #[cfg(feature = "live")]
-fn collect<L: LinkIo>(link: &mut L) -> Result<Survey, Box<dyn Error>> {
-    let mut survey = Survey::new();
+fn collect<L: LinkIo, const SUMMARY: bool>(
+    link: &mut L,
+    mut survey: Survey<SUMMARY>,
+) -> Result<Survey<SUMMARY>, Box<dyn Error>> {
     loop {
         match link.next_event()? {
             Some(LinkEvent::Frame(packet)) => survey.observe(&packet)?,
@@ -70,10 +61,10 @@ fn collect<L: LinkIo>(link: &mut L) -> Result<Survey, Box<dyn Error>> {
     }
 }
 
-fn finish_collection(
-    mut survey: Survey,
+fn finish_collection<const SUMMARY: bool>(
+    mut survey: Survey<SUMMARY>,
     quality: l2_pcap::CollectionSummary,
-) -> Result<Survey, Box<dyn Error>> {
+) -> Result<Survey<SUMMARY>, Box<dyn Error>> {
     survey.record_acquisition_authority(quality.authority())?;
     let section_drops = quality
         .capture_dropped
@@ -101,8 +92,21 @@ fn finish_collection(
     Ok(survey)
 }
 
-pub fn assess(options: &SurveyOptions) -> Result<PreparedAssessment, Box<dyn Error>> {
-    let source = options.display_source();
+fn collect_input<const SUMMARY: bool>(
+    input: &SurveyInput,
+    survey: Survey<SUMMARY>,
+) -> Result<Survey<SUMMARY>, Box<dyn Error>> {
+    match input {
+        SurveyInput::File(path) => read_file(path, survey),
+        SurveyInput::Live { interface, limit } => live(interface, *limit, survey),
+    }
+}
+
+pub fn assess(
+    options: &SurveyOptions,
+    output: &mut impl Write,
+    destination: output_limits::Destination,
+) -> Result<AssessmentOutcome, Box<dyn Error>> {
     let labels = options.source_labels()?;
     // Policy input is bounded before deserialization and validated before capture
     let policy: Policy = match &options.policy {
@@ -110,15 +114,9 @@ pub fn assess(options: &SurveyOptions) -> Result<PreparedAssessment, Box<dyn Err
         None => Policy::default(),
     };
     policy.validate()?;
-    let report = match &options.input {
-        SurveyInput::File(path) => {
-            from_file_with_profile_and_source_labels(path, &policy, options.profile, &labels)?
-        }
-        SurveyInput::Live { interface, limit } => {
-            live(interface, *limit, &policy, options.profile, &labels)?
-        }
-    };
 
+    let report = collect_input(&options.input, Survey::new())?
+        .finish_with_profile_and_source_labels(&policy, options.profile, &labels)?;
     let outcome = AssessmentOutcome {
         complete: report.collection_complete(),
         failed_findings: report
@@ -126,55 +124,36 @@ pub fn assess(options: &SurveyOptions) -> Result<PreparedAssessment, Box<dyn Err
             .iter()
             .any(|finding| finding.verdict == Verdict::Fail),
     };
-    Ok(PreparedAssessment {
-        report,
-        source_label: source.label,
-        interface: source.interface,
-        outcome,
-    })
-}
-
-pub fn render(
-    options: &SurveyOptions,
-    assessment: &PreparedAssessment,
-    output: &mut impl Write,
-    destination: output_limits::Destination,
-) -> Result<(), Box<dyn Error>> {
-    // Every output format is derived from one completed report
+    let source = options.display_source();
     match options.format {
         OutputFormat::Text => {
             survey_report::text_with_interface(
-                &assessment.report,
+                &report,
                 &options.report,
-                &assessment.source_label,
-                assessment.interface.as_deref(),
+                &source.label,
+                source.interface.as_deref(),
                 output,
             )?;
         }
         OutputFormat::Json => {
-            json::render(
-                &assessment.report,
-                options.summary_only,
-                output,
-                destination,
-            )?;
+            json::render(&report, options.summary_only, output, destination)?;
         }
         OutputFormat::Html => {
             let mut report_options = options.report.clone();
             report_options.color = ColorChoice::Never;
             write_html_from_text(output, |text| {
                 survey_report::text_with_interface(
-                    &assessment.report,
+                    &report,
                     &report_options,
-                    &assessment.source_label,
-                    assessment.interface.as_deref(),
+                    &source.label,
+                    source.interface.as_deref(),
                     text,
                 )?;
                 Ok(())
             })?;
         }
     }
-    Ok(())
+    Ok(outcome)
 }
 
 pub fn write_html_from_text(
@@ -187,13 +166,11 @@ pub fn write_html_from_text(
     Ok(())
 }
 
-fn live(
+fn live<const SUMMARY: bool>(
     interface: &str,
     limit: crate::arguments::LiveLimit,
-    policy: &Policy,
-    profile: AssessmentProfile,
-    labels: &SourceLabelMap,
-) -> Result<Report, Box<dyn Error>> {
+    survey: Survey<SUMMARY>,
+) -> Result<Survey<SUMMARY>, Box<dyn Error>> {
     #[cfg(feature = "live")]
     {
         let packets = limit.packet_ceiling();
@@ -206,7 +183,7 @@ fn live(
             interface.escape_debug(),
             duration.as_secs()
         )?;
-        let mut survey = collect(&mut link)?;
+        let mut survey = collect(&mut link, survey)?;
         let stats = link.statistics()?;
         let quality = crate::completion::LiveCaptureQuality::from_statistics(
             link.stop_reason(),
@@ -220,14 +197,12 @@ fn live(
             survey_stats::total_drops(stats.capture_dropped(), stats.interface_dropped()),
             incomplete,
         )?;
-        survey
-            .finish_with_profile_and_source_labels(policy, profile, labels)
-            .map_err(Into::into)
+        Ok(survey)
     }
 
     #[cfg(not(feature = "live"))]
     {
-        let _ = (interface, limit, policy, profile, labels);
+        let _ = (interface, limit, survey);
         Err("live survey is optional; build with cargo build -p l2-cli --features live".into())
     }
 }

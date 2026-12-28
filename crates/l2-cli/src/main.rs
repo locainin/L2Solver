@@ -258,12 +258,8 @@ fn assess(
     destination: output::Destination,
 ) -> Result<RunOutcome, Box<dyn Error>> {
     // Compute the semantic result before presentation can encounter a closed pipe
-    let assessment = survey::assess(options)?;
-    let outcome = assessment
-        .outcome
-        .process_outcome(options.report.fail_on_findings);
-    survey::render(options, &assessment, output, destination)?;
-    Ok(outcome)
+    let outcome = survey::assess(options, output, destination)?;
+    Ok(outcome.process_outcome(options.report.fail_on_findings))
 }
 
 fn inspect_capture(path: &Path, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {

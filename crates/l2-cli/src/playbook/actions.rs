@@ -86,14 +86,7 @@ impl Job<'_> {
                 Profile::Full => AssessmentProfile::Full,
             },
         };
-        let assessment = survey::assess(&options)?;
-        survey::render(
-            &options,
-            &assessment,
-            writer,
-            crate::output::Destination::Staged,
-        )?;
-        Ok(assessment.outcome)
+        survey::assess(&options, writer, crate::output::Destination::Staged)
     }
 
     fn write(&self, writer: &mut impl Write) -> Result<AssessmentOutcome> {
