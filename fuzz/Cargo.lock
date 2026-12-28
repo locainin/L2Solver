@@ -869,6 +869,7 @@ dependencies = [
  "wifi-core",
  "wifi-discovery",
  "wifi-radiotap",
+ "zeroize",
 ]
 
 [[package]]

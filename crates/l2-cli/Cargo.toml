@@ -73,6 +73,7 @@ libc = "0.2"
 nix = { workspace = true, features = ["signal"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+zeroize.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "param"] }
 tikv-jemallocator = { optional = true, version = "=0.7.0", default-features = false }
 
