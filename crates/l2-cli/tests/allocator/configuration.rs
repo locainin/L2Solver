@@ -1,7 +1,7 @@
 use std::{env, process::Command};
 
 #[test]
-fn released_pages_have_no_allocator_decay_delay() -> Result<(), Box<dyn std::error::Error>> {
+fn small_pages_and_immediate_reclamation() -> Result<(), Box<dyn std::error::Error>> {
     // Listing tests initializes the linked allocator without starting another test run
     let output = Command::new(env::current_exe()?)
         .arg("--list")
@@ -11,7 +11,11 @@ fn released_pages_have_no_allocator_decay_delay() -> Result<(), Box<dyn std::err
         .output()?;
     assert!(output.status.success(), "allocator diagnostic child failed");
     let diagnostic = String::from_utf8(output.stderr)?;
-    for option in ["dirty_decay_ms", "muzzy_decay_ms"] {
+    for (option, expected) in [
+        ("dirty_decay_ms", "0"),
+        ("muzzy_decay_ms", "0"),
+        ("thp", "never"),
+    ] {
         let prefix = format!("-- Set conf value: {option}:");
         // Later settings override earlier defaults, so inspect the last accepted value
         let value = diagnostic
@@ -20,8 +24,8 @@ fn released_pages_have_no_allocator_decay_delay() -> Result<(), Box<dyn std::err
             .next_back();
         assert_eq!(
             value,
-            Some("0"),
-            "{option} must allow immediate reclamation of unused pages"
+            Some(expected),
+            "unexpected allocator setting for {option}"
         );
     }
     Ok(())

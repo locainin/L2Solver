@@ -1,4 +1,4 @@
-//! Release unused allocator pages between recovery Cases
+//! Keep small captures on regular pages and release unused pages between recovery Cases
 
 // Retaining freed arena pages would consume headroom after their Case leases have ended
 #[global_allocator]
