@@ -37,6 +37,8 @@ from benchmarks.cli_fixtures import KINDS, write_capture, write_pcapng
 from benchmarks.cli_reports import download
 
 ROOT = Path(__file__).resolve().parents[1]
+MANY_FRAMES = 65_537
+MANY_SOURCES = 16_384
 
 
 def measure(command, directory, expected=0, *, cwd=None):
@@ -240,6 +242,9 @@ def suite(
         if heap and kind != "malformed":
             sample.setdefault("heap", {})[kind] = heap(kind, command, records)
 
+    sample["many_sources"] = many_sources(
+        binary, directory, warmup, samples, check_binary
+    )
     sample["aggregate"] = aggregate(
         binary,
         directory,
@@ -254,6 +259,47 @@ def suite(
         if "daemon" in sample["features"]
         else {"skipped": "daemon feature absent"}
     )
+
+
+def many_sources(binary, directory, warmup, samples, check_binary):
+    # Exercise private file staging with the maximum complete forensic inventory
+    capture = directory / "many.pcap"
+    saved = directory / "many.json"
+    command = [binary, "assess", capture, "--format", "json", "--output", saved]
+    output_bytes = 0
+
+    def validate_saved():
+        nonlocal output_bytes
+        if check_binary:
+            check_binary()
+        output_bytes = saved.stat().st_size
+        if (directory / "stdout").stat().st_size or output_bytes > 32 * 1024**2:
+            raise ValueError("unexpected saved assessment output")
+        report = json.loads(saved.read_bytes())
+        validate_report(report, MANY_FRAMES, "many_sources")
+        if (
+            len(report["interfaces"][0]["macs"]) != MANY_SOURCES
+            or len(report["evidence_refs"]) != MANY_SOURCES
+        ):
+            raise ValueError("many_sources: missing source identities or references")
+        # The CLI only publishes to new paths
+        saved.unlink()
+
+    timing = measure_median(
+        command,
+        directory,
+        records=MANY_FRAMES,
+        warmup=warmup,
+        samples=samples,
+        after_run=validate_saved,
+    )
+    return {
+        **timing,
+        "records": MANY_FRAMES,
+        "sources": MANY_SOURCES,
+        "output_bytes": output_bytes,
+        "records_per_second": MANY_FRAMES / timing["wall_seconds"],
+    }
 
 
 def aggregate(
@@ -343,6 +389,7 @@ def run(args, directory):
     capture = directory / "fixture.pcap"
     write_capture(capture, args.records)
     if args.suite:
+        write_capture(directory / "many.pcap", MANY_FRAMES, sources=MANY_SOURCES)
         for kind in KINDS:
             write_pcapng(directory / f"{kind}.pcapng", args.records, kind)
     environment = {
@@ -439,7 +486,7 @@ def parse_args():
     parser.add_argument(
         "--suite",
         action="store_true",
-        help="also measure PCAPNG, aggregate and available local reports",
+        help="also measure PCAPNG, 16,384-source saved JSON, aggregate and local reports",
     )
     parser.add_argument(
         "--history", type=Path, help="append one JSON line per completed run"

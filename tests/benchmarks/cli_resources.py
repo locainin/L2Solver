@@ -188,6 +188,9 @@ def test_real_offline_suite(bench_binary):
     for kind in ("mixed", "malformed", "multi"):
         assert result[kind]["records_per_second"] > 0
     assert result["runtime"]["cpu_ns_per_frame"] > 0
+    assert result["many_sources"]["sources"] == 16_384
+    assert result["many_sources"]["output_bytes"] > 0
+    assert result["many_sources"]["cpu_ns_per_frame"] > 0
     assert result["aggregate"]["reports_per_second"] > 0
     assert result["aggregate"]["sensors"] == 16
     assert (
@@ -590,6 +593,22 @@ def test_cpu_per_frame_uses_paired_samples(tmp_path, monkeypatch):
     assert result["cpu_percent"] == 80
 
 
+def test_many_sources_preserve_frame_payloads(tmp_path):
+    path = tmp_path / "sources.pcap"
+    profile.write_capture(path, 7, sources=3)
+    data = path.read_bytes()
+    frames = [data[p.offset : p.offset + p.length] for p in iter_packets(data)]
+    sources = [frame[6:12] for frame in frames]
+    assert len(set(sources)) == 3
+    assert sources[:4] == sources[3:]
+    original = http_capture()
+    templates = [
+        original[p.offset : p.offset + p.length] for p in iter_packets(original)
+    ]
+    for i, frame in enumerate(frames):
+        assert frame[:6] + bytes(6) + frame[12:] == templates[i % 2]
+
+
 def test_measure_preserves_child_output_and_cpu(tmp_path):
     timing = profile.measure(
         [sys.executable, "-c", "print(sum(range(100000)))"], tmp_path
@@ -625,3 +644,42 @@ def test_replay_rejects_bad_first_sample(tmp_path, monkeypatch):
     args = SimpleNamespace(warmup=0, samples=2, records=1, suite=False)
     with pytest.raises(ValueError, match="quality"):
         profile.replay(binary, tmp_path, args, {}, "prebuilt")
+
+
+def test_complete_assessment_larger_than_json_budget(bench_binary, tmp_path):
+    # Reach the MAC inventory limit while keeping IP observations within budget
+    capture = tmp_path / "mixed.pcap"
+    fixture = http_capture()
+    packet = next(iter_packets(fixture))
+    ip = fixture[packet.offset : packet.offset + packet.length]
+    other = ip[:12] + bytes.fromhex("88b5") + bytes(46)
+    with capture.open("xb") as output:
+        output.write(fixture[:24])
+        for index in range(65_536):
+            frame = ip if index % 4 == 0 else other
+            output.write(struct.pack("<IIII", 1, index, len(frame), len(frame)))
+            output.write(
+                frame[:6] + b"\x02\x00" + index.to_bytes(4, "big") + frame[12:]
+            )
+
+    base = [bench_binary, "assess", capture]
+    subprocess.run(base, check=True, capture_output=True)
+    base.extend(["--format", "json"])
+    saved = tmp_path / "report.json"
+    for options in ([], ["--output", saved]):
+        result = subprocess.run([*base, *options], capture_output=True, check=False)
+        assert result.returncode == 1 and not result.stdout and not saved.exists()
+        assert b"--summary-only" in result.stderr
+
+    compact = subprocess.check_output([*base, "--summary-only"])
+    report = json.loads(compact)
+    assert report["analysis_complete"] is True
+    assert report["quality"]["frames"] == 65_536
+    assert report["forensics"]["ip_frames_parsed"] == 16_384
+    saved.write_bytes(compact)
+    validated = subprocess.check_output([bench_binary, "report-validate", saved])
+    assert json.loads(validated)["analysis_complete"] is True
+    conflict = subprocess.run(
+        [*base, "--output", saved], capture_output=True, check=False
+    )
+    assert conflict.returncode == 1 and saved.read_bytes() == compact
