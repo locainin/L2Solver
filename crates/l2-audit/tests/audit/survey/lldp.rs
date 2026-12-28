@@ -201,6 +201,14 @@ fn deduplicates_and_updates_identity() -> Result<(), Box<dyn std::error::Error>>
     let report = survey.finish(&Policy::default())?;
     let interface = report.interfaces.first().ok_or("interface")?;
     assert_eq!(interface.neighbors.len(), 3);
+    assert_eq!(
+        interface
+            .neighbors
+            .iter()
+            .map(|entry| entry.packet)
+            .collect::<Vec<_>>(),
+        [3, 5, 4]
+    );
     let updated = interface
         .neighbors
         .iter()

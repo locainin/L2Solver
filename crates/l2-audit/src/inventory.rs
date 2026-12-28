@@ -300,9 +300,7 @@ pub fn sort_interfaces(interfaces: &mut [InterfaceObservation]) {
         interface
             .vlans
             .sort_by(|left, right| left.tags.cmp(&right.tags));
-        interface.neighbors.sort_by(|left, right| {
-            (&left.chassis_id, &left.port_id).cmp(&(&right.chassis_id, &right.port_id))
-        });
+        // Neighbor insertion already maintains chassis and port order
         interface.identities.sort_by(|left, right| {
             (
                 left.protocol,
