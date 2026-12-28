@@ -249,6 +249,15 @@ impl ForensicTracker {
         changed
     }
 
+    pub(crate) const fn counters(&self) -> super::ForensicCounts {
+        super::ForensicCounts {
+            ip_frames_seen: self.ip_frames_seen,
+            ip_frames_parsed: self.ip_frames_parsed,
+            dns_candidates_seen: self.dns.candidates_seen,
+            dns_messages_parsed: self.dns.messages_parsed,
+        }
+    }
+
     #[must_use]
     pub fn finish(self) -> ForensicReport {
         // Sort hashed observation maps deterministically for stable report output

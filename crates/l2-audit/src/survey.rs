@@ -1,6 +1,9 @@
 //! A terminal survey cannot export partially updated inventory after a limit error
 
 mod limits;
+mod summary;
+
+pub use summary::SurveySummary;
 
 pub use limits::SurveyLimits;
 
@@ -18,7 +21,8 @@ use std::collections::BTreeMap;
 
 const MAX_INTERFACES: usize = 64;
 
-pub struct Survey {
+/// A summary collection can only be finished as a summary, never as a full evidence report
+pub struct Survey<const SUMMARY_ONLY: bool = false> {
     interfaces: BTreeMap<(u32, u32), InterfaceObservation>,
     evidence_refs: Vec<EvidenceRef>,
     evidence: Vec<PacketEvidence>,
@@ -49,6 +53,12 @@ impl Survey {
     #[must_use]
     pub fn with_limits(limits: SurveyLimits) -> Self {
         Self::start(limits)
+    }
+
+    /// Account for evidence limits without storing packet bytes or references
+    #[must_use]
+    pub fn summary_with_limits(limits: SurveyLimits) -> Survey<true> {
+        Survey::start(limits)
     }
 
     /// Evaluate explicit policy over the collected observations
@@ -124,7 +134,7 @@ struct Evaluated {
     evidence: Vec<PacketEvidence>,
 }
 
-impl Survey {
+impl<const SUMMARY_ONLY: bool> Survey<SUMMARY_ONLY> {
     fn start(limits: SurveyLimits) -> Self {
         Self {
             interfaces: BTreeMap::new(),
@@ -300,7 +310,9 @@ impl Survey {
     fn record_evidence(&mut self, sequence: u64, packet: &CapturedFrame) {
         if self.remaining_references != 0 {
             self.remaining_references -= 1;
-            self.evidence_refs.push(evidence_ref(sequence, packet));
+            if !SUMMARY_ONLY {
+                self.evidence_refs.push(evidence_ref(sequence, packet));
+            }
         } else {
             self.resource_limits.mark(ResourceLimit::EvidenceReferences);
         }
@@ -312,10 +324,12 @@ impl Survey {
         } else {
             self.remaining_bytes -= packet.captured_len();
             self.remaining_packets -= 1;
-            self.evidence.push(PacketEvidence {
-                sequence,
-                raw_bytes: packet.bytes().to_vec(),
-            });
+            if !SUMMARY_ONLY {
+                self.evidence.push(PacketEvidence {
+                    sequence,
+                    raw_bytes: packet.bytes().to_vec(),
+                });
+            }
         }
     }
 }
