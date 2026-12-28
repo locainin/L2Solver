@@ -119,7 +119,7 @@ def iter_packets(data):
 BATCH_RECORDS = 1024
 
 
-def write_capture(path, records):
+def write_capture(path, records, *, sources=None):
     # Repeat the two fixture frames with increasing microsecond timestamps
     fixture = http_capture()
     frames = [
@@ -135,7 +135,12 @@ def write_capture(path, records):
             for index in range(start, end):
                 seconds, micros = divmod(index, 1_000_000)
                 chunk.append(pack_ts(1 + seconds, micros))
-                chunk.append(frames[index % frame_count])
+                frame = frames[index % frame_count]
+                if sources is not None:
+                    # Two record lengths and the destination precede the source MAC
+                    mac = b"\x02\x00" + (index % sources).to_bytes(4, "big")
+                    frame = frame[:14] + mac + frame[20:]
+                chunk.append(frame)
             output.write(b"".join(chunk))
 
 
