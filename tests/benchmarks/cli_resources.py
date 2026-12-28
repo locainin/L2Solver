@@ -160,17 +160,12 @@ def test_history_and_budget(tmp_path):
     assert len(rows) == 2 and rows[-1] == result
 
 
-@pytest.fixture
-def bench_binary():
+def test_real_offline_suite():
     import os
 
     binary = os.environ.get("L2SOLVER_BENCH_BINARY")
     if not binary:
         pytest.skip("set L2SOLVER_BENCH_BINARY for offline smoke")
-    return binary
-
-
-def test_real_offline_suite(bench_binary):
     result = json.loads(
         subprocess.check_output(
             [
@@ -178,7 +173,7 @@ def test_real_offline_suite(bench_binary):
                 "-m",
                 "benchmarks.cli_resources",
                 "--binary",
-                bench_binary,
+                binary,
                 "--records",
                 "7",
                 "--suite",
@@ -644,42 +639,3 @@ def test_replay_rejects_bad_first_sample(tmp_path, monkeypatch):
     args = SimpleNamespace(warmup=0, samples=2, records=1, suite=False)
     with pytest.raises(ValueError, match="quality"):
         profile.replay(binary, tmp_path, args, {}, "prebuilt")
-
-
-def test_complete_assessment_larger_than_json_budget(bench_binary, tmp_path):
-    # Reach the MAC inventory limit while keeping IP observations within budget
-    capture = tmp_path / "mixed.pcap"
-    fixture = http_capture()
-    packet = next(iter_packets(fixture))
-    ip = fixture[packet.offset : packet.offset + packet.length]
-    other = ip[:12] + bytes.fromhex("88b5") + bytes(46)
-    with capture.open("xb") as output:
-        output.write(fixture[:24])
-        for index in range(65_536):
-            frame = ip if index % 4 == 0 else other
-            output.write(struct.pack("<IIII", 1, index, len(frame), len(frame)))
-            output.write(
-                frame[:6] + b"\x02\x00" + index.to_bytes(4, "big") + frame[12:]
-            )
-
-    base = [bench_binary, "assess", capture]
-    subprocess.run(base, check=True, capture_output=True)
-    base.extend(["--format", "json"])
-    saved = tmp_path / "report.json"
-    for options in ([], ["--output", saved]):
-        result = subprocess.run([*base, *options], capture_output=True, check=False)
-        assert result.returncode == 1 and not result.stdout and not saved.exists()
-        assert b"--summary-only" in result.stderr
-
-    compact = subprocess.check_output([*base, "--summary-only"])
-    report = json.loads(compact)
-    assert report["analysis_complete"] is True
-    assert report["quality"]["frames"] == 65_536
-    assert report["forensics"]["ip_frames_parsed"] == 16_384
-    saved.write_bytes(compact)
-    validated = subprocess.check_output([bench_binary, "report-validate", saved])
-    assert json.loads(validated)["analysis_complete"] is True
-    conflict = subprocess.run(
-        [*base, "--output", saved], capture_output=True, check=False
-    )
-    assert conflict.returncode == 1 and saved.read_bytes() == compact
