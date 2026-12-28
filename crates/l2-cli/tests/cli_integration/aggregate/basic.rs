@@ -259,3 +259,96 @@ fn validate_assessment_without_echoing_evidence() -> Result<()> {
     assert!(!invalid.status.success() && invalid.stdout.is_empty());
     Ok(())
 }
+
+#[test]
+fn summary_round_trips_without_packet_detail() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    let full = save(&paths, "a", "lldp.pcap", false)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_l2solver"));
+    command
+        .arg("assess")
+        .arg(paths.path("lldp.pcap"))
+        .args(["--format", "json", "--summary-only"]);
+    let output = command.output()?;
+    assert!(output.status.success(), "{output:?}");
+    let saved = command
+        .arg("--output")
+        .arg(paths.path("summary"))
+        .output()?;
+    assert!(
+        saved.status.success() && saved.stdout.is_empty(),
+        "{saved:?}"
+    );
+    assert_eq!(fs::read(paths.path("summary"))?, output.stdout);
+    let mut summary: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(summary.get("schema_version"), Some(&json!(9)));
+    assert_eq!(summary.get("report_kind"), Some(&json!("wired_summary")));
+    assert!(
+        summary
+            .get("omitted")
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty())
+    );
+    for key in [
+        "quality",
+        "analysis_complete",
+        "resource_limits",
+        "acquisition_quality",
+    ] {
+        assert_eq!(summary.get(key), full.get(key), "{key}");
+    }
+    for key in [
+        "/evidence",
+        "/interfaces/0/neighbors",
+        "/interfaces/0/macs",
+        "/findings/0/evidence_packets",
+        "/forensics/communications",
+        "/interfaces/0/protocols/0/packet",
+        "/policy",
+        "/evidence_refs",
+        "/coverage",
+    ] {
+        assert!(summary.pointer(key).is_none(), "{key}");
+    }
+    super::support::check_report(&paths, &summary, true)?;
+    let result = aggregate(&paths, &["left=a", "right=b"])?;
+    let combined: Value = serde_json::from_slice(&result.stdout)?;
+    for field in ["frames", "findings", "exposures", "protocol_frames"] {
+        let first = combined
+            .pointer(&format!("/sensors/0/{field}"))
+            .ok_or(field)?;
+        assert_eq!(
+            Some(first),
+            combined.pointer(&format!("/sensors/1/{field}"))
+        );
+    }
+    let omitted = summary.get_mut("omitted").ok_or("omitted")?.take();
+    super::support::check_report(&paths, &summary, false)?;
+    *summary.get_mut("omitted").ok_or("omitted")? = omitted;
+    *summary.get_mut("report_kind").ok_or("kind")? = json!("unknown");
+    super::support::check_report(&paths, &summary, false)?;
+    *summary.get_mut("schema_version").ok_or("schema")? = json!(8);
+    super::support::check_report(&paths, &summary, false)?;
+    Ok(())
+}
+
+#[test]
+fn summary_requires_json_without_display_options() -> Result<()> {
+    let paths = CapturePaths::new()?;
+    for args in [
+        &[][..],
+        &["--format", "html"],
+        &["--format", "json", "--evidence"],
+        &["--format", "json", "-v"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+            .arg("assess")
+            .arg(paths.path("lldp.pcap"))
+            .arg("--summary-only")
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(output.stdout, b"");
+    }
+    Ok(())
+}
