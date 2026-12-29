@@ -28,7 +28,7 @@ use artifacts::archive_member_ancestor_path;
 use artifacts::collect_case_artifacts;
 use l2_workbench::{
     evidence::Case,
-    job::{MemoryBudget, Phase},
+    job::{MemoryBudget, MemoryError, Phase},
     reconstruction::Limits,
     tshark::SourceIdentity,
 };
@@ -251,7 +251,15 @@ impl fmt::Display for CaptureAnalysisError {
             "could not analyze {}: {}",
             self.capture.display().to_string().escape_debug(),
             self.source.to_string().escape_debug()
-        )
+        )?;
+        if matches!(
+            crate::memory_error::find(self.source.as_ref()),
+            Some(MemoryError::Limit { .. } | MemoryError::Pressure { .. })
+        ) {
+            formatter
+                .write_str(". Retry with --jobs 1 or increase --memory-limit if capacity allows")?;
+        }
+        Ok(())
     }
 }
 

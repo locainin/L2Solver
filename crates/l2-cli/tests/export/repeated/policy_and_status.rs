@@ -168,12 +168,14 @@ fn matching_partial_extraction_returns_the_recorded_partial_status() -> Result<(
     )?;
     let first = extraction_command(root, &capture, &destination).output()?;
     assert_eq!(first.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&first.stdout).contains("source_collection"));
     let original_manifest = fs::read(destination.join("manifest.json"))?;
 
     let reused = extraction_command(root, &capture, &destination).output()?;
 
     assert_eq!(reused.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&reused.stdout).contains("Reused"));
+    assert!(String::from_utf8_lossy(&reused.stdout).contains("--refresh"));
     assert_eq!(
         fs::read(destination.join("manifest.json"))?,
         original_manifest

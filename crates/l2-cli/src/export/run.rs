@@ -3,7 +3,10 @@
 use super::{
     artifact_collection::{ArtifactCollection, ArtifactLimits},
     collection::collect_export,
-    coverage::{ExportCompletionInputs, discovery_coverage, export_completion, tshark_is_complete},
+    coverage::{
+        ExportCompletion, ExportCompletionInputs, discovery_coverage, export_completion,
+        tshark_is_complete,
+    },
     evidence,
     limitations::write_limitations,
     manifest::write_manifest,
@@ -70,7 +73,7 @@ pub fn run_with_job(
                 if reused.complete {
                     ""
                 } else {
-                    " (partial; summary.txt explains the limits)"
+                    " (partial, no new analysis performed). Use --refresh to retry. See summary.txt for details"
                 }
             )?;
         }
@@ -122,9 +125,9 @@ pub fn run_with_job(
     if let Ok((_, Some(retained))) = &result {
         crate::publication_transition::retained_notice(retained, options.recovery.progress);
     }
-    let ((count, complete), _) = cache.finish(result, job)?;
-    print_completion(output, options, &destination, count, complete)?;
-    Ok(complete)
+    let ((count, completion), _) = cache.finish(result, job)?;
+    print_completion(output, options, &destination, count, &completion)?;
+    Ok(completion.complete)
 }
 
 fn print_completion(
@@ -132,7 +135,7 @@ fn print_completion(
     options: &ExportOptions,
     destination: &Path,
     count: u64,
-    complete: bool,
+    completion: &ExportCompletion,
 ) -> io::Result<()> {
     if options.recovery.quiet {
         return Ok(());
@@ -143,11 +146,24 @@ fn print_completion(
         if count == 1 { "artifact" } else { "artifacts" },
         destination.display().to_string().escape_debug()
     )?;
-    if !complete {
+    if !completion.complete {
+        let components = completion
+            .incomplete_components
+            .iter()
+            .map(|entry| entry.component)
+            .collect::<Vec<_>>()
+            .join(", ");
         writeln!(
             output,
-            "The export is partial; summary.txt explains what could not be completed"
+            "Partial export (exit 3). Incomplete work includes {components}. See summary.txt for details."
         )?;
+        if let Some(memory) = completion
+            .incomplete_components
+            .iter()
+            .find(|entry| entry.component == "recovery_memory")
+        {
+            writeln!(output, "{}", memory.reason)?;
+        }
     }
     Ok(())
 }
@@ -158,7 +174,7 @@ fn build_export(
     limits: ArtifactLimits,
     context: &RecoveryContext<'_>,
     publication_sample: Option<&Cell<RecoveryPublicationSample>>,
-) -> Result<(u64, bool), Box<dyn Error>> {
+) -> Result<(u64, ExportCompletion), Box<dyn Error>> {
     let collected = collect_export(staging, options, limits, context)?;
     let artifact_coverage = collected.artifacts.coverage();
     let evidence_coverage = collected.evidence.coverage();
@@ -189,7 +205,6 @@ fn build_export(
         collected.recovery.is_complete(),
         tshark_complete,
     );
-    let complete = completion.complete;
     let artifact_count = artifact_coverage.unique_artifacts_retained;
     if let Some(job) = context.job {
         job.check_cancelled()?;
@@ -213,7 +228,7 @@ fn build_export(
     if let Some(job) = context.job {
         job.finish(Phase::Reports, PhaseOutcome::Completed)?;
     }
-    Ok((artifact_count, complete))
+    Ok((artifact_count, completion))
 }
 
 #[expect(
@@ -223,7 +238,7 @@ fn build_export(
 fn finalize_staged_reports(
     staging: &Path,
     options: &ExportOptions,
-    completion: &super::coverage::ExportCompletion,
+    completion: &ExportCompletion,
     discovery: &super::coverage::DiscoveryCoverage,
     mut collected: super::collection::CollectedExport,
     has_limitations: bool,
@@ -349,7 +364,7 @@ fn run_standard_input(
         },
     );
     crate::publication_transition::record_result(job, &publication, publication_sample.get());
-    let (count, complete) = match publication {
+    let (count, completion) = match publication {
         Ok(result) => result,
         Err(error) => {
             if publication_started.get() {
@@ -359,8 +374,8 @@ fn run_standard_input(
         }
     };
     job.finish(Phase::Publication, PhaseOutcome::Completed)?;
-    print_completion(output, options, destination, count, complete)?;
-    Ok(complete)
+    print_completion(output, options, destination, count, &completion)?;
+    Ok(completion.complete)
 }
 
 fn destination(options: &ExportOptions) -> Result<PathBuf, Box<dyn Error>> {

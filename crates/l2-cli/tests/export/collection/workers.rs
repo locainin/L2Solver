@@ -61,6 +61,8 @@ fn collection_memory_failure_preserves_and_escapes_capture_context() -> TestResu
         Some(MemoryError::Limit { .. })
     ));
     assert!(err.to_string().contains(&cap.display().to_string()));
+    assert!(err.to_string().contains("--jobs 1"));
+    assert!(err.to_string().contains("--memory-limit"));
     assert_eq!(budget.snapshot()?.used_bytes, 0);
     #[cfg(unix)]
     {
