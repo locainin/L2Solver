@@ -10,7 +10,7 @@ mod canonical_move_tests;
 #[cfg(test)]
 pub(super) use canonical::AdmittedArtifactProvenance;
 pub(super) use canonical::{ArtifactPublication, artifact_provenance};
-pub(super) use ranges::{ArtifactSelection, selected_artifact_source_ranges};
+pub(super) use ranges::{ArtifactSelection, carved_source_ranges, selected_artifact_source_ranges};
 
 #[cfg(test)]
 use super::COHORT_ARTIFACT_LOOKUP_BUILDS;

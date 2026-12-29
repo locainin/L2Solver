@@ -10,10 +10,9 @@ use l2_workbench::{
 };
 use std::{collections::HashSet, error::Error};
 
-struct ValidatedArtifactInput<'a> {
-    validation_node: &'a Node,
+struct ArtifactInput<'a> {
+    same_blob: bool,
     input_node: &'a Node,
-    input_blob_id: &'a str,
     input_blob: &'a Blob,
     offset: usize,
     length: usize,
@@ -74,16 +73,51 @@ fn selected_source_ranges(
     if selected_blob.bytes.as_slice() != validated_bytes {
         return Ok(Vec::new());
     }
-    let Some(receipt_node) = index.mapping_receipt(input.input_node.id) else {
-        return exact_direct_input_ranges(&input, memory);
+    project_ranges(&input, index, budget, memory)
+}
+
+/// Project an in-place slice from a reconstructed node using the same receipts as validated files
+pub(in crate::export) fn carved_source_ranges(
+    node: &Node,
+    blob: &Blob,
+    range: std::ops::Range<usize>,
+    index: &CaseArtifactIndex<'_>,
+    budget: Option<&MemoryBudget>,
+) -> Result<SelectedSourceRanges, Box<dyn Error>> {
+    let mut memory = budget
+        .map(|budget| budget.try_reserve(MemoryClass::Publication, 0))
+        .transpose()?;
+    let input = ArtifactInput {
+        input_node: node,
+        input_blob: blob,
+        same_blob: true,
+        offset: range.start,
+        length: range.len(),
+        end: range.end,
     };
-    source_ranges_from_mapping_receipt(receipt_node, &input, index, budget, memory)
+    let ranges = project_ranges(&input, index, budget, &mut memory)?;
+    Ok(SelectedSourceRanges {
+        ranges,
+        _memory: memory,
+    })
+}
+
+fn project_ranges(
+    input: &ArtifactInput<'_>,
+    index: &CaseArtifactIndex<'_>,
+    budget: Option<&MemoryBudget>,
+    memory: &mut Option<MemoryLease>,
+) -> Result<Vec<SourceRange>, Box<dyn Error>> {
+    let Some(receipt_node) = index.mapping_receipt(input.input_node.id) else {
+        return exact_direct_input_ranges(input, memory);
+    };
+    source_ranges_from_mapping_receipt(receipt_node, input, index, budget, memory)
 }
 
 fn validated_artifact_input<'a>(
     selected_origin: &workbench::artifact_export::ArtifactProvenance,
     index: &'a CaseArtifactIndex<'a>,
-) -> Result<Option<ValidatedArtifactInput<'a>>, Box<dyn Error>> {
+) -> Result<Option<ArtifactInput<'a>>, Box<dyn Error>> {
     let Some(validation_node_id) = selected_origin.validation_evidence_node() else {
         return Ok(None);
     };
@@ -132,10 +166,9 @@ fn validated_artifact_input<'a>(
     if end > input_blob.bytes.len() {
         return Err("artifact object range exceeds its validation input".into());
     }
-    Ok(Some(ValidatedArtifactInput {
-        validation_node,
+    Ok(Some(ArtifactInput {
+        same_blob: validation_node.blob.as_deref() == Some(input_blob_id),
         input_node,
-        input_blob_id,
         input_blob,
         offset,
         length,
@@ -145,7 +178,7 @@ fn validated_artifact_input<'a>(
 
 fn source_ranges_from_mapping_receipt(
     receipt_node: &Node,
-    input: &ValidatedArtifactInput<'_>,
+    input: &ArtifactInput<'_>,
     index: &CaseArtifactIndex<'_>,
     budget: Option<&MemoryBudget>,
     memory: &mut Option<MemoryLease>,
@@ -216,7 +249,7 @@ fn decode_mapping_receipt(
 
 fn validate_mapping_receipt(
     mappings: &[ByteMapping],
-    input: &ValidatedArtifactInput<'_>,
+    input: &ArtifactInput<'_>,
 ) -> Result<(), Box<dyn Error>> {
     const fn range_key(range: &SourceRange) -> (&str, Option<u64>, u64, u64) {
         (
@@ -243,16 +276,13 @@ fn validate_mapping_receipt(
 }
 
 fn exact_direct_input_ranges(
-    input: &ValidatedArtifactInput<'_>,
+    input: &ArtifactInput<'_>,
     memory: &mut Option<MemoryLease>,
 ) -> Result<Vec<SourceRange>, Box<dyn Error>> {
     if input.length == 0 {
         return Ok(Vec::new());
     }
-    if input.validation_node.blob.as_deref() == Some(input.input_blob_id)
-        && input.offset == 0
-        && input.end == input.input_blob.bytes.len()
-    {
+    if input.same_blob && input.offset == 0 && input.end == input.input_blob.bytes.len() {
         let mut ranges = Vec::new();
         crate::retained_memory::grow_vec_exact_optional(
             &mut ranges,

@@ -6,6 +6,8 @@ mod coverage;
 mod evidence;
 mod limitations;
 mod manifest;
+mod media;
+mod pdf;
 mod processing;
 mod provenance;
 mod recovery_cache;

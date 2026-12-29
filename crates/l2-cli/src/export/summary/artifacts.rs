@@ -161,11 +161,19 @@ pub(super) fn write_artifact_contents(
     if collection.coverage().native_http_body_references_retained == 0 {
         writeln!(output, "\nNo complete HTTP bodies were recovered")?;
     }
-    // Only build the node->filename map when recovered artifacts exist to reference parent archives
+    // A carved document may share the archive's input node. Only the validated
+    // archive itself can supply the parent filename for its members
     let mut artifact_files_by_node = HashMap::<String, HashMap<u64, String>>::new();
     if collection.coverage().recovered_artifact_references_retained != 0 {
         collection.visit_artifact_origins(|file_name, _, provenance| {
-            if let (Some(case_id), Some(node)) = (&provenance.case_id, &provenance.node) {
+            if let (Some(case_id), Some(node)) = (&provenance.case_id, &provenance.node)
+                && provenance
+                    .selection
+                    .as_ref()
+                    .and_then(|selection| selection.get("validated_as"))
+                    .and_then(Value::as_str)
+                    == Some("zip_structure")
+            {
                 artifact_files_by_node
                     .entry(case_id.clone())
                     .or_default()

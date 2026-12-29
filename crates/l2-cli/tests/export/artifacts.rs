@@ -2,7 +2,7 @@ use super::support::*;
 use serde_json::Value;
 use std::{
     fs,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Write},
     path::Path,
 };
 
@@ -137,6 +137,238 @@ fn exports_archive_and_nested_archives_with_parent_context() -> TestResult {
     for p in parents {
         assert!(run.dest.join(p).is_file());
     }
+    Ok(())
+}
+
+// A one-page document with a classic cross-reference table and byte offsets from the header
+const PDF: &[u8] = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>\nendobj\n\
+xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n203\n%%EOF\n";
+
+#[test]
+fn extracts_pdf_from_split_tcp_and_rejects_invalid_offsets() -> TestResult {
+    let first = b"framing%PD";
+    let mut tail = PDF.get(3..).ok_or("header")?.to_vec();
+    tail.extend_from_slice(b"suffix");
+    let capture = |tail: &[u8]| {
+        capture_from_frames(&[
+            tcp_frame_on_connection(41_000, 8901, false, 99, 0, 2, b"")?,
+            tcp_frame_on_connection(41_000, 8901, false, 100, 0, 24, first)?,
+            tcp_frame_on_connection(
+                41_000,
+                8901,
+                false,
+                100 + u32::try_from(first.len())?,
+                0,
+                25,
+                tail,
+            )?,
+        ])
+    };
+    let run = Run::missing_tshark("split.pcap", &capture(&tail)?, &["--profile", "fast"])?;
+    let file = run.single_artifact()?;
+    assert_eq!(file.extension().and_then(|ext| ext.to_str()), Some("pdf"));
+    assert_eq!(fs::read(file)?, PDF);
+    let manifest = run.manifest()?;
+    let ranges = manifest
+        .pointer("/artifacts/0/provenance/0/selection/source_ranges")
+        .and_then(Value::as_array)
+        .ok_or("missing PDF packet ranges")?;
+    let lengths: Vec<_> = ranges
+        .iter()
+        .filter_map(|range| range.get("length")?.as_u64())
+        .collect();
+    assert_eq!(lengths, [3, u64::try_from(PDF.len() - 3)?]);
+    let bad = String::from_utf8(tail)?.replace("203\n%%EOF", "204\n%%EOF");
+    let rejected = Run::missing_tshark(
+        "bad.pcap",
+        &capture(bad.as_bytes())?,
+        &["--profile", "fast"],
+    )?;
+    assert_eq!(rejected.artifacts()?, Vec::<std::path::PathBuf>::new());
+    Ok(())
+}
+
+#[test]
+fn names_pdf_http_body() -> TestResult {
+    let run = Run::missing_tshark(
+        "http.pcap",
+        &capture_with_http_body(PDF)?,
+        &["--profile", "fast"],
+    )?;
+    let file = run.single_artifact()?;
+    assert_eq!(file.extension().and_then(|ext| ext.to_str()), Some("pdf"));
+    assert_eq!(fs::read(file)?, PDF);
+    Ok(())
+}
+
+pub(super) fn deflated_archive(path: &str, member: &[u8]) -> TestResult<Vec<u8>> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file(
+        path,
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated),
+    )?;
+    writer.write_all(member)?;
+    Ok(writer.finish()?.into_inner())
+}
+
+#[test]
+fn recovers_late_archive_with_limited_worker_memory() -> TestResult {
+    let path = "docs/untitled";
+    let archive = deflated_archive(path, PDF)?;
+    let mut flows: Vec<_> = (40_000..40_008).map(|port| (port, BODY)).collect();
+    flows.push((40_008, archive.as_slice()));
+    let run = Run::missing_tshark(
+        "later.pcap",
+        &capture_with_http_flows(&flows)?,
+        &["--jobs", "12", "--memory-limit", "256MiB", "--no-cache"],
+    )?;
+    assert!(
+        matches!(run.output.status.code(), Some(0 | 3)),
+        "{}",
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    let manifest = run.manifest()?;
+    assert_manifest_u64s(
+        &manifest,
+        &[
+            (
+                "/full_source_coverage/analysis/flows",
+                u64::try_from(flows.len())?,
+            ),
+            ("/full_source_coverage/analysis/omitted_flow_records", 0),
+            ("/l2solver_result/job/memory_admission/rejected", 0),
+        ],
+    )?;
+    let peak = manifest_u64(
+        &manifest,
+        "/l2solver_result/job/memory_admission/working_sets/peak_active_cases",
+    )?;
+    // Two workers can start within one quarter of this budget, even on a many-core host
+    assert!((1..=2).contains(&peak), "peak concurrent Cases: {peak}");
+    archive_member_provenance(&manifest, path)?;
+    let files = run.artifacts()?;
+    for (extension, expected) in [("zip", archive.as_slice()), ("pdf", PDF)] {
+        assert!(
+            files
+                .iter()
+                .any(|file| file.extension().is_some_and(|ext| ext == extension)
+                    && fs::read(file).is_ok_and(|bytes| bytes == expected)),
+            "missing {extension} in {files:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_document_and_archive_share_a_node_but_have_distinct_files() -> TestResult {
+    let archive = stored_archive(&[("sample.pdf", PDF)])?;
+    let capture = capture_from_frames(&[
+        tcp_frame_on_connection(40_002, 9050, false, 10, 0, 2, b"")?,
+        tcp_frame_on_connection(40_002, 9050, false, 11, 0, 25, &archive)?,
+    ])?;
+    let run = Run::missing_tshark("stored.pcap", &capture, &["--profile", "fast"])?;
+    let summary = run.summary()?;
+    let member = artifact_summary_block(&summary, "sample.pdf")?;
+    let parent = member
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Parent archive artifact: "))
+        .and_then(|value| value.split_whitespace().next())
+        .ok_or("missing archive parent")?;
+    assert_eq!(fs::read(run.dest.join(parent))?, archive);
+    Ok(())
+}
+
+#[test]
+fn carves_pdf_inside_deflated_member_with_member_relative_offsets() -> TestResult {
+    let path = "example.dat";
+    let member = [b"prefix", PDF, b"tail"].concat();
+    let archive = deflated_archive(path, &member)?;
+    let run = Run::missing_tshark(
+        "member.pcap",
+        &capture_with_http_body(&archive)?,
+        &["--profile", "fast"],
+    )?;
+    let manifest = run.manifest()?;
+    archive_member_provenance(&manifest, path)?;
+    let pdf = run
+        .artifacts()?
+        .into_iter()
+        .find(|f| f.extension().is_some_and(|ext| ext == "pdf"))
+        .ok_or("missing carved PDF")?;
+    assert_eq!(fs::read(&pdf)?, PDF);
+    let document = manifest
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .ok_or("artifacts")?
+        .iter()
+        .find(|a| a.get("file").and_then(Value::as_str) == pdf.file_name().and_then(|s| s.to_str()))
+        .ok_or("PDF entry")?;
+    let selection = document
+        .pointer("/provenance/0/selection")
+        .ok_or("missing PDF selection")?;
+    assert_eq!(
+        selection.get("archive_path").and_then(Value::as_str),
+        Some(path)
+    );
+    assert_manifest_u64s(
+        selection,
+        &[
+            ("/object_range/offset", 6),
+            ("/object_range/length", u64::try_from(PDF.len())?),
+        ],
+    )?;
+    assert!(
+        selection
+            .get("source_ranges")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+    Ok(())
+}
+
+#[test]
+fn extracts_deflated_member_across_reordered_tcp_segments() -> TestResult {
+    let member = PDF;
+    let path = "docs/example.pdf";
+    let archive = deflated_archive(path, member)?;
+
+    // Framing on both sides forces carving. No packet contains a complete local header signature
+    let prefix = b"frame:";
+    let stream = [prefix.as_slice(), &archive, b":end"].concat();
+    let split = prefix.len() + 2;
+    let (first, rest) = stream.split_at_checked(split).ok_or("missing ZIP header")?;
+    let frame = |seq, flags, payload: &[u8]| {
+        tcp_frame_on_connection(40_001, 9_001, false, seq, 0, flags, payload)
+    };
+    let extract = |tail_seq| -> TestResult<Run> {
+        let capture = capture_from_frames(&[
+            frame(100, 0x02, b"")?,
+            frame(tail_seq, 0x18, rest)?,
+            frame(101, 0x18, first)?,
+        ])?;
+        let run = Run::missing_tshark("stream.pcap", &capture, &["--profile", "fast"])?;
+        assert!(matches!(run.output.status.code(), Some(0 | 3)));
+        Ok(run)
+    };
+    let tail_seq = 101 + u32::try_from(split)?;
+    let run = extract(tail_seq)?;
+    let objects = run
+        .artifacts()?
+        .iter()
+        .map(fs::read)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(objects.contains(&archive));
+    assert!(objects.iter().any(|bytes| bytes == member));
+    archive_member_provenance(&run.manifest()?, path)?;
+
+    // Identical captured payloads separated by a sequence gap must stay disjoint
+    let incomplete = extract(tail_seq + 1)?;
+    assert_eq!(incomplete.artifacts()?, Vec::<std::path::PathBuf>::new());
     Ok(())
 }
 
