@@ -6,9 +6,9 @@ use super::{
     RecoveryTask,
 };
 use l2_workbench::{
-    evidence::{EvidenceError, EvidenceStatus},
+    evidence::{EvidenceError, EvidenceStatus, MAX_NODES},
     protocol::FramingKind,
-    recovery::RecoveryResult,
+    recovery::{RecoveryResource, RecoveryResult},
 };
 use std::error::Error;
 
@@ -82,6 +82,19 @@ impl Executor<'_> {
         }
         let materialization_work = self.node_bytes(input_node)?.len();
         if !self.charge_work(candidate_id, &task, origins, materialization_work)? {
+            return Ok(None);
+        }
+        // A failed transaction would discard the whole partition. Reject impossible
+        // batches before allocating thousands of transient nodes and report the real demand
+        let used = self.case.nodes().len();
+        if prepared.required_nodes > MAX_NODES.saturating_sub(used) {
+            self.finish_resource_exhausted(
+                candidate_id,
+                task,
+                origins,
+                RecoveryResource::EvidenceNodes,
+                (MAX_NODES, used, prepared.required_nodes),
+            )?;
             return Ok(None);
         }
         Ok(Some(prepared))

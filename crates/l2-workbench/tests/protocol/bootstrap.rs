@@ -437,3 +437,108 @@ fn holdout_split_policies_and_insufficient_run_errors() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn adaptive_framing_covers_reconstructed_runs() -> TestResult {
+    let bytes = vec![0; l2_workbench::tcp_range::MAX_RETAINED_BYTES];
+    let sample = ByteRunSample {
+        sample: 1,
+        context: None,
+        bytes: &bytes,
+    };
+    let rule = FramingKind::Delimiter { byte: 1 };
+    let report = protocol::extract_boundaries(&sample, std::slice::from_ref(&rule))?;
+    assert_eq!(
+        report
+            .candidates
+            .first()
+            .ok_or("missing boundary")?
+            .trailing,
+        Some(ByteRange {
+            start: 0,
+            end: bytes.len()
+        })
+    );
+    let smaller = ProtocolLimits {
+        max_run_bytes: bytes.len() - 1,
+        ..ProtocolLimits::default()
+    };
+    assert!(protocol::extract_boundaries_with_limits(&sample, &[rule], smaller).is_err());
+    Ok(())
+}
+
+#[test]
+fn adaptive_bootstrap_preserves_overflow_boundaries() -> TestResult {
+    let mut bytes = vec![b'|'; 256];
+    bytes.extend([b'x'; 128]);
+    bytes.extend_from_slice(b"||tail");
+    let runs = [ByteRunSample {
+        sample: 1,
+        context: None,
+        bytes: &bytes,
+    }];
+    let report = protocol::bootstrap_framing_with_limits(&runs, ProtocolLimits::default())?;
+    let candidate = find_candidate(
+        report.discovery.first().ok_or("missing discovery run")?,
+        &FramingKind::Delimiter { byte: b'|' },
+    )?;
+    assert_eq!(candidate.frames.len(), 256);
+    assert_eq!(candidate.frame_count, 258);
+    assert_eq!(candidate.omitted_frames, 0);
+    assert_eq!(candidate.additional_lengths_uleb128_hex, "810101");
+    assert_eq!(
+        candidate.trailing,
+        Some(ByteRange {
+            start: 386,
+            end: 390
+        })
+    );
+    assert!(report.report_details_complete);
+    Ok(())
+}
+
+#[test]
+fn compact_ranges_never_split_a_length_or_hide_a_gap() -> TestResult {
+    // Leave three bytes after the first preview, one short of a two-byte hex varint
+    let mut bytes = vec![0; 131];
+    bytes.extend([1; 128]);
+    bytes.push(0);
+    let runs = [ByteRunSample {
+        sample: 1,
+        context: None,
+        bytes: &bytes,
+    }];
+    let limits = ProtocolLimits {
+        max_candidates: 1,
+        max_retained_frames: 131,
+        max_report_bytes: size_of::<FramingKind>()
+            + size_of::<BoundaryCandidate>()
+            + 131 * size_of::<ByteRange>()
+            + 3,
+        ..ProtocolLimits::default()
+    };
+    let report = protocol::bootstrap_framing_with_limits(&runs, limits)?;
+    let run = report.discovery.first().ok_or("missing discovery run")?;
+    let candidate = find_candidate(run, &FramingKind::Delimiter { byte: 0 })?;
+    assert_eq!(candidate.additional_lengths_uleb128_hex, "");
+    assert_eq!(candidate.omitted_frames, 1);
+    assert!(!report.report_details_complete);
+    Ok(())
+}
+
+#[test]
+fn fixed_size_continuations_use_the_rule_and_count() -> TestResult {
+    let runs = [unscoped_run(1, b"aabbccdd")];
+    let limits = ProtocolLimits {
+        max_retained_frames: 1,
+        ..ProtocolLimits::default()
+    };
+    let report = protocol::bootstrap_framing_with_limits(&runs, limits)?;
+    let run = report.discovery.first().ok_or("missing discovery run")?;
+    let candidate = find_candidate(run, &FramingKind::FixedSize { bytes: 2 })?;
+    assert_eq!(candidate.frames, [ByteRange { start: 0, end: 2 }]);
+    assert_eq!(candidate.additional_fixed_frames, Some(3));
+    assert_eq!(candidate.additional_lengths_uleb128_hex, "");
+    assert_eq!(candidate.omitted_frames, 0);
+    Ok(())
+}

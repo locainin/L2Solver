@@ -16,8 +16,9 @@ pub(super) fn work_bound(inputs: &[FramingInput], limits: ProtocolLimits) -> Opt
     let candidates = limits.max_candidates;
     // Candidate extraction and full-run materialization each scan per retained rule
     // Alias confirmation scans equal SHA-256 partition groups against one representative
+    // Compact previews may rewalk a variable-width suffix once
     let scan_factor = candidates
-        .checked_mul(3)?
+        .checked_mul(4)?
         .checked_add(count)?
         .checked_add(1)?;
     let byte_work = total_bytes.checked_mul(scan_factor)?;

@@ -2,6 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 mod aliases;
+mod compact;
 mod next;
 use super::{
     BoundaryAliasGroup, BoundaryCandidate, BoundaryExtractionReport, BoundaryStatus, ByteRange,
@@ -327,6 +328,11 @@ fn extract_candidates(
     }
 
     let (aliases, omitted_alias_candidates) = retain_alias_groups(aliases, &mut budget)?;
+    // Bootstrap retains a full execution plan. Use only leftover space after the
+    // explicit previews and aliases, preserving standalone extraction limits
+    if statuses.is_some() {
+        compact::retain_continuations(bytes, &mut candidates, &mut budget)?;
+    }
     Ok(CandidateDetails {
         candidates,
         aliases,
@@ -355,6 +361,8 @@ fn extract_one(
     let mut result = BoundaryCandidate {
         kind: kind.clone(),
         frames: Vec::new(),
+        additional_lengths_uleb128_hex: String::new(),
+        additional_fixed_frames: None,
         frame_count: 0,
         omitted_frames: 0,
         trailing: None,

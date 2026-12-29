@@ -63,6 +63,7 @@ pub(in crate::workbench) struct PreparedFraming {
     basis: FramingSelectionBasis,
     verified_report_blob: Option<String>,
     output_bytes: usize,
+    pub(in crate::workbench) required_nodes: usize,
 }
 
 impl PreparedFraming {
@@ -134,7 +135,12 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
     let verified_report_blob = validate_selection_basis(case, basis)?;
     let selection = select_input(case, input_node)?;
     let mut output_bytes = 0_usize;
+    // One receipt plus one node per complete frame or trailing range
+    let mut required_nodes = 1_usize;
     for boundary in protocol::frame_boundaries(&selection.input_bytes, rule) {
+        required_nodes = required_nodes
+            .checked_add(1)
+            .ok_or("frame count overflowed")?;
         let range = match boundary {
             FrameBoundary::Frame(range) | FrameBoundary::Tail { range, .. } => range,
         };
@@ -153,6 +159,7 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
         basis,
         verified_report_blob,
         output_bytes,
+        required_nodes,
     })
 }
 

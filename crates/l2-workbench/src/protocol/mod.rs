@@ -103,7 +103,7 @@ pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Default aggregate message bytes used by framing and correlation
 pub const MAX_PROTOCOL_BYTES: usize = 8 * 1024 * 1024;
 /// Default operational scan budget for one reconstructed TCP run, not a wire limit
-pub const MAX_PROTOCOL_RUN_BYTES: usize = 1024 * 1024;
+pub const MAX_PROTOCOL_RUN_BYTES: usize = crate::tcp_range::MAX_RETAINED_BYTES;
 /// Default maximum candidates derived from discovery messages
 pub const MAX_FRAMING_CANDIDATES: usize = 1_024;
 /// Default number of boundary examples retained for each candidate hypothesis

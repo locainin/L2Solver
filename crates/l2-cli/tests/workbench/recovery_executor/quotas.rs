@@ -220,6 +220,8 @@ fn framing_edge_and_node_quotas_record_typed_omissions_with_rollback() -> Result
             fill_edges_to_quota(&mut case, inp, MAX_EDGES - 6)?;
             (RecoveryResource::EvidenceEdges, MAX_EDGES, MAX_EDGES - 6)
         };
+        // The preflight counts both frames and the receipt. Edges are charged individually
+        let expected_request = if fill_nodes { 3 } else { 1 };
         let rule = FramingKind::FixedSize { bytes: 2 };
         let mut coord = RecoveryCoordinator::new(pol.resources);
         let cid =
@@ -243,11 +245,11 @@ fn framing_edge_and_node_quotas_record_typed_omissions_with_rollback() -> Result
                     resource: res,
                     limit: lim,
                     used: expected_used,
-                    requested: 1
+                    requested: expected_request
                 },
             })
         );
-        assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }), input_node_ids, resource, limit, used, requested: 1 } if input_node_ids == &[inp] && *resource == res && *limit == lim && *used == expected_used)));
+        assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::MaterializeFraming(FramingKind::FixedSize { bytes: 2 }), input_node_ids, resource, limit, used, requested } if *requested == expected_request && input_node_ids == &[inp] && *resource == res && *limit == lim && *used == expected_used)));
     }
     Ok(())
 }

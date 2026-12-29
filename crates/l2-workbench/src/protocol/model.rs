@@ -429,6 +429,13 @@ pub struct BoundaryCandidate {
     pub kind: FramingKind,
     /// First bounded frame ranges in the supplied run
     pub frames: Vec<ByteRange>,
+    /// Bootstrap frame lengths following the explicit ranges, in unsigned LEB128 hex
+    /// Start each range at the previous end, or zero when there are no explicit ranges
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub additional_lengths_uleb128_hex: String,
+    /// Further fixed-size frames, each exactly the width specified in the rule
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_fixed_frames: Option<usize>,
     /// Total number of complete candidate frames
     pub frame_count: usize,
     /// Frames omitted after the configured report bound

@@ -142,7 +142,7 @@ fn report_quota_exhaustion_rolls_back_and_omits_only_report_details() -> TestRes
 }
 
 #[test]
-fn framing_discovery_excludes_ambiguous_and_preview_limited_runs() -> TestResult {
+fn framing_discovery_excludes_ambiguous_runs() -> TestResult {
     let mut case = Case::new();
     let src = capture(&mut case, "ambig")?;
     let seq_r = add_tcp_run_state(
@@ -174,27 +174,37 @@ fn framing_discovery_excludes_ambiguous_and_preview_limited_runs() -> TestResult
         &[("invalid_context", 1), ("generation_ambiguous", 1)],
     );
 
+    Ok(())
+}
+
+#[test]
+fn framing_discovery_retains_dense_ranges_in_the_exported_report() -> TestResult {
     let mut case = Case::new();
-    let src = capture(&mut case, "partial")?;
+    let src = capture(&mut case, "dense")?;
     let run = add_tcp_run(&mut case, &src, "scope-a", 1, 0, 0, &vec![b'x'; 8_192])?;
     let out = run_framing(&mut case)?;
-    assert!(!out.complete);
-    assert!(out.omissions.iter().any(|o| matches!(
-        o,
-        RecoveryOmission::FramingDiscoveryAnalysis {
-            source_id, search_exhaustive_within_plan: true,
-            report_details_complete: false, detail_incomplete_runs: 1, ..
-        } if source_id == &src
-    )));
+    assert!(
+        !out.omissions
+            .iter()
+            .any(|o| matches!(o, RecoveryOmission::FramingDiscoveryAnalysis { .. }))
+    );
     let rep = discovery_report_for(&out, &case, &[run])?;
     let bs = field!(&rep, "bootstrap");
-    assert_eq!(
-        (
-            field!(bs, "search_exhaustive_within_plan"),
-            field!(bs, "report_details_complete")
-        ),
-        (&json!(true), &json!(false))
-    );
+    assert_eq!(field!(bs, "search_exhaustive_within_plan"), &json!(true));
+    assert_eq!(field!(bs, "report_details_complete"), &json!(true));
+    let candidates = bs
+        .pointer("/discovery/0/boundaries/candidates")
+        .and_then(Value::as_array)
+        .ok_or("missing discovery candidates")?;
+    let lengths = candidates
+        .iter()
+        .find_map(|candidate| {
+            candidate
+                .get("additional_lengths_uleb128_hex")
+                .and_then(Value::as_str)
+        })
+        .ok_or("missing compact ranges")?;
+    assert_eq!(lengths, "01".repeat(8192 - 256));
     Ok(())
 }
 
@@ -417,5 +427,32 @@ fn default_recovery_uses_typed_framing_survivors_when_report_details_are_compact
                 .iter()
                 .any(|e| e.from == receipt.id && e.to == n.id && e.relation == "materialized")
     }));
+    Ok(())
+}
+
+#[test]
+fn dense_framing_accounts_for_all_required_nodes_before_commit() -> TestResult {
+    let mut case = Case::new();
+    let source = capture_with_size(&mut case, "dense", 2_000_000)?;
+    let run = add_tcp_run(&mut case, &source, "scope-a", 1, 0, 0, &vec![1; MAX_NODES])?;
+    let plan = RecoveryPlan {
+        framings: vec![FramingKind::FixedSize { bytes: 1 }],
+        ..RecoveryPlan::default()
+    };
+    let policy = framing_policy(&case)?;
+    let outcome = execute(&mut case, &plan, &policy)?;
+    assert!(outcome.omissions.iter().any(|omission| matches!(
+        omission,
+        RecoveryOmission::ResourceExhausted {
+            input_node_ids,
+            resource: RecoveryResource::EvidenceNodes,
+            requested, ..
+        } if input_node_ids == &[run] && *requested == MAX_NODES + 1
+    )));
+    assert!(
+        case.nodes()
+            .iter()
+            .all(|node| node.kind != "custom_protocol_frame")
+    );
     Ok(())
 }
