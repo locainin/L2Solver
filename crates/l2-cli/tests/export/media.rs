@@ -3,6 +3,26 @@ use std::fs;
 
 const GIF: &[u8] =
     b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;";
+const WAV: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x02\0\0\0\x80\x80";
+
+#[test]
+fn carves_adjacent_media_without_framing() -> TestResult {
+    let stream = [b"prefix".as_slice(), GIF, WAV, b"end"].concat();
+    let capture = capture_from_frames(&[
+        tcp_frame_on_connection(41_000, 8901, false, 99, 0, 2, b"")?,
+        tcp_frame_on_connection(41_000, 8901, false, 100, 0, 25, &stream)?,
+    ])?;
+    let run = Run::missing_tshark("media.pcap", &capture, &["--profile", "fast"])?;
+    let files = run.artifacts()?;
+    for (ext, expected) in [("gif", GIF), ("wav", WAV)] {
+        let file = files
+            .iter()
+            .find(|path| path.extension().is_some_and(|e| e == ext))
+            .ok_or_else(|| format!("missing {ext}"))?;
+        assert_eq!(fs::read(file)?, expected);
+    }
+    Ok(())
+}
 
 #[test]
 fn warns_on_misnamed_member() -> TestResult {

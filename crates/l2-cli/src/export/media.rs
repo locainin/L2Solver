@@ -1,5 +1,6 @@
 //! Locate file boundaries in contiguous bytes without decoding or rewriting payloads
 
+mod av;
 mod images;
 
 use super::pdf;
@@ -34,6 +35,9 @@ fn at_start(bytes: &[u8]) -> Option<Candidate> {
         [b'G', b'I', b'F', ..] => ("gif", "gif_trailer", images::gif(bytes)?),
         [0xff, 0xd8, ..] => ("jpg", "jpeg_eoi", images::jpeg(bytes)?),
         [0, 0, 0, 12, b'J', ..] => ("jxl", "jxl_codestream_box", images::jxl(bytes)?),
+        [b'R', b'I', b'F', b'F', ..] => ("wav", "wave_riff_size", av::wav(bytes)?),
+        [b'I', b'D', b'3', ..] | [0xff, 0xe0..=0xff, ..] => ("mp3", "mp3_frames", av::mp3(bytes)?),
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => ("mp4", "mp4_boxes", av::mp4(bytes)?),
         _ => return None,
     };
     Some(Candidate {
@@ -90,6 +94,7 @@ pub(super) fn note(bytes: &[u8], extension: Option<&str>, path: Option<&str>) ->
         if let Some(suffix) = suffix
             && !suffix.eq_ignore_ascii_case(ext)
             && !(ext == "jpg" && suffix.eq_ignore_ascii_case("jpeg"))
+            && !(ext == "wav" && suffix.eq_ignore_ascii_case("wave"))
         {
             notes.push(format!("extension mismatch (content suggests .{ext})"));
         }

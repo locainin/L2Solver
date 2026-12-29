@@ -23,7 +23,7 @@ pub(super) fn identity(
         algorithm_version: super::recovery_cache::RECOVERY_STAGE_VERSION,
         source: SourceIdentity::Fast(fingerprint),
         settings: json!({
-            "file_carving_version": 1,
+            "file_carving_version": 2,
             "native_case_version": crate::workbench::full_source::NATIVE_CASE_VERSION,
             "evidence_encoding_version": super::evidence::ENCODING_VERSION,
             "evidence_compression_policy": super::evidence::COMPRESSION_POLICY_VERSION,
