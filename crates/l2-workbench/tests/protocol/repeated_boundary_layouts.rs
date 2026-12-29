@@ -169,7 +169,8 @@ fn work_limit_reports_current_and_later_unprocessed_layout_views()
         .map(|bytes| RecordInput::new(bytes))
         .collect::<Vec<_>>();
     let input_refs = inputs.iter().collect::<Vec<_>>();
-    let mut budget = RecordWorkBudget::new(709_000);
+    // Stop between length discovery and view processing after unique-prefix pruning
+    let mut budget = RecordWorkBudget::new(690_400);
     let report = analyze_record_inputs_with_repeated_boundaries_and_offsets(
         &input_refs,
         &[],

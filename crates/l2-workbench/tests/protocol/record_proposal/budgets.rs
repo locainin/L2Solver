@@ -168,10 +168,21 @@ fn field_and_length_search_clipping_ordering_and_boundary_accounting() -> TestRe
         .collect();
     let w_rep =
         propose_record_schema_space(&slices(&wide), &[], RecordSchemaProposalLimits::default())?;
+    // Compare against the complete diagonal walk with enough checks for every width
+    let reference = propose_record_schema_space(
+        &slices(&wide),
+        &[],
+        RecordSchemaProposalLimits {
+            max_field_checks_per_domain: 100_000,
+            ..RecordSchemaProposalLimits::default()
+        },
+    )?;
+    assert_eq!(w_rep.candidate_space, reference.candidate_space);
     assert_eq!(
-        w_rep,
-        propose_record_schema_space(&slices(&wide), &[], RecordSchemaProposalLimits::default())?
+        w_rep.candidate_combinations,
+        reference.candidate_combinations
     );
+    assert!(w_rep.examined_field_checks < reference.examined_field_checks);
     assert!(
         w_rep
             .candidate_space
@@ -185,9 +196,12 @@ fn field_and_length_search_clipping_ordering_and_boundary_accounting() -> TestRe
     );
     assert_eq!(
         (w_rep.examined_field_checks, w_rep.omitted_field_checks),
-        (1_136, 18_056)
+        (149, 0)
     );
-    assert!(!w_rep.search_exhaustive_within_plan);
+    assert_eq!(
+        w_rep.search_exhaustive_within_plan,
+        reference.search_exhaustive_within_plan
+    );
     Ok(())
 }
 
@@ -295,5 +309,18 @@ fn bounded_discovery_reaches_later_and_interleaved_schemas_with_exact_accounting
     ];
     let inter_analysis = analyze_record_schemas(&slices(&inter), &[], limits)?;
     assert!(has_survivor(inter_analysis.discovery.as_ref(), &expected));
+    Ok(())
+}
+
+#[test]
+fn adaptive_search_prunes_only_distinct_identifier_prefixes() -> TestResult {
+    let messages: &[&[u8]] = &[&[1; 2048], &[2; 2048], &[3; 2048]];
+    let limits = RecordSchemaProposalLimits::default();
+    let report = propose_record_schema_space(messages, &[], limits)?;
+    assert_eq!(report.omitted_field_checks, 0);
+    assert!(report.search_exhaustive_within_plan);
+    let repeated: &[&[u8]] = &[&[1; 2048], &[1; 2048], &[3; 2048]];
+    let partial = propose_record_schema_space(repeated, &[], limits)?;
+    assert!(partial.omitted_field_checks > 0);
     Ok(())
 }

@@ -65,6 +65,10 @@ fn byte_field_candidates(
     let total_checks = byte_shape_count(maximum_offset, shortest_message, maximum_width)?;
     let mut fields = Vec::new();
     let mut seen = HashSet::<&[u8]>::new();
+    // Offsets are visited in increasing width order. A unique prefix proves
+    // every longer identifier at that offset unique without reading those bytes
+    let mut distinct = [false; crate::protocol::MAX_PROTOCOL_PREFIX_OFFSET + 1];
+    let mut pruned = 0_usize;
     let mut checks = 0_usize;
     let mut work_limit_reached = false;
     let width_limit = maximum_width.min(shortest_message);
@@ -86,6 +90,12 @@ fn byte_field_candidates(
             if width > shortest_message.saturating_sub(offset) {
                 continue;
             }
+            if checks + pruned == total_checks {
+                break 'diagonals;
+            }
+            if distinct.get(offset) == Some(&true) {
+                continue;
+            }
             if checks == maximum_checks {
                 break 'diagonals;
             }
@@ -103,13 +113,18 @@ fn byte_field_candidates(
                     break 'diagonals;
                 }
                 push(&mut fields, field)?;
+            } else if total_checks > maximum_checks
+                && let Some(done) = distinct.get_mut(offset)
+            {
+                *done = true;
+                pruned += width_limit.min(shortest_message - offset) - width;
             }
         }
     }
     Ok((
         fields,
         checks,
-        total_checks.saturating_sub(checks),
+        total_checks.saturating_sub(checks + pruned),
         work_limit_reached,
     ))
 }
