@@ -1,5 +1,5 @@
 use super::super::{RecoveryCaseKind, RecoveryContext, recover, recovery_key};
-use super::support::{case_and_scope, open_cache, previous_recovery_key, version_32_recovery_key};
+use super::support::{case_and_scope, open_cache, previous_recovery_key, prior_three_format_key};
 use crate::arguments::{ProgressMode, RecoveryOptions, RecoveryProfile};
 use l2_workbench::{
     job::{Counter, Job, cache::CacheReadPolicy},
@@ -91,8 +91,8 @@ fn cache_key_does_not_reuse_results_without_xor_discovery() -> Result<(), Box<dy
 
 #[test]
 fn stale_recovery_rebuild() -> Result<(), Box<dyn Error>> {
-    // Earlier stages lack current search, schema handoff, or deferred assembly semantics
-    for version in (4..=30).chain([32]) {
+    // Older entries may contain obsolete searches or skips caused by transient memory pressure
+    for version in (4..=30).chain([32, 33]) {
         assert_previous_recovery_recomputed(version)?;
     }
     Ok(())
@@ -121,8 +121,8 @@ fn assert_previous_recovery_recomputed(version: u32) -> Result<(), Box<dyn Error
         .push("previous algorithm omitted 720 length checks".into());
     previous.coverage.omissions = u64::try_from(previous.omissions.len())?;
     old_case.add_node("previous_algorithm_marker", None, Vec::new(), json!({}))?;
-    let previous_key = if version == 32 {
-        version_32_recovery_key(&scope, &options)?
+    let previous_key = if matches!(version, 32 | 33) {
+        prior_three_format_key(&scope, &options, version)?
     } else {
         previous_recovery_key(&scope, &options, version)?
     };

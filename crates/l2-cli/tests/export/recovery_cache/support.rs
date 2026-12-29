@@ -117,13 +117,19 @@ pub(super) fn case_and_scope(bytes: &[u8], flow_id: u64) -> Result<(Case, Value)
     Ok((case, scope))
 }
 
-pub(super) fn version_32_recovery_key(
+pub(super) fn prior_three_format_key(
     scope: &Value,
     options: &RecoveryOptions,
+    version: u32,
 ) -> Result<StageKey, Box<dyn Error>> {
-    // Version 32 included all three upstream formats in the policy
+    // The last two stage versions used different native Case formats
+    let native = match version {
+        32 => 5,
+        33 => 6,
+        _ => return Err("unknown recovery policy fixture".into()),
+    };
     let policy = json!({
-        "native_case_version": 5,
+        "native_case_version": native,
         "transform_proposal_version": 2,
         "xor_proposal_version": 1,
         "kind": "flow",
@@ -133,7 +139,7 @@ pub(super) fn version_32_recovery_key(
     });
     Ok(StageKey::new(
         "default_case_recovery",
-        32,
+        version,
         "l2-default-case-recovery",
         &policy,
         &SourceIdentity::from_sha256(sha256(b"4142"))?,

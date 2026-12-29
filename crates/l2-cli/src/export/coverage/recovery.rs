@@ -32,6 +32,8 @@ macro_rules! record_budget_ranges {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::export) struct RecoveryCoverage {
+    #[serde(default)]
+    pub(in crate::export) memory_limited_cases: u64,
     pub(in crate::export) flow_cases: u64,
     pub(in crate::export) cohort_cases: u64,
     pub(in crate::export) flow_cases_with_incomplete_case_evidence_collection: u64,
@@ -59,7 +61,7 @@ impl RecoveryCoverage {
         let mut merged = *self;
         merge_coverage_counts!(
             merged, other;
-            flow_cases, cohort_cases,
+            flow_cases, cohort_cases, memory_limited_cases,
             flow_cases_with_incomplete_case_evidence_collection,
             cohort_cases_with_incomplete_case_evidence_collection,
             flow_cases_with_incomplete_discovery_input_coverage,
@@ -88,6 +90,9 @@ impl RecoveryCoverage {
             RecoveryCaseKind::Cohort => &mut self.cohort_cases,
         };
         *case_count = coverage_add(*case_count, 1)?;
+        if outcome.memory_limited {
+            self.memory_limited_cases = coverage_add(self.memory_limited_cases, 1)?;
+        }
         self.record_status_counts(outcome, kind)?;
         self.record_discovery_input_omissions(outcome)?;
         record_usize_totals!(
@@ -172,6 +177,7 @@ impl RecoveryCoverage {
             && self.cohort_cases_with_incomplete_report_details == 0
             && self.omitted_framing_input_runs == 0
             && self.omitted_record_input_frames == 0
+            && self.memory_limited_cases == 0
             && self.omissions == 0
     }
 }

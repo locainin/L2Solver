@@ -79,6 +79,7 @@ pub fn recover_case_with_job(
         resume,
     )?;
     Ok(RecoveryRunSummary {
+        memory_limited: outcome.memory_limited,
         case_evidence_collection_complete: case.collection_complete(),
         discovery: RecoveryDiscoveryStatus {
             input_coverage_complete: discovery_input_coverage_complete(&outcome.omissions),
@@ -352,6 +353,7 @@ pub(in crate::workbench::recovery_executor) fn new_executor<'case>(
     let resources = policy.resources;
     let case_index_ledger = CaseIndexScanLedger::new()?;
     Ok(Executor {
+        memory_limited: false,
         memory: memory.cloned(),
         checkpoint_memory: None,
         case,

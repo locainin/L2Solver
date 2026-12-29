@@ -125,6 +125,7 @@ impl Executor<'_> {
             match budget.try_reserve(MemoryClass::Executor, requested) {
                 Ok(lease) => Some(lease),
                 Err(MemoryError::Limit { .. } | MemoryError::Pressure { .. }) => {
+                    self.memory_limited = true;
                     self.omit_xor_input(input_node, "xor_mapping_memory_limit", 1);
                     return Ok(XorStage::Skipped);
                 }

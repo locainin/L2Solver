@@ -114,6 +114,7 @@ impl Executor<'_> {
         let mut lease = match memory.try_reserve(MemoryClass::Executor, 0) {
             Ok(lease) => lease,
             Err(MemoryError::Limit { .. } | MemoryError::Pressure { .. }) => {
+                self.memory_limited = true;
                 self.omit_xor_input(run.input_node, "xor_memory_limit", 1);
                 return Ok(XorStage::Skipped);
             }
@@ -145,6 +146,7 @@ impl Executor<'_> {
             Err(XorProposalError::Memory(
                 MemoryError::Limit { .. } | MemoryError::Pressure { .. },
             )) => {
+                self.memory_limited = true;
                 self.omit_xor_input(run.input_node, "xor_memory_limit", 1);
                 return Ok(XorStage::Skipped);
             }
@@ -306,6 +308,7 @@ impl Executor<'_> {
         match serialized_report(report, memory, MAX_XOR_REPORT_BYTES) {
             Ok(encoded) => Ok(XorStage::Ready(encoded)),
             Err(error) if is_memory_limit(&error) => {
+                self.memory_limited = true;
                 self.omit_xor_input(input_node, "xor_report_memory_limit", 1);
                 Ok(XorStage::Skipped)
             }
@@ -323,6 +326,7 @@ impl Executor<'_> {
         error: RecoveryExecutionError,
     ) -> Result<XorStage<()>, RecoveryExecutionError> {
         if is_memory_limit(&error) {
+            self.memory_limited = true;
             self.omit_xor_input(input_node, "xor_execution_memory_limit", 1);
             return Ok(XorStage::Skipped);
         }

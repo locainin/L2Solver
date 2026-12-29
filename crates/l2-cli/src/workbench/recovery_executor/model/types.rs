@@ -106,6 +106,8 @@ impl RecoveryExecutionPolicy {
 /// Terminal recovery evidence and the unique validated byte objects for later publication
 #[derive(Debug)]
 pub(in crate::workbench::recovery_executor) struct RecoveryExecutionOutcome {
+    /// A live reservation was denied while performing optional recovery work
+    pub(crate) memory_limited: bool,
     /// One completed coordinator entry for every accepted task identity
     #[cfg(test)]
     pub candidates: Vec<RecoveryCandidate>,
@@ -131,6 +133,8 @@ pub(in crate::workbench::recovery_executor) struct RecoveryExecutionOutcome {
 /// Concise recovery facts required by case-wide artifact collection
 #[derive(Debug)]
 pub struct RecoveryRunSummary {
+    /// A live reservation was denied while performing optional recovery work
+    pub(crate) memory_limited: bool,
     /// Whether the Case retained every collection and retention result recorded so far
     pub case_evidence_collection_complete: bool,
     /// Independent coverage, search, and report-detail facts for discovery stages

@@ -152,6 +152,7 @@ impl State {
             }
         }
         Ok(Executor {
+            memory_limited: false,
             memory: memory.cloned(),
             checkpoint_memory: None,
             case,

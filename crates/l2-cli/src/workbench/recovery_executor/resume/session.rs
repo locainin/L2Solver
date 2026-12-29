@@ -278,7 +278,8 @@ impl<'lease> RecoveryResume<'lease> {
         cursor: &SchedulerCursor,
         cancellation_mode: SaveCancellation,
     ) -> Result<(), RecoveryExecutionError> {
-        if self.disabled {
+        // Keep the last checkpoint from before a transient admission failure
+        if self.disabled || executor.memory_limited {
             return Ok(());
         }
         if cancellation_mode == SaveCancellation::Respect {
@@ -351,7 +352,8 @@ impl<'lease> RecoveryResume<'lease> {
         executor: &Executor<'_>,
         cursor: &SchedulerCursor,
     ) -> Result<(), RecoveryExecutionError> {
-        if self.disabled {
+        // Keep the last checkpoint from before a transient admission failure
+        if self.disabled || executor.memory_limited {
             return Ok(());
         }
         executor.check_cancelled()?;

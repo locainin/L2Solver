@@ -106,6 +106,13 @@ fn component_omissions(
     [
         incomplete_if(flows, "flow_analysis", || flow_analysis_reason(coverage)),
         incomplete_if(cohorts, "cohort_analysis", || cohort_analysis_reason(coverage)),
+        incomplete_if(recovery.memory_limited_cases == 0, "recovery_memory", || {
+            format!(
+                "Memory pressure interrupted recovery in {} {}. Retry with --refresh --jobs 1 or increase --memory-limit if capacity allows",
+                recovery.memory_limited_cases,
+                if recovery.memory_limited_cases == 1 { "case" } else { "cases" }
+            )
+        }),
         incomplete_if(recovery_ok, "recovery", || {
             format!(
                 "{} flow Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} cohort Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} framing input runs and {} record input frames omitted, {} total recovery omissions",

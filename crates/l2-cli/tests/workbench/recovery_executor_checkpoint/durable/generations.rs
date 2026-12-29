@@ -79,6 +79,27 @@ fn budgetless_resume_charges_and_reuses_session_ledgers() -> TestResult {
 }
 
 #[test]
+fn memory_skips_cannot_advance_a_durable_checkpoint() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let options = opts(64 * MIB, 128 * MIB, true);
+    let cache = open_cache(tmp.path(), options.cache_max_bytes)?;
+    let mut lease = cache.lease(&stage_key("memory_skip", "e", &json!({}))?)?;
+    let mut case = Case::new();
+    let (plan, policy) = (RecoveryPlan::default(), normal_policy(&case)?);
+    let mut exec = test_support::build_executor(&mut case, &plan, &policy)?;
+    let cursor = SchedulerCursor::default();
+    let mut resume = RecoveryResume::new(&mut lease, &options, None);
+    resume.prepare(exec.case)?;
+    exec.memory_limited = true;
+    resume.save(&exec, &cursor)?;
+    resume.save_at_cancel_boundary(&exec, &cursor)?;
+    resume.save_incremental(&exec, &cursor)?;
+    drop(resume);
+    assert!(lease.load_active(checkpoint_limits(&options))?.is_none());
+    Ok(())
+}
+
+#[test]
 fn failed_checkpoint_saves_preserve_the_prior_durable_generation() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let o = opts(64 * MIB, 128 * MIB, true);

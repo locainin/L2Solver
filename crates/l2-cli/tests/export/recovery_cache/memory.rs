@@ -49,6 +49,31 @@ fn cached_case_with_omissions(
 }
 
 #[test]
+fn memory_limited_recovery_does_not_become_a_cache_hit() -> Result<(), Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let cache = open_cache(temporary.path())?;
+    let options = RecoveryOptions::default();
+    let (mut case, scope) = case_and_scope(b"document", 7)?;
+    let mut result = recover(
+        &mut case,
+        RecoveryCaseKind::Flow,
+        &scope,
+        &RecoveryContext {
+            cache: None,
+            job: None,
+            memory: None,
+            options: &options,
+        },
+    )?;
+    let key = super::super::recovery_key(RecoveryCaseKind::Flow, &scope, &options)?;
+    result.coverage.memory_limited_cases = 1;
+    assert!(!result.coverage.is_complete());
+    super::super::store_result(cache.lease(&key)?, &case, &result, &options, None)?;
+    assert!(cache.lookup(&key, CacheReadPolicy::AllowPartial)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn oversized_metadata_copy_is_rejected_before_replacing_the_cached_result()
 -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::tempdir()?;

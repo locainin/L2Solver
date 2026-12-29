@@ -63,6 +63,7 @@ fn family_memory_limit() -> TestResult<()> {
         Some(&memory),
         None,
     )?;
+    assert!(outcome.memory_limited);
     assert_eq!(outcome.validated_artifact_count, 0);
     assert!(
         case.nodes()

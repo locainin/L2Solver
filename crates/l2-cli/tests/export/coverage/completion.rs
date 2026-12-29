@@ -101,6 +101,32 @@ fn packets_outside_transport_discovery_do_not_fail_requested_extraction() {
 }
 
 #[test]
+fn skipped_work_identifies_memory_pressure_and_retry_options() {
+    let completion = export_completion(&ExportCompletionInputs {
+        coverage: &clean_full_source_coverage(),
+        artifacts: ArtifactCoverage::default(),
+        recovery: &RecoveryCoverage {
+            memory_limited_cases: 2,
+            ..RecoveryCoverage::default()
+        },
+        tshark_required: false,
+        tshark: &tshark_objects::Collection::default(),
+        tshark_error: None,
+        blocking_limitations: 0,
+        evidence: EvidenceCoverage::default(),
+    });
+    assert!(!completion.complete);
+    assert!(
+        completion
+            .incomplete_components
+            .iter()
+            .any(|part| part.component == "recovery_memory"
+                && part.reason.contains("2 cases")
+                && part.reason.contains("--refresh"))
+    );
+}
+
+#[test]
 fn optional_tshark_failure_keeps_native_completion_successful() {
     let coverage = clean_full_source_coverage();
     let completion = export_completion(&ExportCompletionInputs {

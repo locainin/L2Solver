@@ -32,7 +32,7 @@ use std::{
 // Work accounting changes belong here when they alter which searches can finish
 // Terminal-result policy changes must not replay earlier resumable entries
 // Capture indexing and native reconstruction keep their separate upstream versions
-pub(super) const RECOVERY_STAGE_VERSION: u32 = 33;
+pub(super) const RECOVERY_STAGE_VERSION: u32 = 34;
 const RECOVERY_STAGE: &str = "default_case_recovery";
 const RECOVERY_ALGORITHM: &str = "l2-default-case-recovery";
 const CASE_FILE: &str = "case.json";
@@ -121,25 +121,7 @@ pub(super) fn recover(
         count_cache_miss(context.job, kind)?;
     }
 
-    let mut lease = match cache {
-        Some(cache) => match cache.lease(&key) {
-            Ok(lease) => Some(lease),
-            Err(error)
-                if context.options.strict_cache || crate::memory_error::find(&error).is_some() =>
-            {
-                return Err(error.into());
-            }
-            Err(_) => {
-                note_cache_fallback(
-                    context.job,
-                    CacheFallbackKind::LeaseUnavailable,
-                    format_args!("recovery cache write lease unavailable"),
-                )?;
-                None
-            }
-        },
-        None => None,
-    };
+    let mut lease = recovery_lease(cache, &key, context)?;
     let recovery_job = context
         .job
         .map(|job| job.work_scope(key.as_str()))
@@ -158,6 +140,14 @@ pub(super) fn recover(
     drop(resume);
     let mut coverage = RecoveryCoverage::default();
     coverage.record(&summary, kind)?;
+    if summary.memory_limited
+        && let Some(job) = context.job
+    {
+        set_current_for(
+            job,
+            "Memory pressure skipped recovery work. This Case will not be cached",
+        )?;
+    }
     let (omissions, omissions_memory) = omissions::collect(
         summary.omissions().iter().map(Ok::<_, Box<dyn Error>>),
         context.memory,
@@ -170,26 +160,46 @@ pub(super) fn recover(
         _omissions_memory: omissions_memory,
     };
 
-    if let Some(lease) = lease {
-        match store_result(lease, case, &result, context.options, context.memory) {
-            Err(error)
-                if context.options.strict_cache
-                    || crate::memory_error::find(error.as_ref()).is_some() =>
-            {
-                return Err(error);
-            }
-            Ok(()) => {}
-            Err(error) => {
-                let kind = cache_commit_fallback_kind(error.as_ref());
-                note_cache_fallback(
-                    context.job,
-                    kind,
-                    format_args!("{}", cache_commit_fallback_detail(kind)),
-                )?;
-            }
+    if let Some(lease) = lease
+        && let Err(error) = store_result(lease, case, &result, context.options, context.memory)
+    {
+        if context.options.strict_cache || crate::memory_error::find(error.as_ref()).is_some() {
+            return Err(error);
         }
+        let fallback = cache_commit_fallback_kind(error.as_ref());
+        note_cache_fallback(
+            context.job,
+            fallback,
+            format_args!("{}", cache_commit_fallback_detail(fallback)),
+        )?;
     }
     Ok(result)
+}
+
+fn recovery_lease(
+    cache: Option<&Cache>,
+    key: &StageKey,
+    context: &RecoveryContext<'_>,
+) -> Result<Option<Lease>> {
+    Ok(match cache {
+        Some(cache) => match cache.lease(key) {
+            Ok(lease) => Some(lease),
+            Err(error)
+                if context.options.strict_cache || crate::memory_error::find(&error).is_some() =>
+            {
+                return Err(error.into());
+            }
+            Err(_) => {
+                note_cache_fallback(
+                    context.job,
+                    CacheFallbackKind::LeaseUnavailable,
+                    format_args!("recovery cache write lease unavailable"),
+                )?;
+                None
+            }
+        },
+        None => None,
+    })
 }
 
 fn lookup_result(
@@ -378,7 +388,8 @@ fn validate_cached_coverage(result: &CachedRecovery, kind: RecoveryCaseKind) -> 
         RecoveryCaseKind::Flow => (1, 0),
         RecoveryCaseKind::Cohort => (0, 1),
     };
-    if coverage.flow_cases != flow_cases
+    if coverage.memory_limited_cases != 0
+        || coverage.flow_cases != flow_cases
         || coverage.cohort_cases != cohort_cases
         || coverage.resources.recovery_cases != 1
         || !coverage.resources.has_single_case_ranges()
@@ -442,6 +453,10 @@ fn store_result(
     options: &RecoveryOptions,
     memory: Option<&MemoryBudget>,
 ) -> Result<()> {
+    // Search ceilings are repeatable. A denial caused by competing workers is not
+    if result.coverage.memory_limited_cases != 0 {
+        return Ok(());
+    }
     let usage = crate::case_snapshot::write(&lease, case, snapshot_limits(options), memory)?;
     let metadata = RecoveryMetadataRef {
         coverage: &result.coverage,

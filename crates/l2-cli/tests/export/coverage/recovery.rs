@@ -11,6 +11,25 @@ use crate::workbench::RecoveryOmission;
 use std::{collections::BTreeMap, error::Error};
 
 #[test]
+fn memory_limited_cases_survive_aggregation() -> Result<(), Box<dyn Error>> {
+    let mut summary = recovery_run_summary(
+        ALL_DISCOVERY_STATUS_COMPLETE,
+        0,
+        0,
+        0,
+        &flow_resource_totals(),
+    )?;
+    summary.memory_limited = true;
+    let mut single = RecoveryCoverage::default();
+    single.record(&summary, RecoveryCaseKind::Flow)?;
+    let mut combined = RecoveryCoverage::default();
+    combined.merge(&single)?;
+    assert_eq!(combined.memory_limited_cases, 1);
+    assert!(!combined.is_complete());
+    Ok(())
+}
+
+#[test]
 fn bounded_record_learning_is_counted_without_claiming_input_loss() -> Result<(), Box<dyn Error>> {
     let mut summary =
         recovery_run_summary(SEARCH_NON_EXHAUSTIVE, 1, 1, 0, &flow_resource_totals())?;

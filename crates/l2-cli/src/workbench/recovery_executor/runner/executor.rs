@@ -31,6 +31,8 @@ use std::{
 };
 
 pub(in crate::workbench::recovery_executor) struct Executor<'a> {
+    // A skipped live reservation depends on concurrent work and cannot be replayed safely
+    pub(in crate::workbench::recovery_executor) memory_limited: bool,
     pub(in crate::workbench::recovery_executor) memory: Option<MemoryBudget>,
     pub(in crate::workbench::recovery_executor) case: &'a mut Case,
     pub(in crate::workbench::recovery_executor) plan: &'a RecoveryPlan,
@@ -356,6 +358,7 @@ pub(in crate::workbench::recovery_executor) fn finish_executor(
     let complete = executor.omissions.is_empty() && executor.case.collection_complete();
     let resources = resource_summary(&executor)?;
     Ok(RecoveryExecutionOutcome {
+        memory_limited: executor.memory_limited,
         #[cfg(test)]
         candidates,
         candidate_count,
