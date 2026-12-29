@@ -315,11 +315,15 @@ fn collect_native_case_artifacts(
         let context = context_for_node(node, case)?;
         let number = collection.next_file_number()?;
         let format = media::whole(&blob.bytes);
+        let note = media::note(&blob.bytes, format, None);
         let origin = artifact_provenance(
             native_category(node),
             &context,
             Some(node),
-            Some(description.to_owned()),
+            Some(note.map_or_else(
+                || description.to_owned(),
+                |text| format!("{description}, {text}"),
+            )),
             None,
             index.signatures_for(node.id, context.case_id.is_some())?,
             ArtifactPublication { case, memory },
@@ -384,7 +388,11 @@ fn collect_selected_case_artifacts(
                 "recovered_artifact",
                 &context,
                 Some(node),
-                None,
+                media::note(
+                    artifact.bytes(),
+                    format,
+                    selected_origin.archive_path.as_deref(),
+                ),
                 Some(selection),
                 index.signatures_for(node.id, context.case_id.is_some())?,
                 ArtifactPublication { case, memory },

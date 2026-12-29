@@ -4,6 +4,8 @@ use std::{error::Error, fs, path::Path, process::Command};
 mod artifacts;
 #[path = "cache_failure.rs"]
 mod cache_failure;
+#[path = "media.rs"]
+mod media;
 #[path = "paging_scopes.rs"]
 mod paging_scopes;
 #[path = "relational.rs"]
