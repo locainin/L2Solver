@@ -4,8 +4,9 @@ use std::{error::Error, fmt};
 /// Largest one-sided TCP sequence range that avoids modular-distance ambiguity
 pub const MAX_RANGE_BYTES: usize = 0x7fff_ffff;
 pub const MAX_SEGMENT_BYTES: usize = 65_535;
-pub const MAX_OBSERVATIONS: usize = 1_024;
 pub const MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+// Allow one observation per KiB so ordinary Ethernet segments can fill the byte budget
+pub const MAX_OBSERVATIONS: usize = MAX_RETAINED_BYTES / 1024;
 
 // Leave most Case nodes for packet evidence when every observed byte is a separate run
 pub(super) const MAX_DETAILED_SPANS: usize = crate::evidence::MAX_NODES / 16;

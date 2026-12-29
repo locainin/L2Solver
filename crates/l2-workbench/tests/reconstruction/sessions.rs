@@ -85,7 +85,7 @@ fn mixed_generations() -> TestResult {
     // The digest covers every serialized report field, including session order and identity
     assert_eq!(
         l2_workbench::sha256(&serde_json::to_vec(&report)?),
-        "10de71be699c7378d732e989dafaf12b56735819ec1cfdab1ccc493ed8515d12"
+        "cd16d6c8ab6ad8f6e58f8b1190daf93bcaf99c60511bdad350dfd3b79182c9b8"
     );
     Ok(())
 }

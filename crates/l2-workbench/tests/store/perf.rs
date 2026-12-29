@@ -357,24 +357,24 @@ fn cohort_contract() -> TestResult {
     assert_eq!(f1.store.inventory()?.flows, 32);
     assert_eq!(
         f1.validate(&f1.investigate()?)?,
-        "725a941b1ffc3d7a2d87031dbf5098013f8b2db81732a005c1ee970f454c0349"
+        "f108388ce3e2104d4c74d2ee4f5cc7d6effc5ffc7f8a1941fd25865eadff5b85"
     );
     assert_eq!(
         cohort_hashes(&f1, &m1)?,
         [
-            "5471a4e3d6b37c78ec3ae8dc976be4fa07ff9cd71b4c947e22064ccfe609f17c",
-            "fe84f3fb4ddc4976e55273b9761532b640af9b7f2d0788f6424df540f5a3a4ac",
-            "4c13a8a3e214d18d358eb879f0a7b4a554d3abd0432a6c187fea520aa6db3e43",
+            "722323db5a2a7260da6be04a80fe8540960db927ecffaba03d50b0ca36e89dc2",
+            "cf6e0e69e696714f1103cc46905b5059c972d8bf0001269e444362e2be707b24",
+            "5d4ee5f495bb5ef3330a2486422a4c07d8060cd1e284e19f0311b1dcc07618aa",
         ]
     );
     let (f2, m2) = pair_fixture(1, 0, 4)?;
     assert_eq!(
         f2.validate(&f2.investigate()?)?,
-        "b7172f81c8e14d6689452da0253ab2923850530b2a8b2735efe353c45743a29a"
+        "e38de6d695149b50766dcda1e803cb245073d4978eb4e91fe6d720267be0b486"
     );
     assert_eq!(
         cohort_hashes(&f2, &m2)?,
-        ["157c36a83e09acbcbaa401b8c21467ed0cf458b8df47dc3860b726217a5c2c15"]
+        ["e43d855d3af2faa21125e7122656de4c3d19bee76fdd8b31b84bb5468cf41e63"]
     );
     Ok(())
 }

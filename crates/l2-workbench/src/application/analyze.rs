@@ -1,7 +1,8 @@
 use super::{dns_tcp, ftp, http};
 use serde::Serialize;
 
-pub const MAX_INPUT_BYTES: usize = 1_048_576;
+// Parse every contiguous run retained by default, with independent grammar and entry limits
+pub const MAX_INPUT_BYTES: usize = crate::tcp_range::MAX_RETAINED_BYTES;
 pub const MAX_ENTRIES: usize = 256;
 pub const MAX_LINE_BYTES: usize = 8_192;
 pub const MAX_HTTP_HEADER_BYTES: usize = 32_768;

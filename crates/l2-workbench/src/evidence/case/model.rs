@@ -33,7 +33,8 @@ pub const MAX_NODE_KIND_BYTES: usize = 64;
 /// Maximum encoded JSON details across all nodes
 pub const MAX_TOTAL_DETAILS_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum source ranges retained by one node
-pub const MAX_NODE_RANGES: usize = 1_024;
+/// One reconstructed run can reference every observation in its source range
+pub const MAX_NODE_RANGES: usize = crate::tcp_range::MAX_OBSERVATIONS;
 /// Maximum source ranges retained by one case
 pub const MAX_TOTAL_SOURCE_RANGES: usize = 131_072;
 /// Maximum bytes in a relationship name

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     application::{
-        ByteRange, ParseContext, ParseReport, ParseStatus,
+        BudgetOmission, ByteRange, ParseContext, ParseReport, ParseStatus, ParserBudget,
         dns_tcp::decode_dns_tcp,
         ftp::{FtpItem, decode_ftp},
         http::{HttpBody, HttpMessage, HttpRequestMethod, decode_http_with_methods},
@@ -28,15 +28,9 @@ pub(super) fn add(
     let http = predecoded_http
         .unwrap_or_else(|| decode_http_with_methods(bytes, parse_context, request_methods));
     let ftp = decode_ftp(bytes, parse_context);
-    if !dns.budget_omissions.is_empty()
-        || !http.budget_omissions.is_empty()
-        || !ftp.budget_omissions.is_empty()
-    {
-        context.incomplete = true;
-        context.case.add_limitation(
-            "Optional application parser candidates were omitted after configured byte or entry budgets; exact untested ranges appear in application_checks while the retained capture bytes remain available",
-        )?;
-    }
+    note_limits(context, "DNS over TCP", &dns.budget_omissions)?;
+    note_limits(context, "HTTP", &http.budget_omissions)?;
+    note_limits(context, "FTP", &ftp.budget_omissions)?;
     // A failed format attempt remains a check result, not a protocol identification
     let checks = value_node(
         context,
@@ -78,6 +72,36 @@ pub(super) fn add(
     }
     http_candidates(context, input_node, bytes, mappings, &http)?;
     Ok(ftp)
+}
+
+// Keep one stable reason per parser and limit across runs. The evidence node
+// carries the individual offsets, which could otherwise exhaust the limitation quota
+fn note_limits(
+    context: &mut Context<'_>,
+    parser: &str,
+    omissions: &[BudgetOmission],
+) -> Result<(), Box<dyn Error>> {
+    let mut reported = Vec::new();
+    for omission in omissions {
+        if reported.contains(&omission.budget) {
+            continue;
+        }
+        reported.push(omission.budget);
+        let limit = match omission.budget {
+            ParserBudget::InputBytes => "input size",
+            ParserBudget::Entries => "entry",
+            ParserBudget::LineBytes => "line length",
+            ParserBudget::HeaderBytes => "header size",
+            ParserBudget::ReplyBytes => "reply size",
+            ParserBudget::DnsMessageBytes => "message size",
+            ParserBudget::DnsEntries => "DNS entry",
+        };
+        context.incomplete = true;
+        context.case.add_limitation(&format!(
+            "The optional {parser} parser reached its {limit} limit. See application_checks for untested ranges. Captured bytes remain available"
+        ))?;
+    }
+    Ok(())
 }
 
 fn http_candidates(

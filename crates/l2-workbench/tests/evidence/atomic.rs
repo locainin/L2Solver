@@ -47,7 +47,13 @@ fn byte_node_attaches_blob_atomically_and_rejects_invalid_inputs_without_orphans
 #[test]
 fn range_and_limitation_limits_leave_case_unchanged() -> TestResult {
     let mut case = Case::new();
-    let source = case.add_source("sample.bin", "file", 2_048, &"0".repeat(64), None)?;
+    let source = case.add_source(
+        "sample.bin",
+        "file",
+        u64::try_from(MAX_NODE_RANGES + 1)?,
+        &"0".repeat(64),
+        None,
+    )?;
     let ranges = (0..=MAX_NODE_RANGES)
         .map(|offset| {
             Ok::<_, std::num::TryFromIntError>(range(&source, None, u64::try_from(offset)?, 1))

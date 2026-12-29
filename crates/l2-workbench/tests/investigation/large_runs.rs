@@ -52,13 +52,18 @@ fn tcp_run_blob_and_source_mapping_stay_bound_to_each_direction() -> Result<(), 
 }
 
 #[test]
-fn large_tcp_run_marks_partial() -> Result<(), Box<dyn Error>> {
-    let run_bytes = vec![b'x'; 1_500_000];
+fn large_http_body_keeps_complete_evidence() -> Result<(), Box<dyn Error>> {
+    // Use ordinary Ethernet payloads so one request crosses both the byte and packet cutoffs
+    const SEGMENT: usize = 1_440;
+    let body = vec![0u8; 1_500_000];
+    let mut run_bytes =
+        format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    run_bytes.extend_from_slice(&body);
     let mut frames = vec![tcp(false, 100, 0x02, b"")?];
-    for (index, chunk) in run_bytes.chunks(60_000).enumerate() {
+    for (index, chunk) in run_bytes.chunks(SEGMENT).enumerate() {
         let offset = u32::try_from(
             index
-                .checked_mul(60_000)
+                .checked_mul(SEGMENT)
                 .ok_or("TCP payload offset overflow")?,
         )?;
         frames.push(tcp(false, 101 + offset, 0x18, chunk)?);
@@ -78,29 +83,31 @@ fn large_tcp_run_marks_partial() -> Result<(), Box<dyn Error>> {
         frames_seen: u64::try_from(records.len())?,
     })?;
 
-    assert!(!result.complete);
-    assert!(!result.case.collection_complete());
-    assert!(result.case.limitations().iter().any(|limitation| {
-        limitation.starts_with("Optional application parser candidates were omitted")
-    }));
-    assert!(!result.case.limitations().iter().any(|limitation| {
-        limitation.starts_with("Case analysis stopped after an evidence resource budget")
-    }));
-    let run_node = result
+    assert!(result.complete, "{:?}", result.case.limitations());
+    assert!(result.case.collection_complete());
+    let request_body = result
+        .case
+        .nodes()
+        .iter()
+        .find(|node| node.kind == "http_body")
+        .ok_or("missing large HTTP body")?;
+    assert_eq!(request_body.ranges.len(), run_bytes.len().div_ceil(SEGMENT));
+    let retained = request_body
+        .blob
+        .as_deref()
+        .and_then(|id| result.case.blob(id))
+        .ok_or("missing HTTP body bytes")?;
+    assert_eq!(retained.bytes, body);
+    let run_blob_id = result
         .case
         .nodes()
         .iter()
         .find(|node| node.kind == "tcp_byte_run")
-        .ok_or("large TCP byte-run node is missing")?;
-    let run_blob_id = run_node
-        .blob
-        .as_deref()
+        .and_then(|node| node.blob.as_deref())
         .ok_or("large TCP byte-run blob is missing")?;
     let run_blob = result
         .case
-        .blobs()
-        .iter()
-        .find(|blob| blob.id == run_blob_id)
+        .blob(run_blob_id)
         .ok_or("large TCP byte-run blob was not retained")?;
     assert_eq!(run_blob.bytes, run_bytes);
 
@@ -114,17 +121,15 @@ fn large_tcp_run_marks_partial() -> Result<(), Box<dyn Error>> {
         assert_eq!(
             checks
                 .details
-                .pointer(&format!("/{parser}/budget_omissions/0/budget")),
-            Some(&serde_json::json!("input_bytes"))
+                .pointer(&format!("/{parser}/budget_omissions")),
+            Some(&serde_json::json!([]))
         );
     }
 
     let encoded = result.case.to_json()?;
     let restored = l2_workbench::evidence::Case::from_json(&encoded)?;
     let restored_blob = restored
-        .blobs()
-        .iter()
-        .find(|blob| blob.id == run_blob_id)
+        .blob(run_blob_id)
         .ok_or("large TCP byte-run blob was not restored")?;
     assert_eq!(restored_blob.bytes, run_bytes);
     Ok(())

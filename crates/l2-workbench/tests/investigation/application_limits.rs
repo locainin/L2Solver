@@ -70,7 +70,7 @@ fn dns_omissions_mark_partial() -> Result<(), Box<dyn Error>> {
     assert!(!result.complete);
     assert!(!result.case.collection_complete());
     assert!(result.case.limitations().iter().any(|limitation| {
-        limitation.contains("Optional application parser candidates were omitted")
+        limitation.contains("DNS over TCP parser reached its DNS entry limit")
     }));
     Ok(())
 }
@@ -111,9 +111,13 @@ fn ftp_entries_mark_partial() -> Result<(), Box<dyn Error>> {
     );
     assert!(!result.complete);
     assert!(!result.case.collection_complete());
-    assert!(result.case.limitations().iter().any(|limitation| {
-        limitation.contains("Optional application parser candidates were omitted")
-    }));
+    assert!(
+        result
+            .case
+            .limitations()
+            .iter()
+            .any(|limitation| { limitation.contains("FTP parser reached its entry limit") })
+    );
     Ok(())
 }
 
@@ -144,9 +148,13 @@ fn http_entries_mark_partial() -> Result<(), Box<dyn Error>> {
     );
     assert!(!result.complete);
     assert!(!result.case.collection_complete());
-    assert!(result.case.limitations().iter().any(|limitation| {
-        limitation.contains("Optional application parser candidates were omitted")
-    }));
+    assert!(
+        result
+            .case
+            .limitations()
+            .iter()
+            .any(|limitation| { limitation.contains("HTTP parser reached its entry limit") })
+    );
     Ok(())
 }
 

@@ -190,12 +190,12 @@ fn assert_byte_limits(
         (
             first.range.length,
             1,
-            "df2f1993b09015732e0a89e992b7ebcf67b9c82a0a1b1f7319eeb318708a234c",
+            "6760b900565ab7836a0fc45a0363f62215a4bde600f457a1bbfdea21801498d8",
         ),
         (
             selected_bytes,
             3,
-            "350f7bad2417db395ee6a9e181fbc3f9d5c45f0968500df2ea175683241dd884",
+            "ba950bc688271960e476cef37a0f41039ac00c1e5f89aeb01fdd68b51ce1a56c",
         ),
     ] {
         let limits = Limits {
@@ -236,7 +236,7 @@ fn assert_byte_limits(
     let full = store.investigate_flows(flows, Limits::default())?;
     assert_eq!(
         l2_workbench::sha256(&full.case.to_json()?),
-        "64d9ea068261c3cca2d8c33143b7491787a23cfae6378721addabccc445b4375"
+        "c2f55045da4db9933d33e5ef3a7c142f76f8178c028a714c3c264eed1f2b503d"
     );
     Ok(())
 }

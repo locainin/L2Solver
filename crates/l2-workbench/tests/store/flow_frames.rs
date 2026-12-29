@@ -55,11 +55,11 @@ fn assert_flow_page(store: &Store, source_id: &str, page: &FlowPageAnalysis) -> 
     let (expected_nums, expected_hash) = match page.page_index {
         1 => (
             [3_u64, 4],
-            "eb088d6cac772c9adf18e4780060301de4fda233fed79f9b3e1c87e94428bc48",
+            "a6f8a55e0f653844a189e7847435608748e3155520da06c5ebe3d3889f0d1a1f",
         ),
         2 => (
             [6_u64, 7],
-            "005b0b5dae63f4750c1ab068ca3c1fd4581d32d50894f7b9fd8e6cbad7c005e4",
+            "f7c3abcbfcd3d7768c54afc66e03d12fe875187c1ff590aa0af792b8c495e63f",
         ),
         _ => return Err("unexpected supplementary page index".into()),
     };

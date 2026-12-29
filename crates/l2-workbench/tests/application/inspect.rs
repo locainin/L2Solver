@@ -12,6 +12,15 @@ fn candidate_separate_without_format_selection() {
 }
 
 #[test]
+fn parsers_accept_a_full_default_tcp_range() {
+    let bytes = vec![0; l2_workbench::reconstruction::Limits::default().range_retained_bytes];
+    let report = inspect(&bytes, true, true);
+    assert_eq!(report.dns_tcp.budget_omissions.len(), 0);
+    assert_eq!(report.http.budget_omissions.len(), 0);
+    assert_eq!(report.ftp.budget_omissions.len(), 0);
+}
+
+#[test]
 fn input_limit_applied_candidate_parser() {
     let bytes = vec![0; MAX_INPUT_BYTES + 1];
     let report = inspect(&bytes, true, true);

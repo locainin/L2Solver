@@ -5,7 +5,13 @@ use serde_json::{Value, json};
 #[test]
 fn aggregate_source_quota_next_node() -> TestResult {
     let mut case = Case::new();
-    let source = case.add_source("sample.bin", "file", 1_024, &"0".repeat(64), None)?;
+    let source = case.add_source(
+        "sample.bin",
+        "file",
+        u64::try_from(MAX_NODE_RANGES)?,
+        &"0".repeat(64),
+        None,
+    )?;
     let ranges = (0..MAX_NODE_RANGES)
         .map(|offset| {
             Ok::<_, std::num::TryFromIntError>(range(&source, None, u64::try_from(offset)?, 1))
