@@ -121,28 +121,37 @@ pub(super) fn batch_ready(
         return Ok(false);
     };
     let snapshot = memory.snapshot()?;
+    let available = snapshot.limit_bytes.saturating_sub(snapshot.used_bytes);
     let mut largest_growth = 0;
+    let mut concurrent_growth = 0_u64;
     for pending in queued {
-        largest_growth =
-            largest_growth.max(admission::startup_growth(case_mut(&mut pending.item))?);
+        if pending.multi_session {
+            return Ok(true);
+        }
+        let growth = admission::startup_growth(case_mut(&mut pending.item))?;
+        largest_growth = largest_growth.max(growth);
+        concurrent_growth = concurrent_growth.saturating_add(growth);
     }
-    // Leave room for recovery before another native Case is built
-    Ok(snapshot
-        .used(MemoryClass::Case)
-        .saturating_add(largest_growth)
-        >= snapshot.limit_bytes / CASE_BUFFER_DIVISOR)
+    // Index and cache leases reduce the room available for concurrent graph growth
+    // Keep the separate cap on queued native Cases, already charged to used_bytes
+    Ok(concurrent_growth >= available / CASE_BUFFER_DIVISOR
+        || snapshot
+            .used(MemoryClass::Case)
+            .saturating_add(largest_growth)
+            >= snapshot.limit_bytes / CASE_BUFFER_DIVISOR)
 }
 
 /// One analyzed Case waiting for its bounded recovery batch
 pub(super) struct PendingCase {
     item: workbench::full_source::FullSourceItem,
+    multi_session: bool,
     kind: RecoveryCaseKind,
     scope: serde_json::Value,
 }
 
 impl PendingCase {
     pub(super) fn new(
-        item: workbench::full_source::FullSourceItem,
+        mut item: workbench::full_source::FullSourceItem,
     ) -> Result<Self, Box<dyn Error>> {
         // Keep the strong source identity in the exact scope used by recovery caching
         let (kind, scope) = match &item {
@@ -189,7 +198,20 @@ impl PendingCase {
                 )
             }
         };
-        Ok(Self { item, kind, scope })
+        // Cross-session search can build a large graph even from very small runs
+        // Classify once before the collector queries this Case for batching and admission
+        let multi_session = case_mut(&mut item)
+            .nodes()
+            .iter()
+            .filter(|node| node.kind == "tcp_episode")
+            .nth(1)
+            .is_some();
+        Ok(Self {
+            item,
+            multi_session,
+            kind,
+            scope,
+        })
     }
 
     fn recover(
@@ -256,12 +278,21 @@ pub(super) fn process_case_batch(
     let resident_limit = memory_limit / CASE_BUFFER_DIVISOR / u64::try_from(batch.len())?;
     let snapshot_limits = CaseSnapshotLimits::new(memory_limit, memory_limit);
     let next = AtomicUsize::new(0);
+    let mut exclusive = false;
     // Workers finish independently; only small descriptors need to wait for source order
     let items = std::mem::take(batch).into_iter().enumerate().collect();
     process_ordered(
         pool,
         items,
-        |(_, pending), active| admission::admit(pending, active, context),
+        |(_, pending), active| {
+            // Drain the preceding workers before a cross-session search, then wait
+            // for its result to be emitted before admitting another worker
+            if context.memory.is_some() && active > 0 && (exclusive || pending.multi_session) {
+                return Ok(None);
+            }
+            exclusive = pending.multi_session;
+            admission::admit(pending, active, context)
+        },
         |(index, mut pending), working_set| {
             let recovery = pending.recover(context, working_set.memory())?;
             let PendingCase {

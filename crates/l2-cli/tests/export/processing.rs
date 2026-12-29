@@ -502,6 +502,44 @@ fn batch_case(
 }
 
 #[test]
+fn concurrent_case_forecasts_flush_a_batch_before_exhausting_headroom() -> TestResult {
+    use l2_workbench::job::MemoryBudget;
+    let memory = MemoryBudget::new(512 * 1024 * 1024);
+    // Each startup can reserve two 16 MiB reports before building more evidence
+    let mut batch = Vec::new();
+    for count in 1..=4 {
+        batch.push(batch_case(&memory, 0)?);
+        assert_eq!(
+            super::super::processing::batch_ready(&mut batch, 20, Some(&memory))?,
+            count == 4
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_size_tracks_live_headroom() -> TestResult {
+    use l2_workbench::job::{MemoryBudget, MemoryClass};
+    let mib = 1024 * 1024;
+    let memory = MemoryBudget::new(512 * mib);
+    let mut batch = [batch_case(&memory, 0)?];
+    // Index and cache leases can outlive many batches
+    let retained = memory.try_reserve(MemoryClass::Base, 400 * mib)?;
+    assert!(super::super::processing::batch_ready(
+        &mut batch,
+        8,
+        Some(&memory)
+    )?);
+    drop(retained);
+    assert!(!super::super::processing::batch_ready(
+        &mut batch,
+        8,
+        Some(&memory)
+    )?);
+    Ok(())
+}
+
+#[test]
 fn pending_case_growth_threshold() -> TestResult {
     use l2_workbench::job::{MemoryBudget, MemoryClass};
 

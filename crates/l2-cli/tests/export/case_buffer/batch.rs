@@ -44,6 +44,10 @@ fn pending_case(memory: &MemoryBudget, index: usize) -> Result<PendingCase, Box<
             )?;
         }
     }
+    flow_case(case, source_id, index)
+}
+
+fn flow_case(case: Case, source_id: String, index: usize) -> Result<PendingCase, Box<dyn Error>> {
     let flow = Flow {
         id: i64::try_from(index + 1)?,
         source_id,
@@ -121,6 +125,50 @@ fn recover_batch(
     assert_eq!(snapshot.buffered_cases.current_snapshot_bytes, 0);
     assert_eq!(std::fs::read_dir(root)?.count(), 0);
     Ok((identities, snapshot.buffered_cases))
+}
+
+#[test]
+fn multi_session_recovery_drains_workers_before_and_after() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let options = RecoveryOptions::default();
+    let memory = MemoryBudget::new(options.memory_limit);
+    let context = RecoveryContext {
+        cache: None,
+        job: None,
+        memory: Some(&memory),
+        options: &options,
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+    let mut batch = Vec::new();
+    // Place a cross-session search between ordinary flows to exercise both boundaries
+    for (index, sessions) in [1, 3, 1].into_iter().enumerate() {
+        let mut case = Case::with_memory_budget(&memory)?;
+        let source = case.add_source("small.pcap", "capture", 1, &sha256(b"x"), None)?;
+        for episode in 0..sessions {
+            case.add_node("tcp_episode", None, Vec::new(), json!({"index":episode}))?;
+        }
+        batch.push(flow_case(case, source, index)?);
+        if index < 2 {
+            assert_eq!(
+                crate::export::processing::batch_ready(&mut batch, 3, Some(&memory))?,
+                index == 1
+            );
+        }
+    }
+    let mut ids = Vec::new();
+    process_case_batch(&mut batch, &pool, root.path(), &context, |case| {
+        ids.push(
+            case.scope
+                .get("flow_id")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or("missing flow")?,
+        );
+        Ok(())
+    })?;
+    assert_eq!(ids, [1, 2, 3]);
+    assert_eq!(memory.snapshot()?.working_sets.peak_active_cases, 1);
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    Ok(())
 }
 
 #[test]
