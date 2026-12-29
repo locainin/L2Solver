@@ -411,6 +411,7 @@ fn format_record_discovery_omission(
     }
 }
 
+// Render the reason before unbounded ID lists so bounded text reports keep the cause
 fn format_budget_omission(f: &mut fmt::Formatter<'_>, omission: &RecoveryOmission) -> fmt::Result {
     match omission {
         RecoveryOmission::ResourceExhausted {
@@ -422,9 +423,10 @@ fn format_budget_omission(f: &mut fmt::Formatter<'_>, omission: &RecoveryOmissio
             requested,
         } => write!(
             f,
-            "{} for input nodes {input_node_ids:?} stopped at the {} limit {limit} (used {used}, requested {requested})",
+            "{} stopped at the {} limit {limit} (used {used}, requested {requested}) for {} input nodes {input_node_ids:?}",
             task_label(task),
-            resource_label(*resource)
+            resource_label(*resource),
+            input_node_ids.len()
         ),
         RecoveryOmission::TransformProposalAssociations {
             report_node_id,
@@ -444,8 +446,9 @@ fn format_budget_omission(f: &mut fmt::Formatter<'_>, omission: &RecoveryOmissio
             work_bytes,
         } => write!(
             f,
-            "{} for input nodes {input_node_ids:?} used {work_bytes} bytes and reached the stage work limit {limit}",
-            task_label(task)
+            "{} used {work_bytes} bytes and reached the stage work limit {limit} for {} input nodes {input_node_ids:?}",
+            task_label(task),
+            input_node_ids.len()
         ),
         RecoveryOmission::StageOutputLimit {
             task,
@@ -454,8 +457,9 @@ fn format_budget_omission(f: &mut fmt::Formatter<'_>, omission: &RecoveryOmissio
             requested,
         } => write!(
             f,
-            "{} for input nodes {input_node_ids:?} requested {requested} output bytes and reached the stage output limit {limit}",
-            task_label(task)
+            "{} requested {requested} output bytes and reached the stage output limit {limit} for {} input nodes {input_node_ids:?}",
+            task_label(task),
+            input_node_ids.len()
         ),
         _ => Err(fmt::Error),
     }
@@ -493,7 +497,8 @@ fn format_content_omission(f: &mut fmt::Formatter<'_>, omission: &RecoveryOmissi
             error,
         } => write!(
             f,
-            "record assembly on input nodes {input_node_ids:?} was omitted ({error})"
+            "record assembly was omitted ({error}) for {} input nodes {input_node_ids:?}",
+            input_node_ids.len()
         ),
         RecoveryOmission::RecordInputRejected {
             input_index,

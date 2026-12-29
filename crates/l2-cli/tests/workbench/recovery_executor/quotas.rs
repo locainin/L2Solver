@@ -508,3 +508,21 @@ fn late_shallow_context_is_separate() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn large_cohort_diagnostics_keep_the_reason_before_node_ids() {
+    let omission = RecoveryOmission::ResourceExhausted {
+        task: RecoveryTask::RecordDiscovery,
+        input_node_ids: (1..=10_000).collect(),
+        resource: RecoveryResource::EvidenceEdges,
+        limit: MAX_EDGES,
+        used: MAX_EDGES,
+        requested: 10_000,
+    };
+    let rendered = omission.to_string();
+    let prefix = rendered.split('[').next().unwrap_or_default();
+    assert!(prefix.contains("evidence edge limit"));
+    assert!(prefix.contains("requested 10000"));
+    assert!(prefix.contains("10000 input nodes"));
+    assert!(rendered.ends_with("9999, 10000]"));
+}
