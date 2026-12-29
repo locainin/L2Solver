@@ -1,8 +1,5 @@
 //! Read bounded Linux memory observations without changing kernel limits
 
-mod monitor;
-pub(super) use monitor::{Monitor, observe};
-
 #[cfg(test)]
 #[path = "../../tests/recovery_job/system_memory.rs"]
 mod tests;
@@ -98,18 +95,7 @@ impl Reader {
                 oom_kill: oom_kill.ok_or_else(invalid)?,
             },
         };
-        for (index, directory) in self.hierarchy.iter().enumerate() {
-            let mount_root = index + 1 == self.hierarchy.len();
-            let maximum = limit(&directory.join("memory.max"), mount_root)?;
-            let high = limit(&directory.join("memory.high"), mount_root)?;
-            if maximum.is_none() && high.is_none() {
-                continue;
-            }
-            let used = if index == 0 {
-                current
-            } else {
-                integer(text(&directory.join("memory.current"), MAX_PROC_BYTES)?.trim())?
-            };
+        self.visit_limits(Some(current), |maximum, high, used| {
             inherit(&mut sample.effective_max_bytes, maximum);
             inherit(&mut sample.effective_high_bytes, high);
             inherit(
@@ -120,8 +106,42 @@ impl Reader {
                 &mut sample.high_headroom_bytes,
                 high.map(|limit| limit.saturating_sub(used)),
             );
-        }
+        })?;
         Ok(Some(sample))
+    }
+
+    // Charge each ancestor's full usage, including siblings outside the leaf
+    fn visit_limits(
+        &self,
+        leaf_usage: Option<u64>,
+        mut visit: impl FnMut(Option<u64>, Option<u64>, u64),
+    ) -> io::Result<()> {
+        for (index, directory) in self.hierarchy.iter().enumerate() {
+            let mount_root = index + 1 == self.hierarchy.len();
+            // A child without a delegated controller can still inherit a parent limit
+            if leaf_usage.is_none() && !directory.join("memory.current").try_exists()? {
+                // A vanished mount or a partial controller must not look unlimited
+                if !directory.is_dir()
+                    || directory.join("memory.max").try_exists()?
+                    || directory.join("memory.high").try_exists()?
+                {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            let maximum = limit(&directory.join("memory.max"), mount_root)?;
+            let high = limit(&directory.join("memory.high"), mount_root)?;
+            if maximum.is_none() && high.is_none() {
+                continue;
+            }
+            let used = if let (0, Some(current)) = (index, leaf_usage) {
+                current
+            } else {
+                integer(text(&directory.join("memory.current"), MAX_PROC_BYTES)?.trim())?
+            };
+            visit(maximum, high, used);
+        }
+        Ok(())
     }
 }
 
@@ -292,12 +312,7 @@ fn parse_status_rss(text: &str) -> io::Result<(u64, u64)> {
         if target.is_some() {
             return Err(invalid());
         }
-        let mut words = rest.split_whitespace();
-        let amount = integer(words.next().ok_or_else(invalid)?)?;
-        if words.next() != Some("kB") || words.next().is_some() {
-            return Err(invalid());
-        }
-        *target = Some(amount.checked_mul(1024).ok_or_else(invalid)?);
+        *target = Some(kibibytes(rest)?);
     }
     Ok((rss.ok_or_else(invalid)?, peak_rss.ok_or_else(invalid)?))
 }
@@ -313,4 +328,36 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "invalid Linux memory observation",
     )
+}
+
+fn kibibytes(rest: &str) -> io::Result<u64> {
+    let mut words = rest.split_whitespace();
+    let amount = integer(words.next().ok_or_else(invalid)?)?;
+    if words.next() != Some("kB") || words.next().is_some() {
+        return Err(invalid());
+    }
+    amount.checked_mul(1024).ok_or_else(invalid)
+}
+
+pub(crate) fn automatic_limit(proc_root: &Path) -> io::Result<u64> {
+    let info = text(&proc_root.join("meminfo"), MAX_PROC_BYTES)?;
+    let mut fields = info
+        .lines()
+        .filter_map(|line| line.strip_prefix("MemAvailable:"));
+    let mut available = kibibytes(fields.next().ok_or_else(invalid)?)?;
+    if fields.next().is_some() {
+        return Err(invalid());
+    }
+    Reader::open(&proc_root.join("self"))?.visit_limits(None, |maximum, high, used| {
+        for limit in [maximum, high].into_iter().flatten() {
+            available = available.min(limit.saturating_sub(used));
+        }
+    })?;
+
+    // Only the resolved bucket enters recovery policy, cache keys and published metadata
+    let mib = (available / 4) >> 20;
+    let exponent = mib
+        .checked_ilog2()
+        .ok_or_else(|| io::Error::other("less than 4 MiB of available memory headroom"))?;
+    Ok((1_u64 << exponent) << 20)
 }

@@ -317,6 +317,7 @@ pub(super) fn with_summary(
     let mut limitations = LimitationSpool::new(stg)?;
     let mut summary = Summary {
         capture: &cap,
+        memory_limit: RecoveryOptions::default().memory_limit,
         completion: &completion,
         coverage: &full,
         discovery,

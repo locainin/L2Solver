@@ -28,6 +28,7 @@ fn exports_named_artifact() -> TestResult {
         &[
             "1",
             "Packets:",
+            "Recovery memory budget:",
             "Recovery input-byte ceiling per input item:",
             "Recovery output-byte ceiling per candidate result:",
             "Default recovery search exhaustiveness within the declared plan: 1 exhaustive, 0 non-exhaustive flow Cases; not applicable (no cohort Cases)",

@@ -31,6 +31,7 @@ use std::{
 
 pub(super) struct Summary<'a> {
     pub(super) capture: &'a Path,
+    pub(super) memory_limit: u64,
     pub(super) completion: &'a ExportCompletion,
     pub(super) coverage: &'a workbench::full_source::FullSourceCoverage,
     pub(super) discovery: DiscoveryCoverage,
@@ -59,6 +60,12 @@ pub(super) fn write_summary(
     let mut output = BufWriter::new(File::create_new(directory.join("summary.txt"))?);
     writeln!(output, "L2Solver capture export")?;
     write_export_completion(&mut output, summary.completion)?;
+    writeln!(
+        output,
+        "Recovery memory budget: {} bytes ({} MiB)",
+        summary.memory_limit,
+        summary.memory_limit >> 20
+    )?;
     write_source_identity(&mut output, summary)?;
     write_flow_status(&mut output, summary)?;
     write_cohort_status(&mut output, summary)?;

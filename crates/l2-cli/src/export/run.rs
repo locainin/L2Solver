@@ -248,6 +248,7 @@ fn finalize_staged_reports(
     {
         let mut summary = Summary {
             capture: &options.capture,
+            memory_limit: options.recovery.memory_limit,
             completion,
             coverage: &collected.coverage,
             discovery: *discovery,

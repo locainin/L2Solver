@@ -170,3 +170,70 @@ fn a_mount_root_is_removed_before_resolving_the_visible_hierarchy() -> TestResul
     );
     Ok(())
 }
+
+#[test]
+fn automatic_budget_tracks_host_and_each_groups_own_usage() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let mount = temporary.path().join("groups");
+    let proc = temporary.path().join("self");
+    let info = temporary.path().join("meminfo");
+    let mib = 1_u64 << 20;
+    proc_files(&proc, &mount, "/job")?;
+    group(&mount, 300 * mib, "max", &(600 * mib).to_string())?;
+    group(
+        &mount.join("job"),
+        20 * mib,
+        &(580 * mib).to_string(),
+        "max",
+    )?;
+    fs::write(&info, "MemAvailable: 8388608 kB\n")?;
+    assert_eq!(super::automatic_limit(temporary.path())?, 64 * mib);
+    fs::write(mount.join("memory.high"), "max")?;
+    assert_eq!(super::automatic_limit(temporary.path())?, 128 * mib);
+    for available in [131_072, 131_073, 262_143] {
+        fs::write(&info, format!("MemAvailable: {available} kB\n"))?;
+        assert_eq!(super::automatic_limit(temporary.path())?, 32 * mib);
+    }
+    fs::write(&info, "MemAvailable: 4095 kB\n")?;
+    assert!(super::automatic_limit(temporary.path()).is_err());
+    fs::write(&info, "MemAvailable: 8388608 kB\n")?;
+    fs::write(mount.join("memory.high"), "0")?;
+    assert!(super::automatic_limit(temporary.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn automatic_budget_validates_available_memory_without_cgroups() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let proc = temporary.path().join("self");
+    fs::create_dir(&proc)?;
+    fs::write(proc.join("cgroup"), "5:cpu:/legacy\n")?;
+    fs::write(proc.join("mountinfo"), "")?;
+    let info = temporary.path().join("meminfo");
+    fs::write(&info, "MemFree: 0 kB\nMemAvailable: 8388608 kB\n")?;
+    assert_eq!(super::automatic_limit(temporary.path())?, 2_u64 << 30);
+    for bad in [
+        "",
+        "1 MB",
+        "18446744073709551615 kB",
+        "4 kB\nMemAvailable: 4 kB",
+    ] {
+        fs::write(&info, format!("MemAvailable: {bad}\n"))?;
+        assert!(super::automatic_limit(temporary.path()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_budget_requires_a_visible_leaf_even_without_delegation() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let mount = temporary.path().join("groups");
+    let root = temporary.path();
+    proc_files(&root.join("self"), &mount, "/job")?;
+    fs::write(root.join("meminfo"), "MemAvailable: 8388608 kB\n")?;
+    group(&mount, 0, "268435456", "max")?;
+    assert!(super::automatic_limit(root).is_err());
+    fs::create_dir(mount.join("job"))?;
+    assert_eq!(super::automatic_limit(root)?, 64 << 20);
+    Ok(())
+}

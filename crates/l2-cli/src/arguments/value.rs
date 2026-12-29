@@ -204,3 +204,19 @@ pub(super) const fn limit(
         (Some(_), Some(_)) => Err("--duration and --packets are mutually exclusive"),
     }
 }
+
+#[cfg(feature = "workbench")]
+pub(super) fn memory_limit(value: &str) -> Result<u64, String> {
+    if value != "auto" {
+        return parse_byte_size(value);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::system_memory::automatic_limit(std::path::Path::new("/proc"))
+            .map_err(|error| format!("cannot size recovery memory automatically ({error}). Set --memory-limit SIZE explicitly"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(super::model::RecoveryOptions::default().memory_limit)
+    }
+}

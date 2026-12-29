@@ -293,12 +293,12 @@ pub struct RecoveryOptions {
     /// Increase diagnostic detail; repeat for more detail
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     pub verbosity: u8,
-    /// Set the recovery memory limit using bytes, KB/MB/GB/TB, or KiB/MiB/GiB/TiB
+    /// Recovery budget in bytes, KB/MB/GB/TB or KiB/MiB/GiB/TiB. Linux auto uses available memory (`MemAvailable`, cgroup headroom)
     #[arg(
         long,
         value_name = "SIZE",
-        default_value = format!("{}MiB", RecoveryOptions::MEMORY_MIB),
-        value_parser = super::value::parse_byte_size
+        default_value = "auto",
+        value_parser = super::value::memory_limit
     )]
     pub memory_limit: u64,
     /// Set the aggregate byte limit for refinement source and manifest reads

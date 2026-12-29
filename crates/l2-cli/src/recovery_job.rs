@@ -3,7 +3,11 @@
 mod cache;
 mod checkpoint;
 #[cfg(target_os = "linux")]
-pub mod system_memory;
+pub mod system_memory {
+    mod monitor;
+    pub use l2_cli::system_memory::{Reader, field, hierarchy, read_bounded};
+    pub(super) use monitor::{Monitor, observe};
+}
 pub use cache::RecoveryCache;
 
 use crate::{

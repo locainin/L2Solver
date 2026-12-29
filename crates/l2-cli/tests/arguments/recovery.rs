@@ -65,15 +65,21 @@ fn extraction_uses_shared_recovery_defaults() -> Result<(), Box<dyn std::error::
     let Command::Refine(refine) = parse_from(["l2solver", "refine", "source.bin"])? else {
         return Err("refinement command".into());
     };
-    assert_eq!(
-        options.recovery,
-        l2_cli::arguments::RecoveryOptions::default()
-    );
-    assert_eq!(refine.recovery, options.recovery);
+    // Separate invocations can straddle a memory bucket boundary
+    for recovery in [&options.recovery, &refine.recovery] {
+        assert!(recovery.memory_limit.is_power_of_two());
+        assert!(recovery.memory_limit >= 1 << 20);
+        assert_eq!(
+            *recovery,
+            l2_cli::arguments::RecoveryOptions {
+                memory_limit: recovery.memory_limit,
+                ..Default::default()
+            }
+        );
+    }
     assert_eq!(options.recovery.profile, RecoveryProfile::Normal);
     assert_eq!(options.recovery.progress, ProgressMode::Auto);
     assert_eq!(options.recovery.jobs, None);
-    assert_eq!(options.recovery.memory_limit, 512 * 1024 * 1024);
     assert_eq!(options.recovery.source_read_limit, 4 * 1024 * 1024 * 1024);
     assert_eq!(options.recovery.cache_max_bytes, 2 * 1024 * 1024 * 1024);
     assert!(!options.recovery.refresh);
@@ -260,5 +266,24 @@ fn recovery_profiles_use_stable_snake_case_serialization() -> Result<(), Box<dyn
     assert_eq!(serde_json::to_value(RecoveryProfile::Fast)?, "fast");
     assert_eq!(serde_json::to_value(RecoveryProfile::Normal)?, "normal");
     assert_eq!(serde_json::to_value(RecoveryProfile::Deep)?, "deep");
+    Ok(())
+}
+
+#[test]
+fn recovery_memory_help_and_explicit_limits() -> Result<(), Box<dyn std::error::Error>> {
+    for name in ["extract", "refine"] {
+        let help = parse_from(["l2solver", name, "--help"])
+            .err()
+            .ok_or("missing help")?
+            .to_string();
+        assert!(help.contains("MemAvailable") && help.contains("[default: auto]"));
+        let parsed = parse_from(["l2solver", name, "input", "--memory-limit", "1234567"])?;
+        let limit = match parsed {
+            Command::Export(options) => options.recovery.memory_limit,
+            Command::Refine(options) => options.recovery.memory_limit,
+            _ => return Err("unexpected command".into()),
+        };
+        assert_eq!(limit, 1_234_567);
+    }
     Ok(())
 }
