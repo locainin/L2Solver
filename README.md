@@ -72,7 +72,7 @@ l2solver assess traffic.pcapng --format html --output report.html --evidence --f
 | `history` and `air-history` | 4,096 occupied windows, each 1,000 ms by default |
 | `aggregate` | 2–16 sensor reports, each at most 32 MiB |
 | `evidence` | Up to 1 GiB of combined payloads, 256 artifacts and 1,024 links. PEM keys must be nonempty and at most 64 KiB. |
-| `extract` and `refine` | Configurable defaults of 512 MiB for recovery memory and 2 GiB for stage files. Refinement allows 4 GiB of source reads by default. |
+| `extract` and `refine` | Recovery memory defaults to automatic sizing on Linux and 512 MiB elsewhere. Stage files default to 2 GiB. Refinement allows 4 GiB of source reads by default. |
 
 The streaming commands keep their own retention limits. The library's default `CaptureSource::new` reader still limits input to 1,000,000 records and 256 MiB. A recovery memory budget covers the specified work and does not cap total process RSS.
 
@@ -107,6 +107,16 @@ l2solver refine suspect.bin --dry-run
 l2solver workbench index capture.pcapng --directory case-index
 l2solver workbench indexed case-index relationships
 ```
+
+**Memory.** On Linux, `--memory-limit auto` takes one quarter of the smaller of `MemAvailable` and the remaining headroom under each visible cgroup v2 high or maximum limit. It rounds down to a power of two in MiB. For example, 14 GiB available gives a 2 GiB recovery budget. This is a ceiling for tracked allocations. Streams, candidate files, evidence and parallel work can together exceed the capture size. Check `summary.txt` for the selected budget. Use an explicit value such as `--memory-limit 2GiB` for repeatable settings across runs. A change in the resolved budget can require `--refresh` for an existing output directory.
+
+**TCP coverage.** The default per-range limits are 4 MiB and 4,096 observations, including control packets and retransmissions. The application parsers accept contiguous inputs up to the same 4 MiB ceiling. A single evidence node can retain up to 4,096 source ranges. The overall Case limit stays at 131,072 ranges. Older readers that enforce the previous 1,024-range ceiling can reject evidence containing larger nodes.
+
+**File recovery.** L2Solver searches contiguous data and selected archive members for PDF, GIF, JPEG, boxed JPEG XL, RIFF/WAVE, MP3 and MP4 boundaries. It checks structure without decoding pixels or playing media. A bare JPEG XL signature is a hint only on an already bounded object. Complete HTTP bodies, FTP candidates and validated archive members retain their original bytes even when the type is unknown. The summary and manifest flag conflicting member extensions, some one-byte header differences and possible GIF or JPEG files with replaced headers. The exporter never repairs the original bytes.
+
+An `extract` exit status of **3** means the export is partial. Check the incomplete components at the top of `summary.txt`. If a protocol parser reaches a separate limit, `limitations.txt` identifies the parser and the limit. The `application_checks` evidence records the untested ranges. If `recovery_memory` appears, retry with `l2solver extract traffic.pcapng --output recovered --refresh --jobs 1`. The previous export is retained. A capture with missing packets can remain partial even after a successful retry.
+
+`--no-cache` skips recovery cache reads and writes. An existing matching output directory can still be reused. Use `--refresh` to recompute it.
 
 > [!CAUTION]
 > **Treat recovered files as untrusted.** Review `recovered/summary.txt` and `recovered/manifest.json` before opening extracted files.
@@ -169,6 +179,8 @@ L2Solver forbids `unsafe` in its own Rust code. The CLI runs unprivileged and de
 </details>
 
 ---
+
+On Linux with a systemd user session, run [the extraction regression suite](scripts/test-extraction.sh) with `scripts/test-extraction.sh`. It starts the tests in a neutral scope inside the current slice so the TShark tests can exercise both permitted and refused launches.
 
 Run `l2solver --help` or `l2solver <command> --help` for full usage.
 
