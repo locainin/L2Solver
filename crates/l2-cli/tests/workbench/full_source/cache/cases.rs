@@ -262,7 +262,12 @@ fn charged_native_analysis_misses_legacy_json_but_reuses_the_capture_index() -> 
 
 #[test]
 fn native_case_rebuilds_old_snapshots() -> TestResult {
-    for (version, algorithm) in [(3, "l2-native-case-v3"), (5, "l2-native-case-v5")] {
+    for (version, algorithm) in [
+        (3, "l2-native-case-v3"),
+        (5, "l2-native-case-v5"),
+        (6, "l2-native-case-v6"),
+        (7, "l2-native-case-v6"),
+    ] {
         let directory = tempfile::tempdir()?;
         let (capture, cache) = prepare_capture(directory.path())?;
         let indexed =

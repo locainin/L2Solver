@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const NATIVE_CASE_STAGE: &str = "native_case";
-const NATIVE_CASE_ALGORITHM: &str = "l2-native-case-v6";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +56,7 @@ pub fn investigate_flow(
     let key = StageKey::new(
         NATIVE_CASE_STAGE,
         NATIVE_CASE_VERSION,
-        NATIVE_CASE_ALGORITHM,
+        format!("l2-native-case-v{NATIVE_CASE_VERSION}"),
         &policy,
         &source,
         &[],
