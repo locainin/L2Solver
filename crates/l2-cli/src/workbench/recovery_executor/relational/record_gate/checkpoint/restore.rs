@@ -74,7 +74,7 @@ impl<'ctx, 'bytes> SchemaCacheRestoreContext<'ctx, 'bytes> {
             stored_samples: &context.samples,
             report,
             relational_limits,
-            schema_limits: executor.policy.record_schema_proposal_limits,
+            schema_limits: executor.policy.nested_record_limits(),
             artifact_policy: executor.policy.artifact_validation_policy,
             maximum_checkpoint_bytes,
             maximum_workspace_bytes,

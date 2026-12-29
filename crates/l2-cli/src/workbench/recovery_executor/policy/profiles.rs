@@ -115,8 +115,16 @@ fn run_preflight_scan<T>(
     }
 }
 
+#[cfg(test)]
 pub(in crate::workbench::recovery_executor) fn normal_policy(
     case: &Case,
+) -> Result<RecoveryExecutionPolicy, RecoveryExecutionError> {
+    size_policy(case, RecordSchemaProposalLimits::default())
+}
+
+fn size_policy(
+    case: &Case,
+    record_schema_proposal_limits: RecordSchemaProposalLimits,
 ) -> Result<RecoveryExecutionPolicy, RecoveryExecutionError> {
     let decode_work_bytes = DerivationLimits::default().max_work_bytes;
     let max_input_bytes = case
@@ -133,7 +141,6 @@ pub(in crate::workbench::recovery_executor) fn normal_policy(
             let work = framing_scan_work(&plan);
             Ok((Arc::new(plan), work))
         })?;
-    let record_schema_proposal_limits = RecordSchemaProposalLimits::default();
     let record_discovery_plan = run_preflight_scan(scan_bounds.record, "record discovery", || {
         let plan = collect_record_plan(case)?;
         let work = record_scan_work(&plan);
@@ -174,7 +181,28 @@ pub(in crate::workbench::recovery_executor) fn policy_for_profile(
         return Err(invalid_policy("recovery memory limit must be positive"));
     }
 
-    let mut policy = normal_policy(case)?;
+    // Size the plan before computing work bounds so post-framing scans and
+    // restored jobs use the same ceilings as the executor
+    let mut limits = RecordSchemaProposalLimits::default();
+    if profile != RecoveryProfile::Fast {
+        // Budget two lists of input IDs per potential survivor. Keep seven
+        // eighths for source data, parser state, queued work and reports
+        let row_bytes = 2 * size_of::<u64>() * limits.discovery.max_survivors;
+        let rows = memory_limit / 8 / row_bytes;
+        limits.discovery.max_messages = rows.clamp(limits.discovery.max_messages, MAX_NODES);
+        // A pair may need a 512-byte proposal entry. Allow at most 1/128 of
+        // memory for those entries, with an independent CPU ceiling
+        let pairs = memory_limit / 128 / 512;
+        limits.max_pair_checks = pairs.clamp(limits.max_pair_checks, MAX_NODES);
+    }
+    let mut policy = size_policy(case, limits)?;
+    if profile != RecoveryProfile::Fast {
+        // Keep the existing small-job ceiling. Allow one extra queue slot per
+        // 16 KiB of capacity up to the total number of admissible tasks
+        let resources = &mut policy.resources;
+        resources.max_frontier =
+            (memory_limit / (16 * 1024)).clamp(resources.max_frontier, resources.max_candidates);
+    }
     if profile == RecoveryProfile::Deep {
         policy.relational_transform_plan = relational_plan_for_profile(
             RecoveryProfile::Normal,
@@ -342,6 +370,7 @@ fn execution_resource_budgets(
         source_work.max_candidate_bytes,
         max_output_bytes,
         max_work_bytes,
+        embedded_child_tasks.len().max(expanded_child_tasks.len()),
         parent_task_multiplicity,
     )?;
     Ok((resources, max_work_bytes, max_scan_work_bytes_per_input))
@@ -486,9 +515,15 @@ fn default_resource_policy(
     max_total_input_bytes: usize,
     max_output_bytes: usize,
     max_work_bytes: usize,
+    tasks_per_node: usize,
     parent_task_multiplicity: usize,
 ) -> Result<RecoveryResourcePolicy, RecoveryExecutionError> {
     let max_depth = MAX_ZIP_DEPTH;
+    // A negative check consumes a task identity but produces no evidence node
+    // Keep the live frontier bounded independently of completed task history
+    let max_candidates = MAX_NODES
+        .checked_mul(tasks_per_node)
+        .ok_or_else(|| invalid_policy("recovery candidate allowance overflow"))?;
     // One evidence relationship may feed several independent recovery operations
     let max_parent_links = MAX_EDGES
         .checked_mul(parent_task_multiplicity)
@@ -509,7 +544,7 @@ fn default_resource_policy(
         })?
         .min(MAX_EDGES);
     Ok(RecoveryResourcePolicy {
-        max_candidates: MAX_NODES,
+        max_candidates,
         max_frontier: MAX_NODES,
         max_inputs_per_candidate: MAX_NODES,
         max_origins_per_candidate: MAX_NODES,
@@ -518,13 +553,13 @@ fn default_resource_policy(
         max_depth,
         max_output_bytes,
         max_work_bytes,
-        max_candidate_task_identity_bytes: candidate_task_identity_byte_budget(MAX_NODES)?,
+        max_candidate_task_identity_bytes: candidate_task_identity_byte_budget(max_candidates)?,
         max_transform_proposal_identity_bytes: transform_proposal_identity_byte_budget(
             max_transform_proposal_associations,
         )?,
         max_transform_proposal_associations,
         max_parent_links,
-        max_lineage_work: lineage_work_allowance(MAX_NODES, max_parent_links, max_depth)?,
+        max_lineage_work: lineage_work_allowance(max_candidates, max_parent_links, max_depth)?,
         max_context_aliases,
         max_pending_origin_links: MAX_EDGES,
     })

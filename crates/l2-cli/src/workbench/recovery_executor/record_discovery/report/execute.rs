@@ -136,7 +136,11 @@ impl Executor<'_> {
             )?;
             let family_reports =
                 if matches!(&context.key.origin, RecordCohortOrigin::TcpMaterialized) {
-                    self.analyze_message_families(&context, &mut analysis, proposal_limits)?
+                    self.analyze_message_families(
+                        &context,
+                        &mut analysis,
+                        self.policy.nested_record_limits(),
+                    )?
                 } else {
                     Vec::new()
                 };

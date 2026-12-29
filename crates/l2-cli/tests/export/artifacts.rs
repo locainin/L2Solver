@@ -604,8 +604,12 @@ fn basic_capture_edge_cases_sibling_empty_partial_invalid_and_existing() -> Test
 
 #[test]
 fn exports_ftp_boundary_candidate() -> TestResult {
-    let run = Run::missing_tshark("ftp.pcap", &capture_with_ftp_candidate(FTP_BODY)?, &[])?;
-    run.assert_code(3);
+    let run = Run::missing_tshark(
+        "ftp.pcap",
+        &capture_with_ftp_candidate(FTP_BODY)?,
+        &["--memory-limit", "4GiB"],
+    )?;
+    run.assert_code(0);
     let artifact = run.single_artifact()?;
     assert_eq!(
         artifact.file_name().and_then(|n| n.to_str()),
@@ -618,7 +622,8 @@ fn exports_ftp_boundary_candidate() -> TestResult {
         &summary,
         &[
             "Per-flow native analysis: complete",
-            "- recovery:",
+            "Overall export: complete (exit status 0)",
+            "Recovery omission entries: 0",
             "TShark export: partial",
             "TShark objects exported: 0",
             "TShark issue: TShark executable not found: tshark",

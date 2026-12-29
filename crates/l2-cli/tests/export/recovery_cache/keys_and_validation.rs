@@ -92,7 +92,7 @@ fn cache_key_does_not_reuse_results_without_xor_discovery() -> Result<(), Box<dy
 #[test]
 fn stale_recovery_rebuild() -> Result<(), Box<dyn Error>> {
     // Older entries may contain obsolete searches or skips caused by transient memory pressure
-    for version in (4..=30).chain([32, 33]) {
+    for version in (4..=30).chain(32..super::super::RECOVERY_STAGE_VERSION) {
         assert_previous_recovery_recomputed(version)?;
     }
     Ok(())
@@ -121,7 +121,7 @@ fn assert_previous_recovery_recomputed(version: u32) -> Result<(), Box<dyn Error
         .push("previous algorithm omitted 720 length checks".into());
     previous.coverage.omissions = u64::try_from(previous.omissions.len())?;
     old_case.add_node("previous_algorithm_marker", None, Vec::new(), json!({}))?;
-    let previous_key = if matches!(version, 32 | 33) {
+    let previous_key = if version >= 32 {
         prior_three_format_key(&scope, &options, version)?
     } else {
         previous_recovery_key(&scope, &options, version)?

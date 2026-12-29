@@ -73,7 +73,8 @@ fn large_source_reaches_discovery() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(
         policy.resources.max_lineage_work,
-        (3 * MAX_NODES + 2 * policy.resources.max_parent_links) * (policy.resources.max_depth + 1)
+        (3 * policy.resources.max_candidates + 2 * policy.resources.max_parent_links)
+            * (policy.resources.max_depth + 1)
     );
     let resources = policy.resources;
 

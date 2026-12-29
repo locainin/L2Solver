@@ -85,6 +85,21 @@ pub(in crate::workbench::recovery_executor) struct RecoveryExecutionPolicy {
 }
 
 impl RecoveryExecutionPolicy {
+    // Nested searches share a fixed amount of work across many groups. A larger
+    // uniform search must not let early groups starve later candidates
+    pub(in crate::workbench::recovery_executor) fn nested_record_limits(
+        &self,
+    ) -> RecordSchemaProposalLimits {
+        let mut limits = self.record_schema_proposal_limits;
+        let defaults = RecordSchemaProposalLimits::default();
+        limits.discovery.max_messages = limits
+            .discovery
+            .max_messages
+            .min(defaults.discovery.max_messages);
+        limits.max_pair_checks = limits.max_pair_checks.min(defaults.max_pair_checks);
+        limits
+    }
+
     pub(in crate::workbench::recovery_executor) fn bind_restored_case(
         &mut self,
         case: &Case,

@@ -46,7 +46,7 @@ impl<'a> CandidateGate<'a> {
             samples,
             &context.samples,
             context.key.framing_rule_json == RAW_RUN_FRAMING_RULE,
-            executor.policy.record_schema_proposal_limits,
+            executor.policy.nested_record_limits(),
             executor.policy.artifact_validation_policy,
             job,
         );

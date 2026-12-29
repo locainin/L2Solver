@@ -122,10 +122,11 @@ pub(super) fn prior_three_format_key(
     options: &RecoveryOptions,
     version: u32,
 ) -> Result<StageKey, Box<dyn Error>> {
-    // The last two stage versions used different native Case formats
+    // Keep each historical stage paired with its original native Case format
     let native = match version {
         32 => 5,
         33 => 6,
+        34 => 7,
         _ => return Err("unknown recovery policy fixture".into()),
     };
     let policy = json!({
