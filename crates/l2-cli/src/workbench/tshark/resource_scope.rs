@@ -125,6 +125,9 @@ impl ResourceScope {
             [
                 "--user".to_owned(),
                 "--scope".to_owned(),
+                // Retain the caller's slice accounting. The gate still checks every
+                // parent limit because the launching scope itself can be narrower
+                "--slice-inherit".to_owned(),
                 "--collect".to_owned(),
                 "--quiet".to_owned(),
                 "--no-ask-password".to_owned(),

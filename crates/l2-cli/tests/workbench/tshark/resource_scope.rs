@@ -92,6 +92,7 @@ fn run_parent_case(test_name: &str, mode: &str, tasks: &str) -> TestResult {
         .args([
             "--user",
             "--scope",
+            "--slice-inherit",
             "--quiet",
             "--expand-environment=no",
             "--property=MemoryMax=infinity",
@@ -403,6 +404,7 @@ fn run_scope_child(limited_parent: bool) -> TestResult {
 }
 
 fn assert_scope_launcher(launch: &Launch) -> TestResult {
+    assert!(launch.arguments.iter().any(|arg| arg == "--slice-inherit"));
     let executable = fs::metadata(&launch.executable)?;
     let setpriv = fs::metadata("/usr/bin/setpriv")?;
     assert_eq!(
