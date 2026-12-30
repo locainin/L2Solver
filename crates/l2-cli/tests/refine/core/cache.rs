@@ -242,14 +242,14 @@ fn result_directory_reuse_quiet_stale_versions_strict_mutation_and_refresh() -> 
     assert!(run(&q_opts, &mut fresh)? && run(&q_opts, &mut reused)?);
     assert_eq!((fresh.len(), reused.len()), (0, 0));
 
-    // Stale publication (v11) & analyzer (v14) versions rejected
+    // Reject publications and analyzer data from the preceding versions
     let manifest_path = out.join("manifest.json");
     let orig_manifest = fs::read(&manifest_path)?;
     for (pointer, stale) in [
-        ("/l2solver_result/identity/algorithm_version", json!(11)),
+        ("/l2solver_result/identity/algorithm_version", json!(17)),
         (
             "/l2solver_result/identity/settings/analyzer_algorithm_version",
-            json!(14),
+            json!(15),
         ),
     ] {
         let mut m: Value = serde_json::from_slice(&orig_manifest)?;

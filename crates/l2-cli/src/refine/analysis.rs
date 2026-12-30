@@ -1,6 +1,7 @@
 //! Bounded artifact analysis, per-input caching, and evidence-case construction
 
 mod cache;
+pub(super) mod coverage;
 mod sources;
 
 pub(super) use cache::{analyze_source_cached, recovery_profile_name};
@@ -21,7 +22,7 @@ use l2_workbench::{
 };
 use std::error::Error;
 
-pub(super) const REFINE_ANALYZER_ALGORITHM_VERSION: u32 = 15;
+pub(super) const REFINE_ANALYZER_ALGORITHM_VERSION: u32 = 16;
 pub(super) const CACHE_ANALYSIS_SCHEMA_VERSION: u32 = 1;
 const MAX_CACHE_RECEIPT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -384,7 +385,10 @@ fn record_analysis_work(job: &Job, report: &ArtifactAnalysis) -> Result<(), Box<
     Ok(())
 }
 
-fn analysis_reason(report: &ArtifactAnalysis) -> Option<String> {
+fn analysis_reason(
+    report: &ArtifactAnalysis,
+    region_omissions: Option<coverage::RegionOmissions>,
+) -> Option<String> {
     if let Some((max_object_bytes, omitted_candidates, signature_scans_omitted, uncovered_range)) =
         report.omissions.iter().find_map(|omission| {
             if let AnalysisOmission::SourceRangeCoverage {
@@ -420,46 +424,10 @@ fn analysis_reason(report: &ArtifactAnalysis) -> Option<String> {
             "bounded analysis omitted work or outputs; see {} source omission(s)",
             report.omissions.len()
         )),
-        AnalysisStatus::Partial => Some(region_analysis_reason(report)),
-    }
-}
-
-fn region_analysis_reason(report: &ArtifactAnalysis) -> String {
-    let mut incomplete_report_count = 0_usize;
-    let mut omitted_region_count = 0_usize;
-    let mut omitted_region_bytes = 0_usize;
-    let mut omitted_proposals = 0_usize;
-    let mut omitted_assessments = 0_usize;
-    for artifact_report in &report.region_transform_reports {
-        let coverage = artifact_report.report.coverage;
-        if !coverage.complete {
-            incomplete_report_count = incomplete_report_count.saturating_add(1);
-            omitted_region_count = omitted_region_count
-                .saturating_add(coverage.omissions.regions)
-                .saturating_add(coverage.omissions.cues)
-                .saturating_add(coverage.omissions.invalid_cues)
-                .saturating_add(coverage.omissions.incomplete_regions);
-            omitted_region_bytes = omitted_region_bytes
-                .saturating_add(coverage.omissions.scan_bytes)
-                .saturating_add(coverage.omissions.region_bytes);
-        }
-        for region in &artifact_report.report.regions {
-            omitted_proposals =
-                omitted_proposals.saturating_add(region.proposal_report.omissions.candidates);
-            omitted_assessments =
-                omitted_assessments.saturating_add(region.proposal_report.omissions.reports);
-        }
-    }
-    if incomplete_report_count > 0 {
-        format!(
-            "bounded region search was incomplete ({omitted_region_count} range or cue(s) and {omitted_region_bytes} byte(s) omitted)"
-        )
-    } else if omitted_proposals > 0 || omitted_assessments > 0 {
-        format!(
-            "bounded region syntax checks omitted {omitted_proposals} candidate(s) and {omitted_assessments} assessment(s)"
-        )
-    } else {
-        String::from("one or more bounded analysis stages were incomplete")
+        AnalysisStatus::Partial => Some(region_omissions.map_or_else(
+            || String::from("one or more bounded analysis stages were incomplete"),
+            coverage::RegionOmissions::reason,
+        )),
     }
 }
 

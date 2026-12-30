@@ -69,6 +69,10 @@ pub(super) fn analyzer_options(
         }
         RecoveryProfile::Normal => {}
         RecoveryProfile::Deep => {
+            // Use the admitted object size for both compressed input and decoded
+            // children. Each operation also draws on the common work and memory budgets
+            limits.max_transform_input_bytes = limits.max_input_bytes;
+            limits.max_transform_output_bytes = limits.max_input_bytes;
             limits.max_artifacts = 512;
             limits.max_total_work_bytes = limits
                 .max_total_work_bytes

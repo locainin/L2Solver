@@ -2,7 +2,9 @@
 
 use super::{
     analysis::{
-        CACHE_ANALYSIS_SCHEMA_VERSION, REFINE_ANALYZER_ALGORITHM_VERSION, recovery_profile_name,
+        CACHE_ANALYSIS_SCHEMA_VERSION, REFINE_ANALYZER_ALGORITHM_VERSION,
+        coverage::{RegionOmissions, ZipCoverage},
+        recovery_profile_name,
     },
     analysis_memory,
     file_artifact::{FileArtifact, FileOrigin},
@@ -29,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REFINE_ALGORITHM_VERSION: u32 = 17;
+const REFINE_ALGORITHM_VERSION: u32 = 18;
 
 #[derive(Serialize)]
 pub(super) struct SourceRecord {
@@ -38,6 +40,10 @@ pub(super) struct SourceRecord {
     pub(super) byte_length: usize,
     pub(super) status: AnalysisStatus,
     pub(super) omissions: Vec<AnalysisOmission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) zip_coverage: Option<ZipCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) region_search_omissions: Option<RegionOmissions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) work_bytes_charged: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -393,6 +399,15 @@ pub(super) fn write_summary_file(
             write!(writer, "; reason: {}", reason.escape_debug())?;
         }
         writeln!(writer)?;
+        if let Some(coverage) = source.zip_coverage {
+            writeln!(
+                writer,
+                "  {} of {} declared ZIP entries verified and retained across {} validated archive(s)",
+                coverage.verified_entries_retained,
+                coverage.declared_entries,
+                coverage.validated_archives
+            )?;
+        }
     }
     for artifact in selected {
         writeln!(

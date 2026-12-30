@@ -236,10 +236,10 @@ fn default_destination_and_result_identity_rules() -> TestResult {
     let recovery = RecoveryOptions::default();
     let policy = RefinePolicy::new(&recovery, false)?;
     let identity = result_identity(&sources, &recovery, &policy)?;
-    assert_eq!(identity.algorithm_version, 17);
+    assert_eq!(identity.algorithm_version, 18);
     assert_eq!(
         identity.settings.get("analyzer_algorithm_version"),
-        Some(&json!(15))
+        Some(&json!(16))
     );
     assert_eq!(
         identity.settings.get("analysis_receipt_schema_version"),

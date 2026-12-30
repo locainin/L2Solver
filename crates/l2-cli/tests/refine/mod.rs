@@ -10,6 +10,7 @@ use support::{
 pub(super) use support::{structural_png, structural_zip};
 
 mod core;
+mod coverage;
 mod early_reuse;
 mod large_formats;
 mod memory;

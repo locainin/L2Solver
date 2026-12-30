@@ -55,6 +55,32 @@ fn has_png_output(artifacts: &[Value], output: &Path, png: &[u8]) -> bool {
     })
 }
 
+#[test]
+fn gzip_members_refine_to_one_validated_object() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("parts.gz");
+    let output = dir.path().join("result");
+    let png = super::structural_png()?;
+    let mut compressed = Vec::new();
+    // Neither member alone is a complete image
+    for piece in png.chunks(png.len().div_ceil(2)) {
+        let mut member = GzEncoder::new(&mut compressed, Compression::default());
+        member.write_all(piece)?;
+        member.finish()?;
+    }
+    fs::write(&input, &compressed)?;
+    let mut settings = options(&input, &output);
+    settings.recovery.profile = RecoveryProfile::Deep;
+    super::run(&settings, &mut Vec::new())?;
+    let manifest = read_manifest(&output)?;
+    assert!(has_png_output(
+        manifest_artifacts(&manifest)?,
+        &output,
+        &png
+    ));
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn assert_stream_job_stats(
     input: &Path,

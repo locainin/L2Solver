@@ -7,7 +7,10 @@ use super::super::{
     invalid_input,
     output::{ArtifactRecord, SourceRecord},
 };
-use super::{SourceReport, analysis_reason};
+use super::{
+    SourceReport, analysis_reason,
+    coverage::{RegionOmissions, ZipCoverage},
+};
 use crate::workbench::artifact_export::AnalyzerValidationReceipt;
 use l2_workbench::{
     artifact::{
@@ -347,6 +350,8 @@ impl AnalyzedSources {
             label,
             sha256: None,
             byte_length: omission.length,
+            zip_coverage: None,
+            region_search_omissions: None,
             status: AnalysisStatus::Partial,
             omissions,
             work_bytes_charged: None,
@@ -364,6 +369,10 @@ impl AnalyzedSources {
         mut source_report: SourceReport,
         memory: &MemoryBudget,
     ) -> Result<(), Box<dyn Error>> {
+        // Member origins move into the evidence Case below. Count the distinct
+        // directory entries before identical payloads are coalesced for publication
+        let zip_coverage =
+            ZipCoverage::for_source(&source_report.report, &self.file_artifacts, source_index)?;
         self.append_artifacts(source_index, &mut source_report)?;
         let report = &source_report.report;
         if source_report.omission_memory.is_none() {
@@ -387,7 +396,8 @@ impl AnalyzedSources {
         let sha256 = analysis_memory::copy_message(&report.source_sha256, omission_memory)?;
         // The fixed scratch bound covers the short formatted reason during construction
         let reason_scratch = memory.try_reserve(MemoryClass::Executor, 1024)?;
-        let reason = analysis_reason(report);
+        let region_search_omissions = RegionOmissions::for_source(report)?;
+        let reason = analysis_reason(report, region_search_omissions);
         if let Some(reason) = &reason {
             analysis_memory::charge(omission_memory, reason.capacity())?;
         }
@@ -407,6 +417,8 @@ impl AnalyzedSources {
             sha256: Some(sha256),
             byte_length: report.source_length,
             status: report.status,
+            zip_coverage,
+            region_search_omissions,
             work_bytes_charged: Some(report.work_bytes),
             zip_expanded_work_bytes_charged: Some(report.zip_expanded_work_bytes),
             omissions: std::mem::take(&mut source_report.report.omissions),
