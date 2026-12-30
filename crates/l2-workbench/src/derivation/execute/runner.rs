@@ -413,7 +413,7 @@ fn execute_reserved_step<A: Admission>(
                 failed: false,
             })
         }
-        Err(TransformError::Step(StepFailure::OutputLimitExceeded { .. }))
+        Err(TransformError::Step(StepFailure::OutputLimitExceeded { .. }, discarded))
             if work_limited_output =>
         {
             Ok(failed_step_execution(
@@ -423,15 +423,17 @@ fn execute_reserved_step<A: Admission>(
                 StepFailure::WorkBudgetExceeded {
                     limit: limits.max_work_bytes,
                 },
-                input_length,
+                input_length + discarded,
             ))
         }
-        Err(TransformError::Step(error)) => Ok(failed_step_execution(
+        // A trailer can fail after decoding the whole body. Charge those bytes
+        // under the same work ceiling even when the output must be discarded
+        Err(TransformError::Step(error, discarded)) => Ok(failed_step_execution(
             operation,
             input_length,
             input_sha256,
             error,
-            step_budget.reserved_work,
+            step_budget.reserved_work + discarded,
         )),
         Err(TransformError::Admission(error)) => Err(EngineError::Admission(error)),
     }

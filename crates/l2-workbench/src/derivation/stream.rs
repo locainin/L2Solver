@@ -3,7 +3,7 @@
 use super::{Operation, StepFailure};
 use crate::job::{MemoryBudget, MemoryClass, MemoryError};
 use base64::read::DecoderReader;
-use flate2::bufread::{GzDecoder, ZlibDecoder};
+use flate2::bufread::ZlibDecoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -229,11 +229,11 @@ fn apply_stream<R: Read, W: Write>(
             let mut decoder = DecoderReader::new(input, &engine);
             copy_decoded(&mut decoder, output, &StepFailure::InvalidBase64)
         }
-        Operation::GzipDecompress {} => {
-            let mut decoder = GzDecoder::new(BufReader::with_capacity(BUFFER_BYTES, input));
-            copy_decoded(&mut decoder, output, &StepFailure::InvalidCompressedStream)?;
-            reject_trailing(decoder.into_inner())
-        }
+        Operation::GzipDecompress {} => super::transform::gzip_members(
+            BufReader::with_capacity(BUFFER_BYTES, input),
+            |_| StreamTransformError::Step(StepFailure::TrailingCompressedData),
+            |reader| copy_decoded(reader, output, &StepFailure::InvalidCompressedStream),
+        ),
         Operation::ZlibDecompress {} => {
             let mut decoder = ZlibDecoder::new(BufReader::with_capacity(BUFFER_BYTES, input));
             copy_decoded(&mut decoder, output, &StepFailure::InvalidCompressedStream)?;

@@ -162,6 +162,36 @@ fn streaming_decoders_handle_short_reads_and_exact_terminal_groups() -> TestResu
 }
 
 #[test]
+fn gzip_members_stream_across_short_reads_and_enforce_aggregate_limits() -> TestResult {
+    let op = Operation::GzipDecompress {};
+    let mut input = [gzip(b"")?, gzip(b"north\n")?, gzip(b"south\n")?, gzip(b"")?].concat();
+    let exact = StreamLimits {
+        max_output_bytes: 12,
+        max_work_bytes: input.len() + 12 + 4,
+        ..limits()
+    };
+    assert_eq!(transform(&input, &op, exact)?, b"north\nsouth\n");
+    let restricted = StreamLimits {
+        max_work_bytes: exact.max_work_bytes - 1,
+        ..exact
+    };
+    assert!(matches!(
+        transform(&input, &op, restricted),
+        Err(StreamTransformError::Step(
+            StepFailure::WorkBudgetExceeded { .. }
+        ))
+    ));
+    input.pop();
+    assert!(matches!(
+        transform(&input, &op, exact),
+        Err(StreamTransformError::Step(
+            StepFailure::InvalidCompressedStream
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
 fn streaming_decoders_reject_corrupt_tails_and_compressed_errors() -> TestResult {
     let b64 = std_b64();
     for input in [b"QUJDRA=A".as_slice(), b"QUJDRA==AAAA", b"QUJ="] {

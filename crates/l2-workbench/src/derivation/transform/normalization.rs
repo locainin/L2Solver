@@ -73,7 +73,7 @@ pub fn normalize_message_with_memory(
 
 const fn admitted_error(error: TransformError<AdmissionError>) -> NormalizationError {
     match error {
-        TransformError::Step(error) => NormalizationError::Step(error),
+        TransformError::Step(error, _) => NormalizationError::Step(error),
         TransformError::Admission(AdmissionError::Memory(error)) => {
             NormalizationError::Memory(error)
         }

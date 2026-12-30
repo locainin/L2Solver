@@ -1,7 +1,27 @@
 use super::super::StepFailure;
 use super::{Admission, Buffer, OutputBudget, TransformError, check_output_size};
-use flate2::bufread::{GzDecoder, ZlibDecoder};
-use std::io::Read;
+use flate2::bufread::{MultiGzDecoder, ZlibDecoder};
+use std::io::{BufRead, Read};
+
+// A gzip file is a sequence of members. One reader reuses decoder storage, verifies
+// every trailer and keeps even empty members inside the original input/work bound
+pub(in crate::derivation) fn gzip_members<R: BufRead, T, E>(
+    input: R,
+    trailing: fn(E) -> E,
+    consume: impl FnOnce(&mut MultiGzDecoder<R>) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut decoder = MultiGzDecoder::new(input);
+    let first_header = decoder.header().is_some();
+    consume(&mut decoder).map_err(|error| {
+        // After a valid member, a missing next header identifies a malformed
+        // suffix. Preserve body, CRC, size and budget errors within a member
+        if first_header && decoder.header().is_none() {
+            trailing(error)
+        } else {
+            error
+        }
+    })
+}
 
 pub(super) fn gzip<A: Admission>(
     input: &[u8],
@@ -9,17 +29,21 @@ pub(super) fn gzip<A: Admission>(
     admission: &A,
 ) -> Result<Buffer<A>, TransformError<A::Error>> {
     // flate2 1.1.10 caps each gzip header field at 65,535 bytes
-    // zlib-rs 0.6.8 uses one 32 KiB window and bounded decoding tables
+    // zlib-rs 0.6.10 uses one 32 KiB window and bounded decoding tables
     // Review the shared workspace allowance when these dependencies or backends change
     let _workspace = admission
         .reserve(super::super::STREAM_WORKSPACE_BYTES)
         .map_err(TransformError::Admission)?;
-    let mut decoder = GzDecoder::new(input);
-    let output = read_bounded(&mut decoder, budget, admission)?;
-    if !decoder.into_inner().is_empty() {
-        return Err(StepFailure::TrailingCompressedData.into());
-    }
-    Ok(output)
+    gzip_members(
+        input,
+        |error| match error {
+            TransformError::Step(_, work) => {
+                TransformError::Step(StepFailure::TrailingCompressedData, work)
+            }
+            other @ TransformError::Admission(_) => other,
+        },
+        |reader| read_bounded(reader, budget, admission),
+    )
 }
 
 pub(super) fn zlib<A: Admission>(
@@ -34,7 +58,10 @@ pub(super) fn zlib<A: Admission>(
     let mut decoder = ZlibDecoder::new(input);
     let output = read_bounded(&mut decoder, budget, admission)?;
     if !decoder.into_inner().is_empty() {
-        return Err(StepFailure::TrailingCompressedData.into());
+        return Err(TransformError::Step(
+            StepFailure::TrailingCompressedData,
+            output.bytes.len(),
+        ));
     }
     Ok(output)
 }
@@ -54,15 +81,15 @@ fn read_bounded<R: Read, A: Admission>(
         let destination = buffer
             .get_mut(..read_limit)
             .ok_or(StepFailure::InvalidCompressedStream)?;
-        let read = reader
-            .read(destination)
-            .map_err(|_| StepFailure::InvalidCompressedStream)?;
+        let read = reader.read(destination).map_err(|_| {
+            TransformError::Step(StepFailure::InvalidCompressedStream, output.bytes.len())
+        })?;
         if read == 0 {
             check_output_size(output.bytes.len(), budget)?;
             return Ok(output);
         }
         if read > remaining {
-            return Err((if budget.remaining_intermediate < budget.max_output {
+            let failure = if budget.remaining_intermediate < budget.max_output {
                 StepFailure::IntermediateBudgetExceeded {
                     limit: budget.max_intermediate,
                 }
@@ -70,8 +97,9 @@ fn read_bounded<R: Read, A: Admission>(
                 StepFailure::OutputLimitExceeded {
                     limit: budget.max_output,
                 }
-            })
-            .into());
+            };
+            // The probe byte is evidence of overflow, beyond the permitted output
+            return Err(TransformError::Step(failure, output_limit));
         }
         let source = buffer
             .get(..read)

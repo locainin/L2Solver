@@ -156,20 +156,21 @@ pub struct OutputBudget {
 }
 
 pub enum TransformError<E> {
-    Step(StepFailure),
+    // Output already decoded before rejection still consumed the work allowance
+    Step(StepFailure, usize),
     Admission(E),
 }
 
 impl<E> From<StepFailure> for TransformError<E> {
     fn from(error: StepFailure) -> Self {
-        Self::Step(error)
+        Self::Step(error, 0)
     }
 }
 
 impl<E> From<BufferError<E>> for TransformError<E> {
     fn from(error: BufferError<E>) -> Self {
         match error {
-            BufferError::Allocation => Self::Step(StepFailure::AllocationFailed),
+            BufferError::Allocation => Self::Step(StepFailure::AllocationFailed, 0),
             BufferError::Admission(error) => Self::Admission(error),
         }
     }

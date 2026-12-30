@@ -1,5 +1,8 @@
-use super::support::{TestResult, gzip, run_step, step_status, zlib};
-use l2_workbench::derivation::{DerivationStatus, MAX_OUTPUT_BYTES, Operation, StepStatus};
+use super::support::{TestResult, gzip, recipe, run_step, step_status, zlib};
+use l2_workbench::derivation::{
+    DerivationLimits, DerivationStatus, MAX_OUTPUT_BYTES, Operation, StepFailure, StepStatus,
+    run_with_limits,
+};
 
 const PLAINTEXT: &[u8] = b"bounded compression fixture with repeated values";
 
@@ -26,8 +29,6 @@ fn decompression_malformed_truncated_trailing_streams() -> TestResult {
     trail_gz.extend_from_slice(&[0; 8192]);
     let mut trail_zl = zlib(PLAINTEXT)?;
     trail_zl.extend_from_slice(&[0; 8192]);
-    let mut multi_gz = gzip(PLAINTEXT)?;
-    multi_gz.extend_from_slice(&gzip(PLAINTEXT)?);
 
     for (input, op) in [
         (b"not gzip".as_slice(), Operation::GzipDecompress {}),
@@ -35,7 +36,6 @@ fn decompression_malformed_truncated_trailing_streams() -> TestResult {
         (&trunc_zl, Operation::ZlibDecompress {}),
         (&trail_gz, Operation::GzipDecompress {}),
         (&trail_zl, Operation::ZlibDecompress {}),
-        (&multi_gz, Operation::GzipDecompress {}),
     ] {
         let report = run_step(input, op)?;
         assert_eq!(report.status, DerivationStatus::Failed { step_index: 0 });
@@ -45,6 +45,87 @@ fn decompression_malformed_truncated_trailing_streams() -> TestResult {
             Some(StepStatus::Failed { .. })
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn gzip_members_share_one_output_and_work_budget() -> TestResult {
+    let input = [gzip(b"north\n")?, gzip(b"")?, gzip(b"south\n")?].concat();
+    let recipe = recipe(vec![Operation::GzipDecompress {}]);
+    let expected = b"north\nsouth\n";
+    let work = input.len() + expected.len();
+    let limits = DerivationLimits {
+        max_work_bytes: work,
+        max_output_bytes: expected.len(),
+        ..DerivationLimits::default()
+    };
+    let report = run_with_limits(&input, &recipe, limits)?;
+    assert_eq!(report.status, DerivationStatus::Completed);
+    assert_eq!(report.output, expected);
+    assert_eq!(report.work_bytes, work);
+    assert_eq!(report.intermediate_bytes, expected.len());
+    for (restricted, error) in [
+        (
+            DerivationLimits {
+                max_output_bytes: 11,
+                ..limits
+            },
+            StepFailure::OutputLimitExceeded { limit: 11 },
+        ),
+        (
+            DerivationLimits {
+                max_work_bytes: work - 1,
+                ..limits
+            },
+            StepFailure::WorkBudgetExceeded { limit: work - 1 },
+        ),
+    ] {
+        let failed = run_with_limits(&input, &recipe, restricted)?;
+        assert_eq!(step_status(&failed, 0), Some(&StepStatus::Failed { error }));
+        assert_eq!(failed.output, input);
+        assert_eq!(failed.work_bytes, input.len() + 11);
+    }
+    Ok(())
+}
+
+#[test]
+fn gzip_members_reject_invalid_late_data_without_a_decoded_prefix() -> TestResult {
+    let first = gzip(b"north\n")?;
+    let second = gzip(b"south\n")?;
+    let mut bad_crc = second.clone();
+    let mut bad_size = second.clone();
+    *bad_crc.get_mut(second.len() - 8).ok_or("missing CRC")? ^= 1;
+    *bad_size.last_mut().ok_or("missing size")? ^= 1;
+    let mut truncated = second.clone();
+    truncated.pop();
+    for tail in [bad_crc, bad_size, truncated] {
+        let input = [first.as_slice(), &tail].concat();
+        let failed = run_step(&input, Operation::GzipDecompress {})?;
+        assert_eq!(failed.status, DerivationStatus::Failed { step_index: 0 });
+        assert_eq!(failed.output, input);
+        assert_eq!(failed.work_bytes, input.len() + 12);
+        let step = failed.steps.first().ok_or("missing failed step")?;
+        assert_eq!(
+            step.status,
+            StepStatus::Failed {
+                error: StepFailure::InvalidCompressedStream
+            }
+        );
+        assert_eq!(
+            (step.output_sha256.as_ref(), step.output_length),
+            (None, None)
+        );
+    }
+    let junk = [first.as_slice(), &second, b"junk"].concat();
+    let report = run_step(&junk, Operation::GzipDecompress {})?;
+    assert_eq!(report.output, junk);
+    assert_eq!(report.work_bytes, junk.len() + 12);
+    assert_eq!(
+        step_status(&report, 0),
+        Some(&StepStatus::Failed {
+            error: StepFailure::TrailingCompressedData
+        })
+    );
     Ok(())
 }
 

@@ -321,6 +321,7 @@ pub enum Operation {
     Permute {
         indices: Vec<usize>,
     },
+    /// Decode all consecutive gzip members under one budget and reject trailing data
     GzipDecompress {},
     ZlibDecompress {},
 }
