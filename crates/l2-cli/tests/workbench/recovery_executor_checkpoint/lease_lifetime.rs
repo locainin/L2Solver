@@ -37,12 +37,13 @@ fn restored_outcome_and_cursor_keep_memory_charge_until_dropped() -> TestResult 
     assert_eq!(budget.snapshot()?.used_bytes, 0);
 
     // Restored cursor retains its memory charge after the executor is dropped
-    let root = case.add_bytes_node("http_body", b"4142", Vec::new(), json!({}))?;
+    case.add_bytes_node("http_body", b"4142", Vec::new(), json!({}))?;
     let policy = normal_policy(&case)?;
     let executor = test_support::build_executor(&mut case, &plan, &policy)?;
     let mut cursor = SchedulerCursor::default();
     cursor.phase = SchedulerPhase::Seeding {
-        roots: vec![(root, "http_body".to_owned())],
+        total: 1,
+        previous: None,
         next: 0,
     };
     let bytes = write_checkpoint(&executor, &cursor)?;
@@ -97,6 +98,7 @@ fn restored_summary_keeps_its_memory_charge_through_coverage() -> TestResult {
         None,
         Some(&budget),
         Some(&mut resume),
+        &std::env::temp_dir(),
     )?;
     assert_eq!(summary.omissions().len(), 1);
     let while_live = budget.snapshot()?.used_bytes;
@@ -116,7 +118,8 @@ fn invalid_checkpoint_and_cursor_release_admission_and_preserve_case() -> TestRe
         let mut cursor = SchedulerCursor::default();
         if !corrupt_version {
             cursor.phase = SchedulerPhase::Seeding {
-                roots: Vec::new(),
+                total: 0,
+                previous: None,
                 next: 1,
             };
         }

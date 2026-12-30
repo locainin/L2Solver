@@ -19,7 +19,7 @@ use super::types::{
     partition_inputs,
 };
 use l2_workbench::{
-    evidence::EvidenceStatus,
+    evidence::{Case, EvidenceStatus},
     protocol::{RecordSchema, RecordSchemaProposalLimits},
     recovery::{RecoveryError, RecoveryResult},
 };
@@ -53,12 +53,16 @@ impl Executor<'_> {
         )? {
             return Ok(());
         }
-        let Some(report_nodes) =
-            self.retain_record_reports_or_finish_quota(candidate_id, &work_plan.origins, &reports)?
+        let Some(report_nodes) = self.retain_record_reports_or_finish_quota(
+            candidate_id,
+            &work_plan.origins,
+            &mut reports,
+        )?
         else {
             return Ok(());
         };
-        self.enqueue_retained_report_schemas(&reports, &report_nodes)?;
+        self.enqueue_retained_report_schemas(&mut reports, &report_nodes)?;
+        self.reconcile_indexed_inputs(&reports)?;
         self.defer_suffix_fallbacks(candidate_id, &reports)
     }
 
@@ -89,15 +93,23 @@ impl Executor<'_> {
             .map_err(|source| operational("record discovery context allocation failed", source))?;
         let mut requested_work = 0_usize;
         for context in contexts {
-            let work_bound_bytes =
-                cohort_work_bound(&context.key, &context.inputs, proposal_limits).ok_or_else(
-                    || {
-                        RecoveryExecutionError::InvalidPolicy(
-                        "record discovery cohort work bound exceeds this platform's address space"
-                            .to_owned(),
-                    )
-                    },
-                )?;
+            let mut partition = partition_inputs(&context.inputs)?;
+            partition.paged_training = self.page_training(&context);
+            let work_bound_bytes = cohort_work_bound(
+                &context.key,
+                &context.inputs,
+                proposal_limits,
+                partition
+                    .paged_training
+                    .as_ref()
+                    .map(super::training::PagedTraining::width),
+            )
+            .ok_or_else(|| {
+                RecoveryExecutionError::InvalidPolicy(
+                    "record discovery cohort work bound exceeds this platform's address space"
+                        .to_owned(),
+                )
+            })?;
             requested_work = requested_work
                 .checked_add(work_bound_bytes)
                 .ok_or_else(|| {
@@ -105,7 +117,7 @@ impl Executor<'_> {
                         "merged record discovery work bound overflowed".to_owned(),
                     )
                 })?;
-            planned_contexts.push((context, work_bound_bytes));
+            planned_contexts.push((context, partition, work_bound_bytes));
         }
         Ok(RecordDiscoveryWorkPlan {
             contexts: planned_contexts,
@@ -116,15 +128,14 @@ impl Executor<'_> {
 
     fn analyze_record_contexts(
         &mut self,
-        contexts: Vec<(RecordDiscoveryContext, usize)>,
+        contexts: Vec<(RecordDiscoveryContext, SessionPartition, usize)>,
         proposal_limits: RecordSchemaProposalLimits,
     ) -> Result<Vec<RecordReportOutput>, RecoveryExecutionError> {
         let mut reports = Vec::new();
         reports
             .try_reserve_exact(contexts.len())
             .map_err(|source| operational("record discovery report allocation failed", source))?;
-        for (context, work_bound_bytes) in contexts {
-            let partition = partition_inputs(&context.inputs)?;
+        for (context, partition, work_bound_bytes) in contexts {
             let include_repeated_boundaries =
                 !matches!(&context.key.origin, RecordCohortOrigin::TcpMaterialized);
             let mut analysis = self.analyze_record_cohort(
@@ -144,6 +155,12 @@ impl Executor<'_> {
                 } else {
                     Vec::new()
                 };
+            if matches!(
+                context.key.origin,
+                RecordCohortOrigin::TcpMaterialized | RecordCohortOrigin::Transformed { .. }
+            ) {
+                self.inspect_indexed_inputs(&context, &context, &mut analysis)?;
+            }
             let full_report = build_report_body(&context, &analysis, work_bound_bytes, false)?;
             let bytes = serde_json::to_vec(&full_report).map_err(|source| {
                 operational("record discovery report serialization failed", source)
@@ -185,7 +202,7 @@ impl Executor<'_> {
         &mut self,
         candidate_id: RecoveryCandidateId,
         origins: &[u64],
-        reports: &[RecordReportOutput],
+        reports: &mut [RecordReportOutput],
     ) -> Result<Option<Vec<u64>>, RecoveryExecutionError> {
         match self.retain_record_reports(candidate_id, origins, reports) {
             Ok(node_ids) => Ok(Some(node_ids)),
@@ -203,7 +220,7 @@ impl Executor<'_> {
 
     fn enqueue_retained_report_schemas(
         &mut self,
-        reports: &[RecordReportOutput],
+        reports: &mut [RecordReportOutput],
         report_nodes: &[u64],
     ) -> Result<(), RecoveryExecutionError> {
         if reports.len() != report_nodes.len() {
@@ -213,7 +230,7 @@ impl Executor<'_> {
         schemas_by_report
             .try_reserve_exact(reports.len())
             .map_err(|source| operational("record schema selection allocation failed", source))?;
-        for report in reports {
+        for report in reports.iter() {
             let mut schemas = Vec::<RecordSchema>::new();
             if let Some(strategies) = report.analysis.strategies.as_ref() {
                 for strategy in strategy_reports(strategies) {
@@ -248,17 +265,12 @@ impl Executor<'_> {
             .map_err(|source| operational("record schema queue allocation failed", source))?;
         for schema_index in 0..schema_count {
             for ((report, report_node), schemas) in
-                reports.iter().zip(report_nodes).zip(&schemas_by_report)
+                reports.iter_mut().zip(report_nodes).zip(&schemas_by_report)
             {
                 let Some(schema) = schemas.get(schema_index) else {
                     continue;
                 };
-                Self::append_discovered_record_schema(
-                    &report.context,
-                    *report_node,
-                    schema,
-                    &mut requests,
-                )?;
+                self.append_discovered_record_schema(report, *report_node, schema, &mut requests)?;
             }
         }
         self.defer_record_schema_group(requests)
@@ -268,13 +280,16 @@ impl Executor<'_> {
         &mut self,
         candidate_id: RecoveryCandidateId,
         origins: &[u64],
-        reports: &[RecordReportOutput],
+        reports: &mut [RecordReportOutput],
     ) -> Result<Vec<u64>, RecoveryExecutionError> {
         self.record_discovery_context_by_report
             .try_reserve(reports.len())
             .map_err(|source| {
                 operational("record discovery report-context allocation failed", source)
             })?;
+        // Automatic recovery keeps the typed context for applying the rule
+        // Standalone consumers still read the JSON bytes directly
+        let export = !self.snapshot_candidates;
         let node_ids = self.case_transaction_and_finish(candidate_id, |case| {
             let mut node_ids = Vec::new();
             node_ids
@@ -282,27 +297,24 @@ impl Executor<'_> {
                 .map_err(|source| {
                     operational("record discovery report node allocation failed", source)
                 })?;
-            for report in reports {
+            let mut retained = std::collections::HashMap::new();
+            for report in reports.iter_mut() {
+                report.retain_indexed_inputs(case, &mut retained)?;
                 let details = json!({
                     "representation":"json_blob",
                     "report_schema_version":REPORT_VERSION,
                     "result":report.analysis.result,
                     "search_exhaustive_within_plan":report.analysis.search_exhaustive_within_plan,
                     "report_details_complete":report.analysis.report_details_complete,
-                    "input_frame_count":report.context.inputs.len(),
+                    "input_frame_count":report.context.inputs.len() + report.analysis.partition.borrowed_count(),
                     "source_id":report.context.key.source_id,
                 });
-                let node_id =
-                    case.add_bytes_node(REPORT_KIND, &report.bytes, Vec::new(), details)?;
-                let family_origins = family_report_origins(report)?;
-                add_transaction_links(
-                    case,
-                    node_id,
-                    family_origins.as_deref().unwrap_or(origins),
-                    "record_discovery_input",
-                    EvidenceStatus::Unresolved,
-                    "This report analyzes these exact materialized frame inputs",
-                )?;
+                let node_id = if export {
+                    case.add_export_receipt_node(REPORT_KIND, &report.bytes, details)?
+                } else {
+                    case.add_bytes_node(REPORT_KIND, &report.bytes, Vec::new(), details)?
+                };
+                report.link_origins(case, node_id, origins)?;
                 node_ids.push(node_id);
             }
             let result_node = node_ids
@@ -345,13 +357,38 @@ impl Executor<'_> {
     }
 
     fn append_discovered_record_schema(
-        context: &RecordDiscoveryContext,
+        &mut self,
+        report: &mut RecordReportOutput,
         report_node: u64,
         schema: &RecordSchema,
         requests: &mut Vec<(Vec<u64>, RecordSchema, u64)>,
     ) -> Result<(), RecoveryExecutionError> {
+        let context = &report.context;
+        let uniform = matches!(context.key.origin, RecordCohortOrigin::TcpMaterialized)
+            && report.analysis.family_selection.is_none();
+        let indexed = &mut report.analysis.indexed;
         let mut push_group = |frames: &[RecordFrameInput], msg: &'static str| {
-            let node_ids = frame_node_ids(frames, msg)?;
+            // Never expand a family-selected subset into unrelated siblings
+            let indexed_run = uniform
+                && !indexed.individual
+                && !indexed.incomplete
+                && frames.iter().any(|frame| {
+                    indexed
+                        .runs
+                        .iter()
+                        .any(|run| run.receipt_node == frame.receipt_node_id)
+                });
+            let node_ids = if indexed_run {
+                if let Some(expanded) = self.full_run_inputs(frames, schema)? {
+                    expanded
+                } else {
+                    // Per-frame parsing preserves a preamble, a malformed sibling
+                    // or a short tail that cannot be parsed as one concatenation
+                    frame_node_ids(frames, msg)?
+                }
+            } else {
+                frame_node_ids(frames, msg)?
+            };
             requests
                 .try_reserve(1)
                 .map_err(|source| operational("record schema queue allocation failed", source))?;
@@ -381,16 +418,15 @@ impl Executor<'_> {
         input_budget_partial: bool,
         include_repeated_boundaries: bool,
     ) -> Result<RecordAnalysis, RecoveryExecutionError> {
-        let training_inputs = inputs
-            .get(..partition.training_count)
+        let (training_inputs, held_out_inputs) = inputs
+            .split_at_checked(partition.training_count)
             .ok_or(RecoveryError::InvariantFailure)?;
-        let held_out_inputs = inputs
-            .get(partition.training_count..)
-            .ok_or(RecoveryError::InvariantFailure)?;
-        let training = message_refs(self.case, training_inputs)?;
-        let held_out = message_refs(self.case, held_out_inputs)?;
+        let borrowed = partition.paged_training.as_ref();
+        let training = message_refs(self.case, training_inputs, borrowed)?;
+        let held_out = message_refs(self.case, held_out_inputs, None)?;
         if training.is_empty() {
             return Ok(RecordAnalysis {
+                indexed: super::indexed::IndexedApplication::default(),
                 result: STATUS_NO_CANDIDATES,
                 search_exhaustive_within_plan: !input_budget_partial,
                 report_details_complete: true,
@@ -447,6 +483,7 @@ impl Executor<'_> {
             None
         };
         Ok(RecordAnalysis {
+            indexed: super::indexed::IndexedApplication::default(),
             result,
             search_exhaustive_within_plan,
             report_details_complete,
@@ -502,5 +539,28 @@ impl Executor<'_> {
                 omitted_pair_checks: pairs,
                 omitted_length_checks: lengths,
             });
+    }
+}
+
+impl RecordReportOutput {
+    fn link_origins(
+        &self,
+        case: &mut Case,
+        node_id: u64,
+        origins: &[u64],
+    ) -> Result<(), RecoveryExecutionError> {
+        let family_origins = family_report_origins(self)?;
+        add_transaction_links(
+            case,
+            node_id,
+            family_origins.as_deref().unwrap_or(origins),
+            "record_discovery_input",
+            EvidenceStatus::Unresolved,
+            "This report analyzes these exact materialized frame inputs",
+        )?;
+        if let Some(sample) = &self.analysis.partition.paged_training {
+            sample.link(case, node_id)?;
+        }
+        Ok(())
     }
 }

@@ -120,11 +120,19 @@ impl RecordDiscoveryContext {
 pub(super) struct SessionPartition {
     pub(super) basis: &'static str,
     pub(super) training_count: usize,
+    pub(super) paged_training: Option<super::training::PagedTraining>,
     pub(super) training_session_nodes: Vec<u64>,
     pub(super) held_out_session_nodes: Vec<u64>,
 }
 
+impl SessionPartition {
+    pub(super) fn borrowed_count(&self) -> usize {
+        usize::from(self.paged_training.is_some())
+    }
+}
+
 pub(super) struct RecordAnalysis {
+    pub(super) indexed: super::indexed::IndexedApplication,
     pub(super) result: &'static str,
     pub(super) search_exhaustive_within_plan: bool,
     pub(super) report_details_complete: bool,
@@ -147,7 +155,7 @@ pub(super) struct RecordReportOutput {
 }
 
 pub(super) struct RecordDiscoveryWorkPlan {
-    pub(super) contexts: Vec<(RecordDiscoveryContext, usize)>,
+    pub(super) contexts: Vec<(RecordDiscoveryContext, SessionPartition, usize)>,
     pub(super) origins: Vec<u64>,
     pub(super) requested_work: usize,
 }
@@ -249,10 +257,11 @@ pub(super) fn partition_inputs(
 pub(super) fn message_refs<'a>(
     case: &'a Case,
     inputs: &[RecordFrameInput],
+    borrowed: Option<&super::training::PagedTraining>,
 ) -> Result<Vec<&'a [u8]>, RecoveryExecutionError> {
     let mut messages = Vec::new();
     messages
-        .try_reserve_exact(inputs.len())
+        .try_reserve_exact(inputs.len() + usize::from(borrowed.is_some()))
         .map_err(|source| operational("record discovery message allocation failed", source))?;
     for input in inputs {
         let blob = case
@@ -263,6 +272,12 @@ pub(super) fn message_refs<'a>(
             return Err(RecoveryError::InvariantFailure.into());
         }
         messages.push(blob.bytes.as_slice());
+    }
+    if let Some(sample) = borrowed {
+        let [seed] = inputs else {
+            return Err(RecoveryError::InvariantFailure.into());
+        };
+        messages.push(sample.bytes(case, seed.node_id)?);
     }
     Ok(messages)
 }

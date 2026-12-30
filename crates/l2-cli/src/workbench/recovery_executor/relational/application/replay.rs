@@ -42,11 +42,6 @@ impl<'a> CandidateApplication<'a> {
             .limits
             .max_retained_candidates
             .min(MAX_RETAINED_RELATIONAL_APPLICATIONS);
-        let supported_rules = report
-            .candidates
-            .iter()
-            .filter(|candidate| is_supported_status(candidate.status))
-            .count();
         let retained_rules = reserve_exact(
             maximum_materialized_rules,
             "retained relational rule allocation failed",
@@ -62,12 +57,8 @@ impl<'a> CandidateApplication<'a> {
             cohort_work_budget,
             replay_work_remaining: cohort_work_budget.saturating_sub(report.work_bytes),
             job,
-            supported_rules,
-            attempted_rule_count: 0,
-            qualified_rule_count: 0,
             aggregate_parser_checks: Vec::new(),
             application_evidence_checks: Vec::new(),
-            application_unresolved: !context.input_coverage_complete,
             retained_rules,
             structural_evidence: Vec::new(),
             retained_frame_bytes: 0,
@@ -115,15 +106,20 @@ impl<'a> CandidateApplication<'a> {
             .work_bytes
             .checked_add(replay_used)
             .ok_or_else(|| invalid_policy("relational work count overflowed"))?;
-        let reason = if self.application_unresolved {
-            Some("aggregate_application_unresolved")
-        } else if self.qualified_rule_count > applied_rules
-            || self.attempted_rule_count < self.supported_rules
-        {
-            Some("supported_rule_application_limit")
-        } else {
-            None
-        };
+        let coverage = super::ApplicationCoverage::summarize(
+            self.context.input_coverage_complete,
+            report
+                .candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| {
+                    is_supported_status(candidate.status).then_some(index)
+                }),
+            self.search_plan.parser_scope == RelationalParserScope::AcrossSessions,
+            &self.application_evidence_checks,
+            &self.aggregate_parser_checks,
+        )
+        .ok_or(RecoveryError::InvariantFailure)?;
         Ok(AppliedCandidates {
             outputs,
             decoded_frames,
@@ -131,10 +127,9 @@ impl<'a> CandidateApplication<'a> {
             structural_evidence: self.structural_evidence,
             aggregate_parser_checks: self.aggregate_parser_checks,
             application_evidence_checks: self.application_evidence_checks,
-            supported_rules: self.supported_rules,
             applied_rules,
             used_work,
-            reason,
+            coverage,
         })
     }
 
@@ -149,7 +144,6 @@ impl<'a> CandidateApplication<'a> {
         if !is_supported_status(candidate.status) {
             return Ok(());
         }
-        self.attempted_rule_count += 1;
         check_cancelled(self.job)?;
         let candidate_outputs = self.replay_candidate_outputs(candidate, evaluation.outputs)?;
         let assessment = evaluation.assessment;
@@ -327,7 +321,6 @@ impl<'a> CandidateApplication<'a> {
             candidate_applied = true;
         }
         if candidate_applied {
-            self.qualified_rule_count = self.qualified_rule_count.saturating_add(1);
             let retained = RetainedRelationalRule {
                 candidate_index,
                 evidence_priority: GateStatus::ArtifactValidated.priority(),
@@ -342,6 +335,8 @@ impl<'a> CandidateApplication<'a> {
                 "candidate_index":candidate_index,
                 "status":GateStatus::ArtifactValidated.as_str(),
                 "artifact_validated":actually_retained,
+                "retention_limited":!actually_retained,
+                "work_limited_at":Value::Null,
                 "structurally_supported":actually_retained,
                 "reason":"exact_each_session_parser_constraints_satisfied",
                 "details":gate_details,
@@ -406,8 +401,12 @@ impl<'a> CandidateApplication<'a> {
                 |_, frame| Ok(Cow::Owned(sha256(&frame.bytes))),
             )?;
         }
-        let (candidate_status, candidate_priority) =
-            self.initial_candidate_status(&gate_assessment)?;
+        let candidate_status = gate_assessment.status;
+        if candidate_status == GateStatus::Contradicted
+            && let Some(job) = self.job
+        {
+            job.increment(Counter::CandidatesRejected, 1)?;
+        }
         self.retain_across_session_candidate(AcrossSessionCandidate {
             candidate_index,
             rule: &candidate.rule,
@@ -416,11 +415,7 @@ impl<'a> CandidateApplication<'a> {
             frames: candidate_frames,
             assessment: gate_assessment,
             status: candidate_status,
-            priority: if candidate_status == GateStatus::ArtifactValidated {
-                GateStatus::ArtifactValidated.priority()
-            } else {
-                candidate_priority
-            },
+            priority: candidate_status.priority(),
             exact_aggregate_output,
             aggregate_alias,
         })
@@ -440,6 +435,9 @@ impl<'a> CandidateApplication<'a> {
         let previous_work_limit = assessment.work_limited_at;
         let primary_details = std::mem::take(&mut assessment.details);
         if self.replay_work_remaining == 0 {
+            // A deferred header screen cannot establish a negative on the full record
+            assessment.status = GateStatus::Pending;
+            assessment.work_limited_at = Some(0);
             assessment.details =
                 fallback_skipped_details(&primary_details, "application_work_limit");
             return Ok(());
@@ -473,21 +471,6 @@ impl<'a> CandidateApplication<'a> {
             }
         });
         Ok(())
-    }
-
-    fn initial_candidate_status(
-        &mut self,
-        gate_assessment: &GateAssessment,
-    ) -> Result<(GateStatus, u8), RecoveryExecutionError> {
-        let status = gate_assessment.status;
-        if status == GateStatus::Pending {
-            self.application_unresolved = true;
-        } else if status == GateStatus::Contradicted
-            && let Some(job) = self.job
-        {
-            job.increment(Counter::CandidatesRejected, 1)?;
-        }
-        Ok((status, status.priority()))
     }
 
     fn decoded_candidate_frames(

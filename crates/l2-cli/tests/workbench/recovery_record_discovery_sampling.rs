@@ -16,7 +16,7 @@ fn cohort_key() -> RecordCohortKey {
     }
 }
 
-fn frame(session: u64, index: usize, size: usize) -> RecordFrameInput {
+pub(super) fn frame(session: u64, index: usize, size: usize) -> RecordFrameInput {
     RecordFrameInput {
         node_id: session * 100 + u64::try_from(index).unwrap_or(u64::MAX) + 1,
         blob_id: String::new(),
@@ -176,4 +176,58 @@ fn assert_normal_assembly_before_suffix(
         )),
         "the later optional search must report the exhausted candidate limit"
     );
+}
+
+#[test]
+fn full_run_application_requires_independent_frame_boundaries() -> Result<(), Box<dyn Error>> {
+    use crate::workbench::recovery_executor::test_support::test_schema;
+    use l2_workbench::protocol::{RecordLimits, parse_records};
+    let schema = test_schema();
+    let exact = [1, 0, 1, 42, 1, 1, 1, 53];
+    let crossing = [1, 0, 5, 42, 1, 1, 1, 53];
+    // Both are valid record streams. Only the first is valid at every four-byte boundary
+    assert_eq!(parse_records(&crossing, &schema)?.records().len(), 1);
+    let accepted = |bytes: &[u8]| {
+        super::application::independent_records(bytes, 4, &schema, RecordLimits::default())
+    };
+    assert!(accepted(&exact));
+    assert!(!accepted(&crossing));
+    assert!(!accepted(exact.get(..7).ok_or("fixture truncated")?));
+    Ok(())
+}
+
+#[test]
+fn uniform_run_keeps_the_record_cursor_for_large_selections() -> Result<(), Box<dyn Error>> {
+    use crate::workbench::recovery_executor::{RecoveryPlan, normal_policy, test_support};
+    use l2_workbench::evidence::Case;
+    use serde_json::json;
+    for counts in [&[5000usize][..], &[2048, 2049], &[2048, 2048]] {
+        let mut case = Case::new();
+        let mut selected = Vec::new();
+        let mut physical = Vec::new();
+        for &count in counts {
+            let bytes = [1, 0, 1, 42].repeat(count);
+            let input = case.add_bytes_node("tcp_byte_run", &bytes, vec![], json!({}))?;
+            physical.push(input);
+            let mut member = frame(1, 0, bytes.len());
+            member.receipt_node_id = case.add_node(
+                "custom_protocol_framing_receipt",None,vec![],
+                json!({"input_node":input, "frame_width":4, "frame_count":count, "individually_materialized":2}),
+            )?;
+            selected.push(member);
+        }
+        let plan = RecoveryPlan::default();
+        let policy = normal_policy(&case)?;
+        let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
+        let before = executor.coordinator.work_bytes_charged();
+        let actual = executor.full_run_inputs(&selected, &test_support::test_schema())?;
+        if counts.iter().sum::<usize>() > 4096 {
+            // Avoid charging a speculative whole-run parse before the paged cursor
+            assert!(actual.is_none(), "unexpected expansion for {counts:?}");
+            assert_eq!(executor.coordinator.work_bytes_charged(), before);
+        } else {
+            assert_eq!(actual, Some(physical));
+        }
+    }
+    Ok(())
 }

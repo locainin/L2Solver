@@ -25,7 +25,6 @@ use l2_workbench::{
 use std::mem::size_of;
 
 pub(super) const MAX_GROUPS: usize = 8;
-const MAX_APPLICATION_FRAMES: usize = 4096;
 const MAX_FAMILY_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_GROUP_EXAMPLES: usize = 8;
 pub(super) const STAGE: RecoveryStage = RecoveryStage::RecordDiscovery;
@@ -34,6 +33,8 @@ pub(super) const STAGE: RecoveryStage = RecoveryStage::RecordDiscovery;
 pub(in crate::workbench::recovery_executor::record_discovery::report) struct FamilySelection {
     pub(super) selector_range: ByteRange,
     pub(super) selector_value: Vec<u8>,
+    #[serde(skip)]
+    pub(super) known_values: Vec<Vec<u8>>,
     pub(super) selected_frame_count: usize,
     pub(super) excluded_frame_count: usize,
     pub(super) unassigned_frame_count: usize,
@@ -131,9 +132,6 @@ impl Executor<'_> {
                 false,
             ));
         }
-        if context.application_inputs.len() > MAX_APPLICATION_FRAMES {
-            return Ok(skipped(uniform, limits, "message_family_input_limit", true));
-        }
         let memory_bytes = memory_bound(context, limits)?;
         if memory_bytes > MAX_FAMILY_MEMORY_BYTES {
             return Ok(skipped(
@@ -168,7 +166,7 @@ impl Executor<'_> {
         }
         // Keep the uniform report even when a separate family search is incomplete
         let proposal = propose_groups(self.case, context, &uniform.partition, limits)?;
-        let (reports, summary) = self.analyze_family_groups(uniform, proposal, limits)?;
+        let (reports, summary) = self.analyze_family_groups(context, uniform, proposal, limits)?;
         if reports.is_empty() {
             uniform.family_memory = memory;
         } else if let Some(lease) = memory {
@@ -183,6 +181,7 @@ impl Executor<'_> {
 
     fn analyze_family_groups(
         &mut self,
+        context: &RecordDiscoveryContext,
         uniform: &mut RecordAnalysis,
         proposal: FamilyGroups,
         limits: RecordSchemaProposalLimits,
@@ -211,7 +210,7 @@ impl Executor<'_> {
             if let Some(progress) = &self.job {
                 progress.job.check_cancelled()?;
             }
-            let bound = cohort_work_bound(&group.context.key, &group.context.inputs, limits)
+            let bound = cohort_work_bound(&group.context.key, &group.context.inputs, limits, None)
                 .ok_or(RecoveryError::InvariantFailure)?;
             let mut group_summary = group_summary(&group)?;
             if !self.charge_record_case_work(bound)? {
@@ -222,9 +221,14 @@ impl Executor<'_> {
                 summary.groups.push(group_summary);
                 break;
             }
-            if let Some(report) =
-                self.analyze_family_group(group, group_summary, bound, limits, &mut summary)?
-            {
+            if let Some(report) = self.analyze_family_group(
+                context,
+                group,
+                group_summary,
+                bound,
+                limits,
+                &mut summary,
+            )? {
                 reports.push(report);
             }
         }
@@ -232,7 +236,8 @@ impl Executor<'_> {
     }
 
     fn analyze_family_group(
-        &self,
+        &mut self,
+        context: &RecordDiscoveryContext,
         group: FamilyGroup,
         mut group_summary: FamilyGroupSummary,
         bound: usize,
@@ -280,6 +285,11 @@ impl Executor<'_> {
         // Compact reports avoid materializing large speculative schema arrays
         analysis.report_details_complete = false;
         analysis.family_selection = Some(group.selection);
+        self.inspect_indexed_inputs(context, &group.context, &mut analysis)?;
+        summary.complete_within_limits &= analysis.search_exhaustive_within_plan;
+        if let Some(item) = summary.groups.last_mut() {
+            item.application_count += analysis.indexed.selected;
+        }
         let report = build_report_body(&group.context, &analysis, bound, true)?;
         let bytes = serde_json::to_vec(&report)
             .map_err(|source| operational("family report serialization failed", source))?;

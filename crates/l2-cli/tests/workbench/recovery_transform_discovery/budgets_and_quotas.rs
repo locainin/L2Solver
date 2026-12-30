@@ -368,19 +368,17 @@ fn late_proposal_link_batch_rolls_back_when_only_one_edge_slot_remains()
     assert_eq!(coordinator.pop_next()?, Some(candidate_id));
     let transform_receipt =
         super::super::finish_derived(&mut case, &mut coordinator, candidate_id, input_node)?;
-    let first_report = case.add_bytes_node(
-        "recovery_transform_proposal_report",
-        b"first proposal report",
-        Vec::new(),
-        serde_json::json!({}),
-    )?;
-    let second_report = case.add_bytes_node(
-        "recovery_transform_proposal_report",
-        b"second proposal report",
-        Vec::new(),
-        serde_json::json!({}),
-    )?;
-    for _ in case.edge_count()..MAX_EDGES - 1 {
+    // A full shared description and one more report must roll back together
+    let mut reports = Vec::new();
+    for number in 0_u64..17 {
+        reports.push(case.add_bytes_node(
+            "recovery_transform_proposal_report",
+            &number.to_be_bytes(),
+            Vec::new(),
+            serde_json::json!({}),
+        )?);
+    }
+    for _ in case.edge_slots()..MAX_EDGES - 1 {
         case.add_edge(Edge {
             from: input_node,
             to: input_node,
@@ -391,8 +389,9 @@ fn late_proposal_link_batch_rolls_back_when_only_one_edge_slot_remains()
     }
 
     let mut proposal_receipts = super::super::super::discovery::OrderedProposalReceipts::default();
-    proposal_receipts.try_insert(first_report)?;
-    proposal_receipts.try_insert(second_report)?;
+    for &report in &reports {
+        proposal_receipts.try_insert(report)?;
+    }
     let plan = RecoveryPlan::default();
     let mut executor =
         super::super::running_executor(&mut case, &plan, &execution_policy, coordinator)?;
@@ -411,7 +410,7 @@ fn late_proposal_link_batch_rolls_back_when_only_one_edge_slot_remains()
         .ok_or("transform proposal receipts are missing")?;
     assert_eq!(
         receipts.pending_for(transform_receipt),
-        Some(&[first_report, second_report][..])
+        Some(reports.as_slice())
     );
     assert!(executor.omissions.iter().any(|omission| matches!(
         omission,
@@ -420,7 +419,7 @@ fn late_proposal_link_batch_rolls_back_when_only_one_edge_slot_remains()
             resource: RecoveryResource::EvidenceEdges,
             limit: MAX_EDGES,
             used,
-            requested: 2,
+            requested: 17,
             ..
         } if *used == MAX_EDGES - 1
     )));

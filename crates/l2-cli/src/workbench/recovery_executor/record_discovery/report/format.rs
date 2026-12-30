@@ -1,6 +1,6 @@
 use super::super::super::RecoveryExecutionError;
 use super::super::analysis::reports as strategy_reports;
-use super::super::input::RecordFrameInput;
+use super::super::input::{RecordCohortOrigin, RecordFrameInput};
 use super::types::{
     REPORT_VERSION, RecordAnalysis, RecordDiscoveryContext, RecordReportOutput,
     STATUS_NO_CANDIDATES, operational,
@@ -87,13 +87,22 @@ pub(super) fn build_report_body(
         },
         "partition":report_partition(context, analysis),
         "input_frame_refs":report_input_frame_refs(&context.inputs, analysis.partition.training_count),
-        "input_omissions":report_input_omissions(context),
+        "input_omissions":report_input_omissions(context,analysis),
         "application":report_application(context, analysis),
         "work_bound_bytes":requested_work,
     });
     let object = report
         .as_object_mut()
         .ok_or(RecoveryError::InvariantFailure)?;
+    if let Some(sample) = &analysis.partition.paged_training {
+        object.insert("paged_training".into(), json!(sample));
+    }
+    if let RecordCohortOrigin::Transformed { ancestry_id } = &context.key.origin {
+        object.insert(
+            "input_generation".into(),
+            json!({"kind":"transformed_stream","ancestry_id":ancestry_id}),
+        );
+    }
     insert_report_strategy_details(object, context, analysis, compact);
     add_family_details(&mut report, analysis)?;
     Ok(report)
@@ -212,14 +221,14 @@ fn report_partition(context: &RecordDiscoveryContext, analysis: &RecordAnalysis)
         "sampling":context.sampling.label(),
         "training_session_nodes":analysis.partition.training_session_nodes,
         "held_out_session_nodes":analysis.partition.held_out_session_nodes,
-        "training_message_count":analysis.partition.training_count,
+        "training_message_count":analysis.partition.training_count + analysis.partition.borrowed_count(),
         "held_out_message_count":context.inputs.len() - analysis.partition.training_count,
     })
 }
 
-fn report_input_omissions(context: &RecordDiscoveryContext) -> Value {
+fn report_input_omissions(context: &RecordDiscoveryContext, analysis: &RecordAnalysis) -> Value {
     json!({
-        "learning_budget_omitted_frame_count":context.omitted_frames,
+        "learning_budget_omitted_frame_count":context.omitted_frames + analysis.indexed.selected.saturating_sub(analysis.partition.borrowed_count()),
         "eligibility_omitted_frame_count":context.eligibility_omissions.total,
         "eligibility_reason_counts":context.eligibility_omissions.reason_counts,
         "eligibility_examples":context.eligibility_omissions.examples,
@@ -227,12 +236,19 @@ fn report_input_omissions(context: &RecordDiscoveryContext) -> Value {
 }
 
 fn report_application(context: &RecordDiscoveryContext, analysis: &RecordAnalysis) -> Value {
-    json!({
-        "eligible_frame_count":context.application_inputs.len(),
-        "learning_sampled_frame_count":context.inputs.len(),
-        "not_applied_by_this_report_no_schema_frame_count":if analysis.result == STATUS_NO_CANDIDATES { context.application_inputs.len() } else { 0 },
-        "session_count":application_session_count(&context.application_inputs),
-    })
+    let eligible = context.application_inputs.len() + analysis.indexed.selected;
+    let mut report = json!({
+        "eligible_frame_count":eligible,
+        "learning_sampled_frame_count":context.inputs.len() + analysis.partition.borrowed_count(),
+        "not_applied_by_this_report_no_schema_frame_count":if analysis.result == STATUS_NO_CANDIDATES { eligible } else { 0 },
+        "session_count":application_session_count(&context.application_inputs) + analysis.indexed.additional_sessions,
+    });
+    if (!analysis.indexed.runs.is_empty() || analysis.indexed.incomplete)
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert("paged_inputs".into(), json!(analysis.indexed));
+    }
+    report
 }
 
 pub(super) fn application_session_count(inputs: &[RecordFrameInput]) -> usize {

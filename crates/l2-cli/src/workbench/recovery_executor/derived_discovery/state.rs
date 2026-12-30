@@ -1,13 +1,13 @@
 use super::drain::{
     ancestry_label, contextual_transform_output, generation_id, invalid_work, operational,
-    record_frame_input,
 };
 use crate::workbench::recovery_executor::{
     RecoveryCandidateId, RecoveryExecutionError,
+    framing::skip_screened_frame,
     framing_discovery::{
         FramingCohortKey, FramingDiscoveryPlan, FramingInput, range_covered_by_native_messages,
     },
-    record_discovery::{RecordCohortKey, RecordCohortOrigin, RecordFrameInput},
+    record_discovery::{RecordCohortKey, RecordCohortOrigin},
 };
 use l2_workbench::{
     derivation::Recipe,
@@ -16,6 +16,12 @@ use l2_workbench::{
     recovery::{RecoveryCoordinator, RecoveryError},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use super::{
+    slots::OmissionSlots,
+    spans::{RecordSpan, RecordSpans},
+};
+use std::sync::Arc;
 
 const ROOT_ANCESTRY: u64 = 0;
 
@@ -40,14 +46,14 @@ pub(super) struct DerivedFramingCohortKey {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct DerivedByteContext {
-    pub(super) cohort: FramingCohortKey,
+    pub(super) cohort: Arc<FramingCohortKey>,
     pub(super) input: FramingInput,
     pub(super) ancestry_id: u64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PendingFramingInput {
-    pub(super) context: DerivedByteContext,
+    pub(super) context: Arc<DerivedByteContext>,
     pub(super) parent: RecoveryCandidateId,
 }
 
@@ -93,14 +99,15 @@ pub(super) struct DerivedGenerationId {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(in crate::workbench::recovery_executor) struct DerivedDiscovery {
     #[serde(with = "crate::workbench::recovery_executor::checkpoint::collections::hash_map")]
-    contexts_by_node: HashMap<u64, DerivedByteContext>,
+    pub(super) contexts_by_node: HashMap<u64, Arc<DerivedByteContext>>,
+    #[serde(skip)]
+    pub(super) slots: OmissionSlots,
     generations: BTreeSet<DerivedGenerationId>,
     ancestry_paths: Vec<AncestryPath>,
     #[serde(with = "crate::workbench::recovery_executor::checkpoint::collections::btree_map")]
     pub(super) pending_framing: BTreeMap<DerivedFramingCohortKey, Vec<PendingFramingInput>>,
     #[serde(with = "crate::workbench::recovery_executor::checkpoint::collections::btree_map")]
-    pub(super) pending_records:
-        BTreeMap<RecordCohortKey, Vec<(RecoveryCandidateId, RecordFrameInput)>>,
+    pub(super) pending_records: BTreeMap<RecordCohortKey, RecordSpans>,
     pub(super) omission_counts: BTreeMap<String, BTreeMap<std::borrow::Cow<'static, str>, usize>>,
 }
 
@@ -145,17 +152,37 @@ impl DerivedDiscovery {
                 continue;
             }
             let context = DerivedByteContext {
-                cohort: cohort.clone(),
+                cohort: Arc::new(cohort.clone()),
                 input: input.clone(),
                 ancestry_id: ROOT_ANCESTRY,
             };
-            self.contexts_by_node.insert(input.node_id, context);
+            self.contexts_by_node
+                .insert(input.node_id, Arc::new(context));
         }
         Ok(())
     }
 
     pub(in crate::workbench::recovery_executor) fn has_context(&self, node_id: u64) -> bool {
         self.contexts_by_node.contains_key(&node_id)
+    }
+
+    pub(in crate::workbench::recovery_executor) fn registered_frame(
+        &self,
+        case: &Case,
+        node_id: u64,
+    ) -> bool {
+        if self.has_context(node_id) {
+            return true;
+        }
+        // A terminal frame still belongs to the derived record cohort. Only
+        // accept a decoded parent registered by this execution, created before
+        // its child. An imported disposition alone cannot suppress a TCP scan
+        case.node(node_id)
+            .filter(|node| skip_screened_frame(node))
+            .and_then(|frame| frame.details.get("input_node")?.as_u64())
+            .filter(|input| *input < node_id && self.has_context(*input))
+            .and_then(|input| case.node(input))
+            .is_some_and(|node| node.kind == "decoding_output")
     }
 
     pub(in crate::workbench::recovery_executor) fn discard_pending_framing(&mut self) {
@@ -220,10 +247,12 @@ impl DerivedDiscovery {
             input,
             ancestry_id,
         };
-        self.contexts_by_node.insert(output_node, context.clone());
+        let context = Arc::new(context);
+        self.contexts_by_node
+            .insert(output_node, Arc::clone(&context));
         self.pending_framing
             .entry(DerivedFramingCohortKey {
-                tcp: context.cohort.clone(),
+                tcp: (*context.cohort).clone(),
                 ancestry_id,
             })
             .or_default()
@@ -259,90 +288,92 @@ impl DerivedDiscovery {
             }
             return Ok(());
         };
-        let ancestry_label = ancestry_label(ancestry_id);
-        let framing_rule_json = serde_json::to_string(rule).map_err(|source| {
-            operational("derived framing ancestry serialization failed", source)
-        })?;
-
+        let mut records = Vec::new();
         for frame_node_id in frame_node_ids {
             let frame = case
                 .node(*frame_node_id)
                 .ok_or(RecoveryError::UnknownEvidenceNode {
                     node_id: *frame_node_id,
                 })?;
-            let Some(context) = Self::frame_context(case, &parent_context, frame, ancestry_id)?
-            else {
+            let Some((blob_id, byte_length)) = Self::frame_blob(case, frame)? else {
                 self.record_omission(&parent_context.input.source_id, "invalid_derived_frame")?;
                 continue;
             };
-            let generation = generation_id(&context.input, ancestry_id);
-            if self.generations.contains(&generation) {
-                continue;
+            // Only transformable children require a separate ancestry alias
+            if !skip_screened_frame(frame) {
+                let mut input = parent_context.input.clone();
+                input.node_id = frame.id;
+                blob_id.clone_into(&mut input.blob_id);
+                input.byte_length = byte_length;
+                input.stream_offset = 0;
+                let context = DerivedByteContext {
+                    cohort: Arc::clone(&parent_context.cohort),
+                    input,
+                    ancestry_id,
+                };
+                if !self.retain_frame_context(context, maximum_contexts)? {
+                    continue;
+                }
             }
-            if self.contexts_by_node.len() >= maximum_contexts {
-                self.record_omission(&parent_context.input.source_id, "derived_context_limit")?;
-                continue;
+            if discover_records {
+                RecordSpan::register(&mut records, parent, receipt_node, frame.id)?;
             }
-            self.contexts_by_node
-                .try_reserve(1)
-                .map_err(|source| operational("derived context allocation failed", source))?;
-            self.generations.insert(generation);
-            self.contexts_by_node
-                .insert(*frame_node_id, context.clone());
-            if !discover_records {
-                continue;
+        }
+        if !records.is_empty() {
+            let key = parent_context.record_key(rule, ancestry_id)?;
+            if let Some(pending) = self.pending_records.get_mut(&key) {
+                for (owner, span) in records {
+                    span.append(pending, owner)?;
+                }
+            } else {
+                self.pending_records.insert(key, records);
             }
-            let record_key = RecordCohortKey {
-                source_id: context.cohort.source_id.clone(),
-                scope_json: context.cohort.scope.clone(),
-                endpoints_json: context.cohort.endpoint_pair.clone(),
-                direction: context.cohort.direction,
-                origin: RecordCohortOrigin::Transformed {
-                    ancestry_id: ancestry_label.clone(),
-                },
-                framing_rule_json: framing_rule_json.clone(),
-            };
-            let frame_input = record_frame_input(frame, receipt_node, &context.input)?;
-            self.pending_records
-                .entry(record_key)
-                .or_default()
-                .push((parent, frame_input));
         }
         Ok(())
     }
 
-    fn frame_context(
+    fn retain_frame_context(
+        &mut self,
+        context: DerivedByteContext,
+        maximum_contexts: usize,
+    ) -> Result<bool, RecoveryExecutionError> {
+        let generation = generation_id(&context.input, context.ancestry_id);
+        if self.generations.contains(&generation) {
+            return Ok(false);
+        }
+        if self.contexts_by_node.len() >= maximum_contexts {
+            self.record_omission(&context.input.source_id, "derived_context_limit")?;
+            return Ok(false);
+        }
+        self.contexts_by_node
+            .try_reserve(1)
+            .map_err(|source| operational("derived context allocation failed", source))?;
+        self.generations.insert(generation);
+        self.contexts_by_node
+            .insert(context.input.node_id, Arc::new(context));
+        Ok(true)
+    }
+
+    fn frame_blob<'a>(
         case: &Case,
-        parent: &DerivedByteContext,
-        frame: &Node,
-        ancestry_id: u64,
-    ) -> Result<Option<DerivedByteContext>, RecoveryExecutionError> {
+        frame: &'a Node,
+    ) -> Result<Option<(&'a str, usize)>, RecoveryExecutionError> {
         if frame.kind != "custom_protocol_frame" {
             return Ok(None);
         }
-        let Some(blob_id) = frame.blob.clone() else {
+        let Some(blob_id) = frame.blob.as_deref() else {
             return Ok(None);
         };
         let byte_length = crate::workbench::framing_materialize::frame_stream_range(&frame.details)
             .and_then(|range| range.end.checked_sub(range.start))
             .ok_or(RecoveryError::InvariantFailure)?;
         if case
-            .blob(&blob_id)
+            .blob(blob_id)
             .is_none_or(|blob| blob.bytes.len() != byte_length)
         {
             return Err(RecoveryError::InvariantFailure.into());
         }
-        let mut input = parent.input.clone();
-        input.node_id = frame.id;
-        input.blob_id = blob_id;
-        input.byte_length = byte_length;
-        // The frame has a new local byte origin; offsets from prior transforms do not compose
-        input.stream_offset = 0;
-        Ok(Some(DerivedByteContext {
-            cohort: parent.cohort.clone(),
-            input,
-            ancestry_id,
-        }))
+        Ok(Some((blob_id, byte_length)))
     }
 
     fn extend_ancestry(
@@ -387,5 +418,27 @@ impl DerivedDiscovery {
             .checked_add(1)
             .ok_or_else(|| invalid_work("derived omission reason count overflowed"))?;
         Ok(())
+    }
+}
+
+impl DerivedByteContext {
+    fn record_key(
+        &self,
+        rule: &FramingKind,
+        ancestry_id: u64,
+    ) -> Result<RecordCohortKey, RecoveryExecutionError> {
+        let framing_rule_json = serde_json::to_string(rule).map_err(|source| {
+            operational("derived framing ancestry serialization failed", source)
+        })?;
+        Ok(RecordCohortKey {
+            source_id: self.cohort.source_id.clone(),
+            scope_json: self.cohort.scope.clone(),
+            endpoints_json: self.cohort.endpoint_pair.clone(),
+            direction: self.cohort.direction,
+            origin: RecordCohortOrigin::Transformed {
+                ancestry_id: ancestry_label(ancestry_id),
+            },
+            framing_rule_json,
+        })
     }
 }

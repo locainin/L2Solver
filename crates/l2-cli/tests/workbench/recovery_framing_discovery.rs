@@ -39,5 +39,18 @@ mod cohort_transitions;
 mod budgets_and_receipts;
 #[path = "recovery_framing_discovery/cohorts_and_ancestry.rs"]
 mod cohorts_and_ancestry;
+#[path = "recovery_framing_discovery/coverage_gaps.rs"]
+mod coverage_gaps;
+#[path = "recovery_framing_discovery/delimiters.rs"]
+mod delimiters;
+#[path = "recovery_framing_discovery/length_prefix.rs"]
+mod length_prefix;
+#[path = "recovery_framing_discovery/paged_frames.rs"]
+mod paged_frames;
+#[path = "recovery_framing_discovery/paged_transforms.rs"]
+mod paged_transforms;
 #[path = "recovery_framing_discovery/support.rs"]
 mod support;
+
+#[path = "recovery_framing_discovery/http_chunk_limit.rs"]
+mod http_chunk_limit;

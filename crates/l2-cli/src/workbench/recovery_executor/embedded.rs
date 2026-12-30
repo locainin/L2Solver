@@ -9,7 +9,8 @@ use l2_workbench::{
         EmbeddedValidationEvidence, EmbeddedValidationFailure, FileRange,
         discover_embedded_objects_with_work,
     },
-    evidence::EvidenceStatus,
+    carrier::discovery::mapped_node_with_supporting_mappings,
+    evidence::{ByteMapping, Case, EvidenceStatus, clip_byte_mappings},
     recovery::{RecoveryError, RecoveryResult},
 };
 use serde_json::{Value, json};
@@ -248,6 +249,27 @@ fn embedded_result(
     }
 }
 
+// An interior slice of a mapped TCP run retains exact packet offsets. A
+// transformed buffer may change length or order and uses receipt links instead
+fn embedded_mappings(
+    case: &Case,
+    input_node: u64,
+) -> Result<Vec<ByteMapping>, RecoveryExecutionError> {
+    if !case
+        .node(input_node)
+        .is_some_and(|node| node.kind == "tcp_byte_run" && !node.ranges.is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    let input = mapped_node_with_supporting_mappings(case, input_node).map_err(|source| {
+        RecoveryExecutionError::Operational {
+            stage: RecoveryStage::EmbeddedDiscovery,
+            source: Box::new(source),
+        }
+    })?;
+    Ok(input.mappings.into_iter().map(ByteMapping::from).collect())
+}
+
 fn retain_embedded_children(
     case: &mut l2_workbench::evidence::Case,
     input_node: u64,
@@ -261,11 +283,20 @@ fn retain_embedded_children(
             stage: RecoveryStage::EmbeddedDiscovery,
             source: Box::new(source),
         })?;
+    if outputs.is_empty() {
+        return Ok(children);
+    }
+    let mappings = embedded_mappings(case, input_node)?;
     for (object_bytes, format, range) in outputs {
-        let child = case.add_bytes_node(
+        let end = range
+            .offset
+            .checked_add(range.length)
+            .ok_or(RecoveryError::InvariantFailure)?;
+        let clipped = clip_byte_mappings(&mappings, range.offset..end)?;
+        let child = case.add_mapped_bytes_node(
             "embedded_artifact",
             &object_bytes,
-            Vec::new(),
+            &clipped,
             json!({
                 "input_node":input_node,
                 "format":embedded_format(format),

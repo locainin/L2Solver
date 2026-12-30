@@ -46,6 +46,22 @@ pub enum RecoveryOmission {
         omitted: usize,
         reason: std::borrow::Cow<'static, str>,
     },
+    /// Frames indexed on disk with no individual downstream analysis
+    PagedFrameAnalysis {
+        input_node: u64,
+        receipt_node: u64,
+        analyzed_prefix: usize,
+        deferred: usize,
+    },
+    /// File previews that reached transform search, work or depth limits
+    FrameTransformLimit {
+        receipt_node: u64,
+        first_frame: usize,
+        end_frame: usize,
+        inconclusive: usize,
+    },
+    /// The source ranges failed to cover an entire TCP run during materialization
+    FramingMappingRejected { input_node: u64 },
     /// TCP runs could not be included in an automatic framing discovery cohort
     FramingDiscoveryInputs {
         source_id: Option<String>,
@@ -104,6 +120,8 @@ pub enum RecoveryOmission {
     /// Relational transform work or report details were bounded or lacked eligible sessions
     RelationalTransformAnalysis {
         source_id: String,
+        report_node_id: Option<u64>,
+        application_coverage_complete: Option<bool>,
         sessions_available: usize,
         omitted_sessions: usize,
         omitted_samples: usize,
@@ -183,6 +201,28 @@ impl fmt::Display for RecoveryOmission {
             Self::RelationalTransformAnalysis { .. } => {
                 format_relational_transform_omission(f, self)
             }
+            Self::FrameTransformLimit {
+                receipt_node,
+                first_frame,
+                end_frame,
+                inconclusive,
+            } => write!(
+                f,
+                "framing receipt {receipt_node} checked frames [{first_frame}, {end_frame}) and left {inconclusive} transform searches inconclusive"
+            ),
+            Self::PagedFrameAnalysis {
+                input_node,
+                receipt_node,
+                analyzed_prefix,
+                deferred,
+            } => write!(
+                f,
+                "framing receipt {receipt_node} indexed all frames from input {input_node}, checked or scheduled the first {analyzed_prefix} and left {deferred} indexed only"
+            ),
+            Self::FramingMappingRejected { input_node } => write!(
+                f,
+                "framing input {input_node} has no complete source mapping, so no frame bytes were retained from this run"
+            ),
             Self::FramingDiscoveryInputs { .. }
             | Self::FramingDiscoveryAnalysis { .. }
             | Self::FramingDiscoveryReportDetails { .. } => {
@@ -262,6 +302,8 @@ fn format_relational_transform_omission(
 ) -> fmt::Result {
     let RecoveryOmission::RelationalTransformAnalysis {
         source_id,
+        report_node_id,
+        application_coverage_complete,
         sessions_available,
         omitted_sessions,
         omitted_samples,
@@ -277,9 +319,23 @@ fn format_relational_transform_omission(
     else {
         return Err(fmt::Error);
     };
+    write!(f, "relational analysis for source {source_id}")?;
+    if let Some(node) = report_node_id {
+        write!(f, " (report node {node})")?;
+    }
+    let application = match application_coverage_complete {
+        Some(true) => "complete",
+        Some(false) => "incomplete",
+        None => "not started",
+    };
+    // The public limitations line can be clipped. Put the disposition before the counters
+    write!(f, ", application {application}")?;
+    if let Some(reason) = reason {
+        write!(f, " ({reason})")?;
+    }
     write!(
         f,
-        "relational analysis for source {source_id} checked {sessions_available} sessions; remaining budgets: {candidate_limit_remaining} candidates, {locator_candidate_limit_remaining} locators, {work_bytes_remaining} work bytes; omitted {omitted_sessions} sessions, {omitted_samples} samples, and {omitted_rules} supported rules from output application; coverage {}, search {}, report details {}{}",
+        ", coverage {}, search {}, report details {}. Available sessions {sessions_available}. Omitted {omitted_sessions} sessions, {omitted_samples} samples and {omitted_rules} supported rules. Remaining budget {candidate_limit_remaining} candidates, {locator_candidate_limit_remaining} locators and {work_bytes_remaining} work bytes",
         if *input_coverage_complete {
             "complete"
         } else {
@@ -295,9 +351,6 @@ fn format_relational_transform_omission(
         } else {
             "compact"
         },
-        reason
-            .as_ref()
-            .map_or_else(String::new, |reason| format!(" ({reason})")),
     )
 }
 
@@ -367,7 +420,7 @@ fn format_record_discovery_omission(
                 .ok_or(fmt::Error)?;
             write!(
                 f,
-                "record discovery for source {} omitted {omitted_frames} materialized frames with reason counts {reason_counts:?} ({} examples retained, {omitted_examples} examples not retained)",
+                "record discovery for source {} omitted {omitted_frames} frames with reason counts {reason_counts:?} ({} examples retained, {omitted_examples} examples not retained)",
                 source_id.as_deref().unwrap_or("unresolved"),
                 examples.len()
             )

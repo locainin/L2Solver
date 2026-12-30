@@ -1,7 +1,8 @@
 use super::state::TransformDiscoveryContext;
 use crate::workbench::recovery_executor::{
     Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission, RecoveryStage,
-    RecoveryTask, evidence::case_evidence_quota, xor_messages::XorDiscoveryOutcome,
+    RecoveryTask, evidence::case_evidence_quota, frame_queue::TerminalChecks,
+    xor_messages::XorDiscoveryOutcome,
 };
 use l2_workbench::{
     derivation::Recipe,
@@ -10,8 +11,8 @@ use l2_workbench::{
         RecoveryError, RecoveryResource, RecoveryResult,
         proposals::{
             TRANSFORM_PROPOSAL_FORMAT_VERSION, TRANSFORM_PROPOSAL_OPERATION_COUNT,
-            TransformProposalBudget, TransformProposalReport, propose_transforms,
-            transform_proposal_scan_work_bound,
+            TransformProposalBudget, TransformProposalOmissions, TransformProposalReport,
+            propose_transforms, propose_transforms_if_eligible, transform_proposal_scan_work_bound,
         },
         regions::{
             RegionCueOrigin, TransformRegionLimits, TransformRegionReport,
@@ -34,6 +35,8 @@ struct TransformProposalReceipt<'a> {
     proposal_budget: TransformProposalBudget,
     proposal_report: &'a TransformProposalReport,
     region_report: &'a TransformRegionReport,
+    #[serde(flatten)]
+    checks: &'a TerminalChecks,
 }
 
 #[derive(Serialize)]
@@ -58,6 +61,46 @@ struct TransformProposalAnalysis {
     scan: TransformProposalScan,
     proposal_report: TransformProposalReport,
     region_report: TransformRegionReport,
+}
+
+impl TransformProposalReceipt<'_> {
+    fn details(&self) -> Result<serde_json::Value, RecoveryError> {
+        let proposal_report = self.proposal_report;
+        let region_report = self.region_report;
+        let region_proposal_count = region_report
+            .regions
+            .iter()
+            .map(|region| region.proposal_report.proposals.len())
+            .sum::<usize>();
+        let region_assessment_count = region_report
+            .regions
+            .iter()
+            .map(|region| region.proposal_report.assessments.len())
+            .sum::<usize>();
+        let proposal_count = proposal_report.proposals.len() + region_proposal_count;
+        let assessment_count = proposal_report.assessments.len() + region_assessment_count;
+        let mut details = json!({
+                "version":self.version,
+                "input_node_id":self.input.node_id,
+                "input_blob_id":self.input.blob_id,
+                "assessment_count":assessment_count,
+                "proposal_count":proposal_count,
+                "candidate_omissions":proposal_report.omissions.candidates,
+                "report_omissions":proposal_report.omissions.reports,
+                "region_count":region_report.regions.len(),
+                "region_scan_complete":region_report.coverage.complete,
+                "region_omissions":region_report.coverage.omissions
+        });
+        // A terminal transform has no separate decoding receipt. Publish the
+        // original recipe list and indexed output so its bytes remain replayable
+        if self.checks.has_outputs() {
+            details
+                .as_object_mut()
+                .ok_or(RecoveryError::InvariantFailure)?
+                .insert("representation".into(), json!("json_blob"));
+        }
+        Ok(details)
+    }
 }
 
 impl Executor<'_> {
@@ -133,32 +176,39 @@ impl Executor<'_> {
             return Ok(());
         }
 
-        let (input_blob_id, proposal_report, region_report) =
-            self.assess_transform_input(candidate_id, input_length)?;
-        self.record_transform_discovery_omissions(input_node, &proposal_report);
-        // Retain regional negative evidence before finishing this source as unsupported
-        if !xor_retained
-            && self.finish_complete_negative_transform_search(
-                candidate_id,
-                &proposal_report,
-                &region_report,
-                xor_complete,
-            )?
-        {
-            return Ok(());
-        }
-
-        self.retain_transform_analysis(
+        let Some(analysis) = self.assess_transform_input(
             candidate_id,
-            TransformProposalAnalysis {
+            input_node,
+            input_length,
+            scan,
+            xor_retained,
+        )?
+        else {
+            // A negative has no eligible candidates. The assessment budget
+            // still determines the same number of omitted rejections
+            self.record_transform_discovery_omissions(
                 input_node,
-                input_length,
-                input_blob_id,
-                scan,
-                proposal_report,
-                region_report,
-            },
-        )
+                TransformProposalOmissions {
+                    candidates: 0,
+                    reports: TRANSFORM_PROPOSAL_OPERATION_COUNT.saturating_sub(
+                        self.policy
+                            .transform_exploration
+                            .proposal_budget
+                            .max_reports,
+                    ),
+                },
+            );
+            if xor_complete {
+                self.complete_negative_transform_searches = self
+                    .complete_negative_transform_searches
+                    .checked_add(1)
+                    .ok_or(RecoveryError::InvariantFailure)?;
+            }
+            self.finish(candidate_id, RecoveryResult::Unsupported)?;
+            return Ok(());
+        };
+        self.record_transform_discovery_omissions(input_node, analysis.proposal_report.omissions);
+        self.retain_transform_analysis(candidate_id, analysis)
     }
 
     fn retain_transform_analysis(
@@ -174,7 +224,10 @@ impl Executor<'_> {
             proposal_report,
             region_report,
         } = analysis;
+        let checks =
+            self.check_frame_proposals(candidate_id, input_node, &proposal_report, &region_report)?;
         let receipt = TransformProposalReceipt {
+            checks: &checks,
             version: REPORT_VERSION,
             input: TransformProposalInput {
                 node_id: input_node,
@@ -187,39 +240,16 @@ impl Executor<'_> {
             region_report: &region_report,
         };
         let report_bytes = serialize_transform_proposal_report(&receipt)?;
-        let region_proposal_count = region_report
-            .regions
-            .iter()
-            .map(|region| region.proposal_report.proposals.len())
-            .sum::<usize>();
-        let region_assessment_count = region_report
-            .regions
-            .iter()
-            .map(|region| region.proposal_report.assessments.len())
-            .sum::<usize>();
-        let proposal_count = proposal_report.proposals.len() + region_proposal_count;
-        let assessment_count = proposal_report.assessments.len() + region_assessment_count;
         let Some(report_node) = self.retain_transform_proposal_report(
             candidate_id,
             input_node,
             &report_bytes,
-            json!({
-                "version":REPORT_VERSION,
-                "input_node_id":input_node,
-                "input_blob_id":input_blob_id,
-                "assessment_count":assessment_count,
-                "proposal_count":proposal_count,
-                "candidate_omissions":proposal_report.omissions.candidates,
-                "report_omissions":proposal_report.omissions.reports,
-                "region_count":region_report.regions.len(),
-                "region_scan_complete":region_report.coverage.complete,
-                "region_omissions":region_report.coverage.omissions
-            }),
+            receipt.details()?,
         )?
         else {
             return Ok(());
         };
-        let recipes = transform_proposal_recipes(proposal_report, region_report);
+        let recipes = checks.pending(transform_proposal_recipes(proposal_report, region_report));
         // The report order defines the retained prefix when the shared budget fills
         let recipes = self.admit_proposal_prefix(report_node, input_node, &recipes)?;
         let contexts = {
@@ -239,62 +269,59 @@ impl Executor<'_> {
         Ok(())
     }
 
+    fn check_frame_proposals(
+        &mut self,
+        candidate_id: RecoveryCandidateId,
+        input: u64,
+        whole: &TransformProposalReport,
+        regions: &TransformRegionReport,
+    ) -> Result<TerminalChecks, RecoveryExecutionError> {
+        let state = self
+            .transform_discoveries
+            .get(&candidate_id)
+            .ok_or(RecoveryError::InvariantFailure)?;
+        // Only a single exact framing origin admits a proof about its siblings
+        let [
+            TransformDiscoveryContext {
+                byte_parent: Some(parent),
+                input_node,
+            },
+        ] = state.contexts.as_slice()
+        else {
+            return Ok(TerminalChecks::default());
+        };
+        if *input_node != input {
+            return Ok(TerminalChecks::default());
+        }
+        let proposals = whole.proposals.iter().chain(
+            regions
+                .regions
+                .iter()
+                .flat_map(|region| &region.proposal_report.proposals),
+        );
+        self.screen_mixed_recipes(
+            candidate_id,
+            input,
+            *parent,
+            proposals.map(|proposal| &proposal.recipe),
+        )
+    }
+
     fn record_transform_discovery_omissions(
         &mut self,
         input_node: u64,
-        proposal_report: &TransformProposalReport,
+        omitted: TransformProposalOmissions,
     ) {
         // Region discovery is a bounded supplement to whole-input proposals; its routine scan caps
         // are reported in the retained region report rather than treated as search incompleteness
-        if proposal_report.omissions.candidates != 0 || proposal_report.omissions.reports != 0 {
+        if omitted.candidates != 0 || omitted.reports != 0 {
             self.omissions
                 .push(RecoveryOmission::TransformDiscoveryAnalysis {
                     input_node_id: input_node,
-                    omitted_candidates: proposal_report.omissions.candidates,
-                    omitted_reports: proposal_report.omissions.reports,
+                    omitted_candidates: omitted.candidates,
+                    omitted_reports: omitted.reports,
                 });
         }
-    }
-
-    fn finish_complete_negative_transform_search(
-        &mut self,
-        candidate_id: RecoveryCandidateId,
-        proposal_report: &TransformProposalReport,
-        region_report: &TransformRegionReport,
-        xor_complete: bool,
-    ) -> Result<bool, RecoveryExecutionError> {
-        let region_has_proposals = region_report
-            .regions
-            .iter()
-            .any(|region| !region.proposal_report.proposals.is_empty());
-        let region_is_incomplete = !region_report.coverage.complete
-            || region_report
-                .regions
-                .iter()
-                .any(|region| region.proposal_report.omissions.candidates != 0);
-        // Preserve assessments selected by structural or delimiter cues for review
-        let has_reportable_region = region_report.regions.iter().any(|region| {
-            region
-                .cue_origins
-                .iter()
-                .any(|origin| !matches!(origin, RegionCueOrigin::EncodingRun))
-        });
-        if !proposal_report.proposals.is_empty()
-            || proposal_report.omissions.candidates != 0
-            || region_has_proposals
-            || region_is_incomplete
-            || has_reportable_region
-        {
-            return Ok(false);
-        }
-        if xor_complete {
-            self.complete_negative_transform_searches = self
-                .complete_negative_transform_searches
-                .checked_add(1)
-                .ok_or(RecoveryError::InvariantFailure)?;
-        }
-        self.finish(candidate_id, RecoveryResult::Unsupported)?;
-        Ok(true)
     }
 
     fn retain_transform_proposal_report(
@@ -350,24 +377,39 @@ impl Executor<'_> {
     fn assess_transform_input(
         &self,
         candidate_id: RecoveryCandidateId,
+        input_node: u64,
         input_length: usize,
-    ) -> Result<(String, TransformProposalReport, TransformRegionReport), RecoveryExecutionError>
-    {
+        scan: TransformProposalScan,
+        xor_retained: bool,
+    ) -> Result<Option<TransformProposalAnalysis>, RecoveryExecutionError> {
         let input = self.coordinator.input_blob(self.case, candidate_id)?;
         if input.bytes.len() != input_length {
             return Err(RecoveryError::InvariantFailure.into());
         }
-        let report = propose_transforms(
-            &input.bytes,
-            self.policy.transform_exploration.proposal_budget,
-        );
+        let budget = self.policy.transform_exploration.proposal_budget;
         let region_report = propose_region_transforms(
             &input.bytes,
             &[],
             TransformRegionLimits::for_input(input_length),
-            self.policy.transform_exploration.proposal_budget,
+            budget,
         );
-        Ok((input.id.clone(), report, region_report))
+        // A retained hypothesis, delimiter or incomplete region always needs
+        // the whole-input rejection evidence, even when no recipe matched
+        let proposal_report = if xor_retained || needs_region_report(&region_report) {
+            propose_transforms(&input.bytes, budget)
+        } else if let Some(report) = propose_transforms_if_eligible(&input.bytes, budget) {
+            report
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(TransformProposalAnalysis {
+            input_node,
+            input_length,
+            input_blob_id: input.id.clone(),
+            scan,
+            proposal_report,
+            region_report,
+        }))
     }
 
     fn finish_scan_work_limit(
@@ -444,4 +486,24 @@ fn transform_proposal_recipes(
         );
     }
     recipes
+}
+
+fn needs_region_report(region_report: &TransformRegionReport) -> bool {
+    let region_has_proposals = region_report
+        .regions
+        .iter()
+        .any(|region| !region.proposal_report.proposals.is_empty());
+    let region_is_incomplete = !region_report.coverage.complete
+        || region_report
+            .regions
+            .iter()
+            .any(|region| region.proposal_report.omissions.candidates != 0);
+    // Preserve assessments selected by structural or delimiter cues for review
+    let has_reportable_region = region_report.regions.iter().any(|region| {
+        region
+            .cue_origins
+            .iter()
+            .any(|origin| !matches!(origin, RegionCueOrigin::EncodingRun))
+    });
+    region_has_proposals || region_is_incomplete || has_reportable_region
 }

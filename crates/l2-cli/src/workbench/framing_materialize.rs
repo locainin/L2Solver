@@ -8,12 +8,16 @@ mod service;
 
 #[cfg(test)]
 pub(super) use service::FramingOutcome;
-pub(super) use service::PreparedFraming;
-pub(super) use service::commit_recovery;
+#[cfg(test)]
+pub(super) use service::prepare_recovery_with_basis;
+pub(super) use service::{CheckedRows, ContentScreen, FrameTrace, PreparedFraming};
 pub(super) use service::{
     FRAME_SCHEMA_VERSION, FramingSelectionBasis, apply, apply_with_basis, frame_stream_range,
 };
-pub(super) use service::{prepare_recovery_with_basis, validate_cli_discovered_rule};
+pub(super) use service::{
+    PAGE_BYTES, clip_mappings, commit_recovery, contextual_bytes, indexed_width, retain_selected,
+};
+pub(super) use service::{SelectionCache, prepare_cached, validate_cli_discovered_rule};
 
 use super::load;
 use crate::arguments::MaterializeFramesArgs;

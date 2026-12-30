@@ -1,3 +1,5 @@
+pub use super::analysis::RecordRun;
+pub(in crate::workbench) use super::analysis::paged::RecordCursor;
 use super::{analysis, evidence};
 use crate::arguments::RecordCountSource;
 use l2_workbench::{
@@ -43,13 +45,15 @@ struct CommittedRecordService {
     rejected_inputs: Vec<analysis::RejectedInput>,
 }
 
+pub(in crate::workbench) use super::candidates::{CandidateIndex, candidate_key};
+
 /// Select whether group issues are separate nodes or entries in the parse receipt
 #[derive(Clone, Copy)]
-pub(in crate::workbench) enum RecordGroupIssues {
+pub(in crate::workbench) enum RecordGroupIssues<'a> {
     /// Preserve separate nodes for explicitly selected schemas
     Individual,
     /// Keep each group issue inside the existing parse receipt
-    Receipt,
+    Receipt(&'a CandidateIndex),
 }
 
 /// Detached record parsing and assembly results before evidence nodes are written
@@ -60,6 +64,17 @@ pub(in crate::workbench) struct PreparedRecordService {
 }
 
 impl PreparedRecordService {
+    pub(in crate::workbench) const fn input_count(&self) -> usize {
+        match &self.analysis.paged_input {
+            Some(run) => run.selected,
+            None => self.analysis.inputs.len(),
+        }
+    }
+
+    pub(in crate::workbench) const fn ordered_origins(&self) -> bool {
+        self.analysis.paged_input.is_some() && self.analysis.inputs.len() > 1
+    }
+
     pub(in crate::workbench) const fn parsed_record_count(&self) -> usize {
         self.analysis.parsed_record_count
     }
@@ -94,17 +109,7 @@ pub(in crate::workbench) fn prepare(
         input.schema,
         input.limits,
     )?;
-    let groups_complete = analysis
-        .assembly
-        .groups()
-        .iter()
-        .all(|group| group.receipt().complete);
-    let omissions = omissions(&analysis)?;
-    Ok(PreparedRecordService {
-        analysis,
-        groups_complete,
-        omissions,
-    })
+    finish_preparation(analysis)
 }
 
 /// Prepare sibling inputs independently while keeping aggregate record limits
@@ -119,6 +124,21 @@ pub(in crate::workbench) fn prepare_recovery(
         input.schema,
         input.limits,
     )?;
+    finish_preparation(analysis)
+}
+
+pub(in crate::workbench) fn prepare_index(
+    case: &Case,
+    cursor: RecordCursor,
+    schema: &RecordSchema,
+    limits: RecordLimits,
+) -> Result<PreparedRecordService, Box<dyn Error>> {
+    finish_preparation(cursor.finish(case, schema, limits)?)
+}
+
+fn finish_preparation(
+    analysis: analysis::Analysis,
+) -> Result<PreparedRecordService, Box<dyn Error>> {
     let groups_complete = analysis.rejected_inputs.is_empty()
         && analysis
             .assembly
@@ -138,16 +158,17 @@ pub(in crate::workbench) fn commit(
     case: &mut Case,
     prepared: PreparedRecordService,
 ) -> Result<RecordServiceOutcome, Box<dyn Error>> {
-    commit_with_rejections(case, prepared, RecordGroupIssues::Individual)
+    commit_with_rejections(case, prepared, RecordGroupIssues::Individual, false)
         .map(|committed| committed.outcome)
 }
 
 pub(in crate::workbench) fn commit_recovery(
     case: &mut Case,
     prepared: PreparedRecordService,
-    issues: RecordGroupIssues,
+    issues: RecordGroupIssues<'_>,
+    export: bool,
 ) -> Result<RecoveryRecordServiceOutcome, Box<dyn Error>> {
-    let committed = commit_with_rejections(case, prepared, issues)?;
+    let committed = commit_with_rejections(case, prepared, issues, export)?;
     Ok(RecoveryRecordServiceOutcome {
         outcome: committed.outcome,
         rejected_inputs: committed.rejected_inputs,
@@ -157,7 +178,8 @@ pub(in crate::workbench) fn commit_recovery(
 fn commit_with_rejections(
     case: &mut Case,
     prepared: PreparedRecordService,
-    issues: RecordGroupIssues,
+    issues: RecordGroupIssues<'_>,
+    export: bool,
 ) -> Result<CommittedRecordService, Box<dyn Error>> {
     let PreparedRecordService {
         analysis,
@@ -166,8 +188,8 @@ fn commit_with_rejections(
     } = prepared;
 
     let outcome = case.transaction(|case| {
-        let receipt_node_id = evidence::add_receipt_node(case, &analysis, issues)?;
-        evidence::add_receipt_edges(case, receipt_node_id, &analysis)?;
+        let receipt_node_id = evidence::add_receipt_node(case, &analysis, issues, export)?;
+        evidence::add_receipt_edges(case, receipt_node_id, &analysis, issues)?;
         let group_nodes = evidence::record_groups(case, receipt_node_id, &analysis, issues)?;
         case.add_limitation(RECORDS_LIMITATION)?;
 

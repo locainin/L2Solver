@@ -212,8 +212,8 @@ fn retained_case_index_charges_contextual_view_key_bytes_within_both_bounds() ->
     let initial_bound = case_index_scan_bound(&case)?;
     let mut index = super::super::super::CaseIndex::new(&case)?;
     assert_eq!(
-        index.contextual_decoding_views.get(&first_key),
-        Some(&first_view)
+        index.contextual_decoding_views.get(&first_key)?,
+        Some(first_view)
     );
     assert!(index.scan_ledger.charged() <= initial_bound);
 
@@ -251,8 +251,8 @@ fn retained_case_index_charges_contextual_view_key_bytes_within_both_bounds() ->
                 &output_blob_id,
                 other_receipt_node,
                 input_node,
-            )?),
-        Some(&second_view)
+            )?)?,
+        Some(second_view)
     );
     Ok(())
 }
@@ -303,12 +303,7 @@ fn retained_case_index_charges_validated_range_reverse_entries_within_all_bounds
     assert_eq!(appended_charge, expected_appended_charge);
     assert!(appended_charge <= suffix_bound);
 
-    let indexed_inputs = index
-        .validated_range_inputs(validation)
-        .ok_or("validation receipt must have indexed exact inputs")?
-        .iter()
-        .copied()
-        .collect::<Vec<_>>();
+    let indexed_inputs = index.validated_range_inputs(validation, 0, 0)?;
     assert_eq!(indexed_inputs, vec![first_input, second_input]);
 
     let fully_indexed = super::super::super::CaseIndex::new(&case)?;
@@ -333,5 +328,29 @@ fn retained_case_index_charges_validated_range_reverse_entries_within_all_bounds
                 + INDEX_VALIDATED_RANGE_KEY_VALUE_BYTES)
         + seed_sort;
     assert_eq!(case_index_work_limit()?, global_expected);
+    Ok(())
+}
+
+#[test]
+fn packed_reports_charge_original_scan_work() -> TestResult<()> {
+    let mut raw = Case::new();
+    let mut packed = Case::new();
+    let kind = "recovery_transform_proposal_report";
+    let bytes = serde_json::to_vec(&json!({"data":"original".repeat(2048)}))?;
+    raw.add_bytes_node(kind, &bytes, Vec::new(), json!({}))?;
+    packed.add_export_receipt_node(kind, &bytes, json!({}))?;
+    assert!(packed.resource_usage().blob_bytes < raw.resource_usage().blob_bytes);
+    assert_eq!(
+        case_scan_work_bounds(&packed)?,
+        case_scan_work_bounds(&raw)?
+    );
+    let work = |case: &Case| -> TestResult<usize> {
+        let plan = super::super::super::record_discovery::collect_plan(
+            case,
+            RecordSchemaProposalLimits::default(),
+        )?;
+        Ok(super::super::super::record_discovery::scan_work(&plan))
+    };
+    assert_eq!(work(&packed)?, work(&raw)?);
     Ok(())
 }

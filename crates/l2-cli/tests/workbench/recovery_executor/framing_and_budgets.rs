@@ -96,6 +96,7 @@ fn assert_distinct_framing_sessions(
             .iter()
             .all(|input| input.origin_node_ids().len() == 1)
     }));
+    let edges = case.edges()?;
     let session_receipts = batches
         .iter()
         .map(|batch| {
@@ -106,7 +107,7 @@ fn assert_distinct_framing_sessions(
                     input
                         .origin_node_ids()
                         .first()
-                        .and_then(|view_id| framing_receipt_for_view(case, *view_id))
+                        .and_then(|view_id| framing_receipt_for_view(case, &edges, *view_id))
                 })
                 .collect::<Option<Vec<_>>>()
         })

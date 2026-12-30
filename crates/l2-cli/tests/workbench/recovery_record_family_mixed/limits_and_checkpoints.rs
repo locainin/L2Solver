@@ -45,6 +45,37 @@ fn unstructured_families_have_no_artifacts() -> TestResult<()> {
 }
 
 #[test]
+fn zero_budget_stops_admission_before_family_recovery() -> TestResult<()> {
+    let MixedFixture {
+        mut case,
+        plan,
+        policy,
+        ..
+    } = mixed_fixture(HeldoutChange::None)?;
+    let original = case.try_clone()?;
+    let memory = l2_workbench::job::MemoryBudget::new(0);
+    let error = super::super::super::execute_internal(
+        &mut case,
+        &plan,
+        &policy,
+        true,
+        None,
+        Some(&memory),
+        None,
+    )
+    .err()
+    .ok_or("zero budget admitted the source index")?;
+    assert!(matches!(
+        crate::memory_error::find(&error),
+        Some(l2_workbench::job::MemoryError::Limit { limit: 0, used: 0, requested })
+            if requested > 0
+    ));
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    assert_eq!(case, original);
+    Ok(())
+}
+
+#[test]
 fn family_memory_limit() -> TestResult<()> {
     let MixedFixture {
         mut case,
@@ -53,7 +84,8 @@ fn family_memory_limit() -> TestResult<()> {
         plan,
         policy,
     } = mixed_fixture(HeldoutChange::None)?;
-    let memory = l2_workbench::job::MemoryBudget::new(0);
+    // Admit the source index while denying the multi-megabyte family search
+    let memory = l2_workbench::job::MemoryBudget::new(64 << 10);
     let outcome = super::super::super::execute_internal(
         &mut case,
         &plan,

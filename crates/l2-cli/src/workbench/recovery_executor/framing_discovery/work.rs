@@ -1,10 +1,7 @@
-use super::super::RecoveryExecutionError;
+use super::super::{RecoveryExecutionError, case_scan::MAX_ANALYSIS_LINKS};
 use super::input::{FramingDiscoveryPlan, FramingInput};
 use l2_workbench::{
-    evidence::{
-        Case, MAX_BLOBS, MAX_EDGES, MAX_NODES, MAX_REASON_BYTES, MAX_RELATION_BYTES,
-        MAX_SOURCE_LABEL_BYTES, MAX_SOURCES, MAX_TOTAL_DETAILS_BYTES, MAX_TOTAL_SOURCE_RANGES,
-    },
+    evidence::{Case, MAX_REASON_BYTES, MAX_RELATION_BYTES, MAX_SOURCE_LABEL_BYTES, MAX_SOURCES},
     protocol::{ProtocolLimits, RecordSchemaProposalLimits},
 };
 
@@ -135,16 +132,29 @@ fn case_graph_scan_work_bound(
     case: &Case,
     max_output_bytes: usize,
 ) -> Result<usize, RecoveryExecutionError> {
-    let existing_blob_bytes = case.blobs().iter().try_fold(0_usize, |total, blob| {
-        total.checked_add(blob.bytes.len()).ok_or_else(|| {
-            RecoveryExecutionError::InvalidPolicy("retained Case blob bytes overflowed".to_owned())
-        })
-    })?;
-    let node_work = MAX_NODES
+    let existing_blob_bytes = case.analysis_blob_bytes();
+    // This allowance is part of the frozen plan and appears in decoding
+    // receipts. Cover either storage backend without changing the allowance
+    // when a checkpoint crosses from a compact snapshot to a paged graph
+    #[cfg(target_pointer_width = "64")]
+    let (nodes, details, ranges, blobs) = (
+        Case::MAX_PAGED_NODES,
+        Case::MAX_PAGED_DETAILS_BYTES,
+        Case::MAX_PAGED_RANGES,
+        Case::MAX_PAGED_BLOBS,
+    );
+    #[cfg(not(target_pointer_width = "64"))]
+    let (nodes, details, ranges, blobs) = (
+        case.node_limit(),
+        case.details_limit(),
+        case.source_range_limit(),
+        case.blob_count_limit(),
+    );
+    let node_work = nodes
         .checked_mul(64 + 128)
-        .and_then(|value| value.checked_add(MAX_TOTAL_DETAILS_BYTES.checked_mul(2)?))
+        .and_then(|value| value.checked_add(details.checked_mul(2)?))
         .and_then(|value| {
-            MAX_TOTAL_SOURCE_RANGES
+            ranges
                 .checked_mul(64 + MAX_SOURCE_LABEL_BYTES.checked_mul(2)?)
                 .and_then(|ranges| value.checked_add(ranges))
         })
@@ -153,7 +163,7 @@ fn case_graph_scan_work_bound(
                 "Case node graph-scan bound overflowed".to_owned(),
             )
         })?;
-    let edge_work = MAX_EDGES
+    let edge_work = MAX_ANALYSIS_LINKS
         .checked_mul(MAX_RELATION_BYTES + MAX_REASON_BYTES + 17)
         .ok_or_else(|| {
             RecoveryExecutionError::InvalidPolicy(
@@ -161,7 +171,7 @@ fn case_graph_scan_work_bound(
             )
         })?;
     // Case has no aggregate blob-byte limit, so each possible blob gets the output ceiling
-    let blob_work = MAX_BLOBS
+    let blob_work = blobs
         .checked_mul(max_output_bytes.checked_add(128).ok_or_else(|| {
             RecoveryExecutionError::InvalidPolicy(
                 "Case blob graph-scan bound overflowed".to_owned(),

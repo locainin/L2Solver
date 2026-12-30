@@ -52,7 +52,7 @@ fn automatic_discovery_keeps_merged_transform_contexts_and_schedules_derived_rec
         add_tcp_context(&mut case, &s2, 1, &e1, &p1, &r1)?,
         add_tcp_context(&mut case, &s2, 2, &e2, &p2, &r2)?,
     ];
-    assert_tcp_context_ancestry(&case, &ctxs);
+    assert_tcp_context_ancestry(&case, &ctxs)?;
     let pol = merged_context_policy();
     let plan = RecoveryPlan {
         discover_transforms: true,
@@ -81,11 +81,9 @@ fn automatic_discovery_keeps_merged_transform_contexts_and_schedules_derived_rec
     let all: Vec<_> = v1.iter().chain(&v2).copied().collect();
     assert_eq!(all.len(), 5);
     assert!(all.iter().all(|v| v.ranges.is_empty()));
-    assert!(
-        all.iter()
-            .filter(|v| source_input(v) == Some(imported))
-            .all(|v| frames_for_one_view(&case, v.id).is_empty())
-    );
+    for view in all.iter().filter(|v| source_input(v) == Some(imported)) {
+        assert_eq!(frames_for_one_view(&case, view.id)?.len(), 0);
+    }
     let tcp: Vec<_> = ctxs
         .iter()
         .map(|c| {
@@ -241,15 +239,14 @@ fn native_http_coverage_eligibility_for_derived_framing() -> TestResult {
         let orig = BTreeSet::from([c.run]);
         let (_, rc) = merged_base64_transform(&case, &out.candidates, &enc, &pt, &orig)?;
         if fully_covered {
+            let edges = case.edges()?;
             let decoded = case
                 .nodes()
                 .iter()
                 .find(|n| {
                     n.kind == "decoding_output"
                         && node_blob_bytes(&case, n) == Some(pt.as_slice())
-                        && case
-                            .edges()
-                            .expect("read fixture relationships")
+                        && edges
                             .iter()
                             .any(|e| e.from == n.id && e.to == rc && e.relation == "derived_from")
                 })
@@ -320,7 +317,7 @@ fn context_edge_quota_exhaustion_keeps_transform_and_records_omission() -> TestR
     let mut case = Case::new();
     let src = capture_with_size(&mut case, "ctx-quota", 100_000)?;
     let ctx = add_tcp_context(&mut case, &src, 1, &enc, &pt, &recs)?;
-    super::super::fill_edges_to_quota(&mut case, ctx.run, MAX_EDGES - 9)?;
+    super::super::fill_edges_to_quota(&mut case, ctx.run, MAX_EDGES - 7)?;
     let recipe = base64_decode_recipe();
     let plan = RecoveryPlan {
         recipes: vec![recipe.clone()],
@@ -351,13 +348,11 @@ fn context_edge_quota_exhaustion_keeps_transform_and_records_omission() -> TestR
     else {
         return Err("explicit transform did not finish".into());
     };
+    let edges = executor.case.edges()?;
     assert!(executor.case.nodes().iter().any(|n| {
         n.kind == "decoding_output"
             && node_blob_bytes(executor.case, n) == Some(pt.as_slice())
-            && executor
-                .case
-                .edges()
-                .expect("read fixture relationships")
+            && edges
                 .iter()
                 .any(|e| e.from == n.id && e.to == *rc && e.relation == "derived_from")
     }));
@@ -369,11 +364,172 @@ fn context_edge_quota_exhaustion_keeps_transform_and_records_omission() -> TestR
                 != Some(*rc)
             || source_input(n) != Some(ctx.run)
     }));
-    let edges_after = executor.case.edge_count();
+    let edges_after = executor.case.edge_slots();
     assert!(executor.omissions.iter().any(|o| matches!(
         o,
         RecoveryOmission::ResourceExhausted { task: RecoveryTask::Transform(r), input_node_ids, resource: RecoveryResource::EvidenceEdges, limit, used, requested }
             if r == &recipe && input_node_ids.as_slice() == std::slice::from_ref(&ctx.run) && *limit == MAX_EDGES && *used == edges_after && used + requested > *limit
     )));
+    Ok(())
+}
+
+#[test]
+fn one_byte_negatives_share_a_decoded_cohort_receipt() -> TestResult {
+    let mut case = Case::new();
+    let source = capture_with_size(&mut case, "compact", 100_000)?;
+    let mut count = 0;
+    for packet in 1..=4_u8 {
+        let bytes = [0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98 + packet];
+        add_tcp_context(
+            &mut case,
+            &source,
+            u64::from(packet),
+            &base64_encode(&bytes),
+            &bytes,
+            &[],
+        )?;
+        count += bytes.len();
+    }
+    let plan = RecoveryPlan {
+        discover_transforms: true,
+        discover_framing: true,
+        discover_records: true,
+        ..RecoveryPlan::default()
+    };
+    let _ = execute(&mut case, &plan, &merged_context_policy())?;
+    let reports = case
+        .nodes()
+        .iter()
+        .filter(|n| n.kind == "recovery_framing_discovery_report")
+        .filter_map(|n| n.details.get("single_byte_negatives"))
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1);
+    let report = reports.first().ok_or("grouped receipt")?;
+    assert_eq!(report.get("runs"), Some(&json!(4)));
+    assert_eq!(report.get("frames"), Some(&json!(count)));
+    let sources = case
+        .nodes()
+        .iter()
+        .filter(|n| n.kind == "decoding_output" && source_input(n).is_some())
+        .map(|n| n.id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(sources.len(), 4);
+    assert!(!case.nodes().iter().any(|node| {
+        node.kind == "paged_framing_receipt"
+            && node
+                .details
+                .get("input_node")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|id| sources.contains(&id))
+    }));
+    Ok(())
+}
+
+#[test]
+fn pairs_require_uniform_negatives_and_a_single_session() -> TestResult {
+    for (sessions, starts_with_hex) in [(1_u8, false), (2, false), (1, true)] {
+        let mut case = Case::new();
+        let source = capture_with_size(&mut case, "pair", 100_000)?;
+        for packet in 1..=sessions {
+            let mut bytes = [0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98 + packet];
+            if starts_with_hex {
+                bytes
+                    .first_chunk_mut::<2>()
+                    .ok_or("pair")?
+                    .copy_from_slice(b"41");
+            }
+            add_tcp_context(
+                &mut case,
+                &source,
+                u64::from(packet),
+                &base64_encode(&bytes),
+                &bytes,
+                &[],
+            )?;
+        }
+        let plan = RecoveryPlan {
+            discover_transforms: true,
+            discover_framing: true,
+            discover_records: true,
+            ..RecoveryPlan::default()
+        };
+        let _ = execute(&mut case, &plan, &merged_context_policy())?;
+        let pairs = case
+            .nodes()
+            .iter()
+            .find_map(|n| n.details.pointer("/single_byte_negatives/pair_frames"));
+        let expected = (sessions == 1 && !starts_with_hex).then(|| json!(4));
+        assert_eq!(pairs, expected.as_ref(), "{sessions} {starts_with_hex}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_tar_dispatch_requires_complete_decoded_archive() -> TestResult {
+    use crate::{
+        arguments::RecoveryProfile, tar::tests::entry,
+        workbench::recovery_executor::policy_for_profile,
+    };
+    use std::io::Write;
+    for damaged in [false, true] {
+        let mut data = [
+            entry("", "empty", b'0', b"")?,
+            entry("pool", "item", b'0', b"north")?,
+            vec![0; 1024],
+        ]
+        .concat();
+        if damaged {
+            *data.last_mut().ok_or("tail")? = 1;
+        }
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(&data)?;
+        let mut case = Case::new();
+        let source = capture_with_size(&mut case, "fast-tar", 100_000)?;
+        add_tcp_context(&mut case, &source, 1, &writer.finish()?, &data, &[])?;
+        let plan = RecoveryPlan {
+            discover_framing: true,
+            discover_transforms: true,
+            discover_records: true,
+            ..RecoveryPlan::default()
+        };
+        let policy = policy_for_profile(&case, RecoveryProfile::Fast, 512 << 20)?;
+        let result = execute(&mut case, &plan, &policy)?;
+        let decoded = case
+            .nodes()
+            .iter()
+            .find(|n| {
+                n.kind == "decoding_output"
+                    && source_input(n).is_some()
+                    && node_blob_bytes(&case, n) == Some(data.as_slice())
+            })
+            .ok_or("decoded tar")?;
+        let members = case
+            .nodes()
+            .iter()
+            .filter(|n| n.kind == "tar_member")
+            .collect::<Vec<_>>();
+        if damaged {
+            assert_eq!(members.len(), 0);
+            assert!(
+                case.nodes()
+                    .iter()
+                    .any(|n| n.kind == "paged_framing_receipt"
+                        && n.details.get("input_node") == Some(&json!(decoded.id)))
+            );
+            continue;
+        }
+        assert_eq!(members.len(), 2);
+        let item = members.last().ok_or("file")?;
+        assert_eq!(item.details.get("data_offset"), Some(&json!(1024)));
+        assert_eq!(node_blob_bytes(&case, item), Some(b"north".as_slice()));
+        assert!(result.candidates.iter().any(|c| {
+            matches!(c.task(), RecoveryTask::StructuralValidation)
+                && c.inputs()
+                    .iter()
+                    .any(|i| i.origin_node_ids().contains(&item.id))
+        }));
+        assert!(case.nodes().iter().any(|n| n.kind == "tar_framing_receipt"
+            && n.details.get("input_node") == Some(&json!(decoded.id))));
+    }
     Ok(())
 }

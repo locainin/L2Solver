@@ -2,7 +2,7 @@
 
 use super::{RecoveryExecutionError, RecoveryStage};
 use l2_workbench::{
-    evidence::{Blob, Case, Node},
+    evidence::{Blob, Case, EvidenceStatus, Node, RetainedEdge},
     protocol::Direction,
 };
 use serde_json::Value;
@@ -90,32 +90,27 @@ pub(super) fn set_with_capacity<T: Eq + Hash>(
     Ok(set)
 }
 
-pub(super) fn push_reserved<T>(
-    values: &mut Vec<T>,
-    value: T,
-    stage: RecoveryStage,
-    message: &'static str,
-) -> Result<(), RecoveryExecutionError> {
-    values
-        .try_reserve(1)
-        .map_err(|source| operational(stage, message, source))?;
-    values.push(value);
-    Ok(())
+// The absence of a key represents a missing parent. Every additional
+// observation is ambiguous, including an identical retransmitted link
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ParentObservation {
+    Unique(u64, EvidenceStatus),
+    Ambiguous,
 }
 
-pub(super) fn push_map_vec<K: Eq + Hash, V>(
-    map: &mut HashMap<K, Vec<V>>,
-    key: K,
-    value: V,
-    stage: RecoveryStage,
-    map_message: &'static str,
-    vec_message: &'static str,
-) -> Result<(), RecoveryExecutionError> {
-    if !map.contains_key(&key) {
-        map.try_reserve(1)
-            .map_err(|source| operational(stage, map_message, source))?;
+pub(super) type ParentIndex = HashMap<u64, ParentObservation>;
+
+pub(super) fn observe_parent(
+    index: &mut ParentIndex,
+    edge: &RetainedEdge,
+) -> Result<(), TryReserveError> {
+    if let Some(previous) = index.get_mut(&edge.to) {
+        *previous = ParentObservation::Ambiguous;
+    } else {
+        index.try_reserve(1)?;
+        index.insert(edge.to, ParentObservation::Unique(edge.from, edge.status));
     }
-    push_reserved(map.entry(key).or_default(), value, stage, vec_message)
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

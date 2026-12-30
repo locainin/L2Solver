@@ -2,7 +2,7 @@ use crate::workbench::{
     framing_materialize::FramingSelectionBasis,
     recovery_executor::{
         CONTEXT_REASON, Executor, RecoveryCandidateId, RecoveryExecutionError,
-        RecoveryExecutionPolicy, RecoveryOmission, RecoveryStage, RecoveryTask,
+        RecoveryExecutionPolicy, RecoveryOmission, RecoveryTask,
         evidence::{add_transaction_links, canonical_result_link},
         validation::classify_validation,
     },
@@ -121,18 +121,25 @@ impl Executor<'_> {
             return Ok(());
         }
 
-        let mut exact_inputs = Vec::new();
-        if let Some(inputs) = self.case_index.validated_range_inputs(*node_id) {
-            exact_inputs
-                .try_reserve_exact(inputs.len())
-                .map_err(|source| RecoveryExecutionError::Operational {
-                    stage: RecoveryStage::StructuralValidation,
-                    source: Box::new(source),
-                })?;
-            exact_inputs.extend(inputs.iter().copied());
-        }
-        for exact_input in exact_inputs {
-            self.enqueue_validated_task(parent_id, exact_input, &RecoveryTask::RecursiveExpansion)?;
+        // Enqueuing can mutate the executor. Only keep one ordered page
+        // outside the index borrow, with the exact count of visited inputs
+        let (mut after, mut seen) = (0, 0);
+        loop {
+            let exact_inputs = self
+                .case_index
+                .validated_range_inputs(*node_id, after, seen)?;
+            let Some(&last) = exact_inputs.last() else {
+                break;
+            };
+            after = last;
+            seen += exact_inputs.len();
+            for exact_input in exact_inputs {
+                self.enqueue_validated_task(
+                    parent_id,
+                    exact_input,
+                    &RecoveryTask::RecursiveExpansion,
+                )?;
+            }
         }
         Ok(())
     }
@@ -161,7 +168,7 @@ impl Executor<'_> {
             return self.run_relational_transform_discovery(candidate_id);
         }
         if let RecoveryTask::AssembleRecords(schema) = &task {
-            return self.execute_record_candidate(candidate_id, &candidate, schema);
+            return self.execute_record_candidate(candidate_id, &candidate, schema, None);
         }
         if self.reject_expansion_at_depth(candidate_id, &candidate, &task)? {
             return Ok(());
@@ -276,7 +283,7 @@ impl Executor<'_> {
                 self.run_expansion(candidate_id, &inputs.origins, inputs.input_node)
             }
             RecoveryTask::AssembleRecords(schema) => {
-                self.execute_record_candidate(candidate_id, candidate, schema)
+                self.execute_record_candidate(candidate_id, candidate, schema, None)
             }
             RecoveryTask::RecordDiscovery => self.run_record_discovery(candidate_id),
             RecoveryTask::RelationalTransformDiscovery

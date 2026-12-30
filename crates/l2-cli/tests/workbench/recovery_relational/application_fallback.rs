@@ -76,6 +76,7 @@ fn work_limited_candidate_without_additional_allowance_stays_pending() -> TestRe
 
         assert!(report_work <= work_limit);
         assert_eq!(applied.used_work, report_work);
+        assert_eq!(applied.coverage.reason(), Some("application_work_limit"));
         assert_eq!(applied.applied_rules, 0);
         assert!(applied.accepted_schemas.is_empty());
         let assessment = applied
@@ -207,6 +208,7 @@ fn assert_application_fallback(
         .ok_or("application work exceeds its total work")?;
 
     assert_eq!(fallback_attempted, Some(true));
+    assert_eq!(applied.coverage.reason(), None);
     assert!(fallback_work > 0);
     assert_eq!(
         application_work,

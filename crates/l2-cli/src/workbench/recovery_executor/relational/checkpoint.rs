@@ -15,7 +15,15 @@ pub(in crate::workbench::recovery_executor) struct RelationalProgress {
     pub(super) next_context: usize,
     pub(super) work_remaining: usize,
     pub(super) prepared: Vec<PreparedRelationalCohort>,
-    pub(super) active: Option<ActiveSearch>,
+    pub(super) active: Option<Boundary>,
+}
+
+// A missing search cursor must never silently advance an unfinished cohort
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "position", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Boundary {
+    Search(ActiveSearch),
+    Applied {},
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -42,17 +50,25 @@ impl RelationalProgress {
             .relational_discoveries
             .get(&self.candidate_id)
             .ok_or(RecoveryError::InvalidCheckpoint)?;
-        if self.next_context != self.prepared.len()
-            || self.next_context >= contexts.len()
-            || self.work_remaining > executor.coordinator.remaining_work_bytes()
+        let valid_boundary = match &self.active {
+            Some(Boundary::Search(active)) => {
+                self.next_context < contexts.len()
+                    && !active.cursor.is_empty()
+                    && !active.gate.is_empty()
+            }
+            Some(Boundary::Applied {}) => !self.prepared.is_empty(),
+            None => false,
+        };
+        let budget = executor.coordinator.remaining_work_bytes();
+        if !valid_boundary
+            || self.next_context != self.prepared.len()
+            || self.next_context > contexts.len()
+            || self.work_remaining > budget
             || self
                 .prepared
                 .last()
-                .is_some_and(|last| last.work_bytes_remaining != self.work_remaining)
-            || self
-                .active
-                .as_ref()
-                .is_none_or(|active| active.cursor.is_empty() || active.gate.is_empty())
+                .map_or(budget, |last| last.work_bytes_remaining)
+                != self.work_remaining
         {
             return Err(RecoveryError::InvalidCheckpoint);
         }

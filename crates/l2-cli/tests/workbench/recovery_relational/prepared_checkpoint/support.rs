@@ -284,13 +284,13 @@ pub(super) fn with_prepared_setup(
         next_context: 1,
         work_remaining: remaining,
         prepared: vec![cohort],
-        active: Some(ActiveSearch {
+        active: Some(super::super::checkpoint::Boundary::Search(ActiveSearch {
             cursor: vec![1],
             gate: vec![1],
             history: Vec::new(),
             candidates_examined: 0,
             _memory: Vec::new(),
-        }),
+        })),
     };
     check(&mut executor, &mut progress)
 }

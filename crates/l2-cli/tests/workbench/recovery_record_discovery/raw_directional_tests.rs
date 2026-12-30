@@ -14,6 +14,7 @@ fn default_recovery_decodes_raw_directional_runs_before_record_discovery() -> Te
         None,
         None,
         None,
+        &std::env::temp_dir(),
     )?;
     assert!(summary.discovery.input_coverage_complete);
     assert!(reports_omit_observed_markers(&load_relational_reports(
@@ -149,6 +150,7 @@ fn clear_record_headers_do_not_admit_randomly_decoded_payloads() -> TestResult<(
         None,
         None,
         None,
+        &std::env::temp_dir(),
     )?;
     let reports = load_relational_reports(&case);
     assert!(reports.iter().any(|r| {

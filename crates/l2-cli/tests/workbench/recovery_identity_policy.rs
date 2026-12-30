@@ -119,3 +119,31 @@ fn larger_uniform_search_preserves_nested_search_limits() -> Result<(), Box<dyn 
     assert!(fast.discovery.max_messages < normal.discovery.max_messages);
     Ok(())
 }
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn paged_frontier_can_hold_every_admitted_task() -> Result<(), Box<dyn Error>> {
+    use crate::arguments::RecoveryProfile;
+    use l2_workbench::evidence::Case;
+
+    let mut case = Case::new();
+    case.enable_paged_relationships();
+    // A single frame can have several siblings queued before any can run
+    // Every one of those IDs already owns a distinct candidate slot
+    for profile in [
+        RecoveryProfile::Fast,
+        RecoveryProfile::Normal,
+        RecoveryProfile::Deep,
+    ] {
+        let limits = super::policy_for_profile(&case, profile, 512 << 20)?.resources;
+        assert_eq!(limits.max_frontier, limits.max_candidates);
+        // An admitted graph of distinct one-task inputs can exhaust an old
+        // fixed scheduler limit before every node receives its first check
+        assert!(limits.max_candidates >= case.node_limit());
+        assert!(
+            limits.max_candidate_task_identity_bytes
+                >= super::candidate_task_identity_byte_budget(limits.max_candidates)?
+        );
+    }
+    Ok(())
+}

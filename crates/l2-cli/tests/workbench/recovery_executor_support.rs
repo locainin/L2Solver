@@ -156,6 +156,16 @@ pub(in crate::workbench::recovery_executor) fn decode_json_node(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("report node is missing")?;
+    if matches!(
+        node.kind.as_str(),
+        "recovery_framing_discovery_report"
+            | "recovery_record_discovery_report"
+            | "recovery_transform_proposal_report"
+            | "framing_transform_page"
+            | "record_parse_receipt"
+    ) {
+        return Ok(case.read_export_receipt(node.id)?);
+    }
     let bytes = node_blob_bytes(case, node).ok_or("report blob is missing")?;
     Ok(serde_json::from_slice(bytes)?)
 }
@@ -538,4 +548,61 @@ pub(in crate::workbench::recovery_executor) fn save_witness_checkpoint(
         }
     }
     Err("no committed witness was reached".into())
+}
+
+// Deserialize only the evidence fields a fixture needs, including on large graphs
+pub(in crate::workbench::recovery_executor) fn published_case<T: serde::de::DeserializeOwned>(
+    case: &Case,
+) -> TestResult<T> {
+    use l2_workbench::evidence::{
+        PUBLISHED_EVIDENCE_ENCODING_VERSION, PublishedEvidenceLimits, decode_published_evidence,
+        write_published_case,
+    };
+    let mut encoded = Vec::new();
+    write_published_case(
+        case,
+        &json!({"kind":"flow","flow_id":1}),
+        1,
+        &mut encoded,
+        None,
+    )?;
+    let mut decoded = Vec::new();
+    decode_published_evidence(
+        PUBLISHED_EVIDENCE_ENCODING_VERSION,
+        Cursor::new(encoded),
+        &mut decoded,
+        PublishedEvidenceLimits::new(512 << 20, 16 << 20),
+    )?;
+    Ok(serde_json::from_slice(&decoded)?)
+}
+
+// Decode the published wire format, then resolve the exact node's logical blob
+// A graph digest alone is insufficient to replay a terminal transformation
+pub(in crate::workbench::recovery_executor) fn published_transform_trace(
+    case: &Case,
+    node_id: u64,
+) -> TestResult<Value> {
+    let wire: Value = published_case(case)?;
+    let node = wire
+        .get("nodes")
+        .and_then(Value::as_array)
+        .and_then(|nodes| nodes.iter().find(|n| n.get("id") == Some(&json!(node_id))))
+        .ok_or("missing published trace node")?;
+    let case_node = case.node(node_id).ok_or("missing original node")?;
+    assert_eq!(node.get("details"), Some(&case_node.details));
+    let id = node
+        .get("blob")
+        .and_then(Value::as_str)
+        .ok_or("missing published trace digest")?;
+    let payload = wire
+        .get("blobs")
+        .and_then(Value::as_array)
+        .and_then(|blobs| {
+            blobs
+                .iter()
+                .find(|b| b.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .and_then(|blob| blob.get("inline_payload"))
+        .ok_or("missing inline trace")?;
+    Ok(payload.clone())
 }

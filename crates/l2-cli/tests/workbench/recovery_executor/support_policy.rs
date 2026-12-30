@@ -3,6 +3,8 @@ use super::*;
 pub(super) fn policy() -> RecoveryExecutionPolicy {
     let derivation = DerivationLimits::default();
     RecoveryExecutionPolicy {
+        prefer_native_framing: false,
+        temporary_parent: std::env::temp_dir(),
         resources: RecoveryResourcePolicy {
             max_candidates: 256,
             max_frontier: 256,

@@ -19,8 +19,8 @@ use std::{
     sync::Arc,
 };
 
-// Earlier snapshots lack safe search receipts or use outdated work totals
-const VERSION: u32 = 3;
+// Version 15 binds fast fallback to the original HTTP parser limit receipt
+const VERSION: u32 = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::workbench::recovery_executor) enum CheckpointUnavailable {
@@ -217,6 +217,10 @@ pub(in crate::workbench::recovery_executor) fn read<'a>(
     {
         return Err(RecoveryError::InvalidCheckpoint.into());
     }
+    saved
+        .policy
+        .temporary_parent
+        .clone_from(&expected.temporary_parent);
     saved.policy.bind_restored_case(case)?;
     let coordinator = RecoveryCoordinator::restore(
         case,
@@ -224,7 +228,11 @@ pub(in crate::workbench::recovery_executor) fn read<'a>(
         saved.coordinator.get().as_bytes(),
         max_bytes,
     )?;
-    let index = CaseIndex::restore_from_checkpoint(case, saved.index, memory)?;
+    let seeding = matches!(
+        saved.cursor.phase,
+        super::super::execution_state::SchedulerPhase::Seeding { .. }
+    );
+    let index = CaseIndex::restore_from_checkpoint(case, saved.index, memory, seeding)?;
     let mut executor = saved
         .state
         .restore(case, plan, saved.policy, coordinator, index, memory)?;
@@ -245,6 +253,7 @@ fn policy_configuration(
 ) -> Result<Vec<u8>, RecoveryExecutionError> {
     #[derive(Serialize)]
     struct Configuration<'a> {
+        prefer_native_framing: bool,
         resources: &'a l2_workbench::recovery::RecoveryResourcePolicy,
         derivation: &'a l2_workbench::derivation::DerivationLimits,
         decode: &'a DecodeBatchLimits,
@@ -259,6 +268,7 @@ fn policy_configuration(
         record_work: usize,
     }
     serde_json::to_vec(&Configuration {
+        prefer_native_framing: policy.prefer_native_framing,
         resources: &policy.resources,
         derivation: &policy.derivation_limits,
         decode: &policy.decode_batch_limits,

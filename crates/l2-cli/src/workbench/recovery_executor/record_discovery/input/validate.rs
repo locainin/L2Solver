@@ -4,7 +4,7 @@ use super::model::{
 use crate::workbench::{
     framing_materialize::{FRAME_SCHEMA_VERSION, FramingSelectionBasis, frame_stream_range},
     recovery_executor::{
-        case_input::{self, SourceError, json_usize},
+        case_input::{self, ParentObservation, SourceError, json_usize},
         tcp_ancestry::TcpAncestry,
     },
 };
@@ -215,21 +215,16 @@ fn materialization_receipt_node<'case>(
     edges: &EdgeIndex,
 ) -> Result<(u64, &'case Node), Omission> {
     let reject = |reason| (Some(source_id.to_owned()), reason);
-    let receipts = edges
-        .receipt_parents_by_frame
-        .get(&frame_id)
-        .map_or(&[][..], Vec::as_slice);
-    let [receipt_edge] = receipts else {
-        return Err(reject(if receipts.is_empty() {
-            "missing_materialization_receipt"
-        } else {
-            "ambiguous_materialization_receipt"
-        }));
+    let receipt_node_id = match edges.receipt_parents_by_frame.get(&frame_id).copied() {
+        None => return Err(reject("missing_materialization_receipt")),
+        Some(ParentObservation::Ambiguous) => {
+            return Err(reject("ambiguous_materialization_receipt"));
+        }
+        Some(ParentObservation::Unique(id, EvidenceStatus::Observed)) => id,
+        Some(ParentObservation::Unique(..)) => {
+            return Err(reject("invalid_materialization_receipt"));
+        }
     };
-    if receipt_edge.1 != EvidenceStatus::Observed {
-        return Err(reject("invalid_materialization_receipt"));
-    }
-    let receipt_node_id = receipt_edge.0;
     let receipt_node = case
         .node(receipt_node_id)
         .filter(|node| node.kind == "custom_protocol_framing_receipt")
@@ -246,20 +241,23 @@ fn validate_selection_provenance(
     let parents = edges
         .selection_report_parents_by_receipt
         .get(&receipt_node_id)
-        .map_or(&[][..], Vec::as_slice);
+        .copied();
     match basis {
-        FramingSelectionBasis::CallerSupplied {} if parents.is_empty() => Ok(()),
+        FramingSelectionBasis::CallerSupplied {} if parents.is_none() => Ok(()),
         FramingSelectionBasis::CallerSupplied {} => Err("invalid_framing_selection_evidence"),
         FramingSelectionBasis::Discovered { report_node }
         | FramingSelectionBasis::CallerAndDiscovered { report_node } => match parents {
-            [] => Err("missing_framing_selection_evidence"),
-            [(parent_node, EvidenceStatus::Observed)] if *parent_node == report_node => case
-                .node(report_node)
-                .is_some_and(|node| node.kind == "recovery_framing_discovery_report")
-                .then_some(())
-                .ok_or("invalid_framing_selection_evidence"),
-            [_] => Err("invalid_framing_selection_evidence"),
-            _ => Err("ambiguous_framing_selection_evidence"),
+            None => Err("missing_framing_selection_evidence"),
+            Some(ParentObservation::Unique(parent_node, EvidenceStatus::Observed))
+                if parent_node == report_node =>
+            {
+                case.node(report_node)
+                    .is_some_and(|node| node.kind == "recovery_framing_discovery_report")
+                    .then_some(())
+                    .ok_or("invalid_framing_selection_evidence")
+            }
+            Some(ParentObservation::Unique(..)) => Err("invalid_framing_selection_evidence"),
+            Some(ParentObservation::Ambiguous) => Err("ambiguous_framing_selection_evidence"),
         },
     }
 }
@@ -336,10 +334,46 @@ fn validate_materialized_input<'a>(
     if !source_matches(input, &descriptor.source_id) {
         return Err(reject("invalid_materialization_receipt"));
     }
-    if receipt_summary.status != json!("complete") {
+    // A short tail is separate evidence. Only an indexed, authenticated
+    // stride authorizes record discovery on the complete prefix
+    let indexed_prefix = receipt_node
+        .details
+        .get("individually_materialized")
+        .is_some()
+        && receipt.get("trailing") == receipt_node.details.get("trailing")
+        && indexed_prefix_matches(
+            descriptor,
+            receipt_node,
+            receipt_summary.frame_count,
+            input_length,
+        );
+    if receipt_summary.status != json!("complete") && !indexed_prefix {
         return Err(reject("incomplete_framing"));
     }
     Ok(MaterializedInput { stream_offset })
+}
+
+fn indexed_prefix_matches(
+    descriptor: &FrameDescriptor<'_>,
+    receipt: &Node,
+    count: usize,
+    length: usize,
+) -> bool {
+    let Some(width) = json_usize(&receipt.details, "frame_width") else {
+        return false;
+    };
+    let matches = descriptor.bytes.len() == width
+        && crate::workbench::framing_materialize::indexed_width(
+            descriptor.bytes,
+            &descriptor.framing_rule,
+        ) == Some(width);
+    matches
+        && crate::workbench::records::service::RecordRun::matches_layout(
+            &receipt.details,
+            width,
+            count,
+            length,
+        )
 }
 
 fn receipt_summary(

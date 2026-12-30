@@ -271,12 +271,13 @@ fn invalid_discovery_report_identity_fails_atomically() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn discovered_materialization_is_atomic_when_selection_edge_exceeds_quota()
+fn discovered_materialization_rolls_back_when_frame_links_exceed_quota()
 -> Result<(), Box<dyn Error>> {
     let (mut case, input) = tcp_run(b"aabb")?;
     let rule = FramingKind::FixedSize { bytes: 2 };
     let report = add_discovery_report(&mut case, &rule)?;
-    fill_edges_to(&mut case, input, MAX_EDGES - 5)?;
+    // Admit the frame sources, selected basis and discovery link, then fail on the frame group
+    fill_edges_to(&mut case, input, MAX_EDGES - 3)?;
     let before = case.try_clone()?;
 
     assert!(
@@ -294,7 +295,10 @@ fn discovered_materialization_is_atomic_when_selection_edge_exceeds_quota()
     Ok(())
 }
 
-fn add_discovery_report(case: &mut Case, rule: &FramingKind) -> Result<u64, Box<dyn Error>> {
+pub(super) fn add_discovery_report(
+    case: &mut Case,
+    rule: &FramingKind,
+) -> Result<u64, Box<dyn Error>> {
     let report = json!({
         "version":1,
         "case_scope":"current_case",
@@ -331,7 +335,7 @@ fn add_compact_discovery_report(case: &mut Case) -> Result<u64, Box<dyn Error>> 
 
 fn fill_edges_to(case: &mut Case, from: u64, edge_count: usize) -> Result<(), Box<dyn Error>> {
     let target = case.add_node("quota_target", None, Vec::new(), json!({}))?;
-    while case.edge_count() < edge_count {
+    while case.edge_slots() < edge_count {
         let index = case.edge_count();
         case.add_edge(Edge {
             from,
@@ -344,7 +348,7 @@ fn fill_edges_to(case: &mut Case, from: u64, edge_count: usize) -> Result<(), Bo
     Ok(())
 }
 
-fn tcp_run(bytes: &[u8]) -> Result<(Case, u64), Box<dyn Error>> {
+pub(super) fn tcp_run(bytes: &[u8]) -> Result<(Case, u64), Box<dyn Error>> {
     let mut case = Case::new();
     let source = case.add_source(
         "capture.pcap",
@@ -364,4 +368,85 @@ fn tcp_run(bytes: &[u8]) -> Result<(Case, u64), Box<dyn Error>> {
     };
     let node = case.add_mapped_bytes_node("tcp_byte_run", bytes, &[mapping], json!({}))?;
     Ok((case, node))
+}
+
+#[test]
+fn wide_overflow_indexes_even_the_last_frame() -> Result<(), Box<dyn Error>> {
+    let count = l2_workbench::evidence::MAX_NODES + 1;
+    let data = b"abc".repeat(count);
+    let (mut case, run) = tcp_run(&data)?;
+    let rule = FramingKind::FixedSize { bytes: 3 };
+    let report_node = add_discovery_report(&mut case, &rule)?;
+    let basis = FramingSelectionBasis::Discovered { report_node };
+    let prepared =
+        super::prepare_recovery_with_basis(&case, run, &rule, basis, Some(&std::env::temp_dir()))?;
+    assert!(prepared.required_nodes < count);
+    let result = super::commit_recovery(&mut case, prepared)?;
+    let receipt = case.node(result.receipt_node).ok_or("missing receipt")?;
+    assert_eq!(receipt.details.get("frame_count"), Some(&json!(count)));
+    let mut frames = 0;
+    for node in case
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == "framing_evidence_page")
+    {
+        assert_eq!(node.details.get("stream_start"), Some(&json!(frames * 3)));
+        assert_eq!(node.details.get("first_frame"), Some(&json!(frames)));
+        frames += usize::try_from(
+            node.details
+                .get("frame_count")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or("missing count")?,
+        )?;
+        assert_eq!(node.details.get("stream_end"), Some(&json!(frames * 3)));
+    }
+    assert_eq!(frames, count);
+    assert!(result.frame_nodes.len() > 1 && result.frame_nodes.len() < count);
+    assert_eq!(
+        receipt.details.get("individually_materialized"),
+        Some(&json!(result.frame_nodes.len()))
+    );
+    case.validate()?;
+    Ok(())
+}
+
+#[test]
+fn large_discovery_report_keeps_selection_and_rejects_changed_bytes() -> Result<(), Box<dyn Error>>
+{
+    let (mut case, input) = tcp_run(b"aabb")?;
+    let rule = FramingKind::FixedSize { bytes: 2 };
+    let kind = "recovery_framing_discovery_report";
+    let mut bytes = serde_json::to_vec(&json!({
+        "version":1, "case_scope":"current_case","source_id":"fixture",
+        "cohort":{},"bootstrap":{"hypotheses":[rule]},
+    }))?;
+    // Frame discovery can exceed the previous four MiB report packing limit
+    bytes.resize(5 * 1024 * 1024, b' ');
+    let report = case.add_export_receipt_node(kind, &bytes, json!({}))?;
+    let id = case
+        .node(report)
+        .and_then(|node| node.blob.as_deref())
+        .ok_or("no report")?;
+    let mut stored = case.blob(id).ok_or("no bytes")?.bytes.clone();
+    assert!(stored.len() < bytes.len() / 10);
+    super::validate_cli_discovered_rule(&case, report, &rule)?;
+    assert!(
+        super::validate_cli_discovered_rule(&case, report, &FramingKind::FixedSize { bytes: 1 })
+            .is_err()
+    );
+    let basis = FramingSelectionBasis::Discovered {
+        report_node: report,
+    };
+    let outcome = apply_with_basis(&mut case, input, &rule, basis)?;
+    assert_eq!(outcome.frame_nodes.len(), 2);
+    // Even a correctly addressed physical blob must verify its inner digest
+    *stored.get_mut(16).ok_or("missing digest")? ^= 1;
+    let changed = case.add_bytes_node(kind, &stored, Vec::new(), json!({}))?;
+    let initial = case.nodes().len();
+    let changed_basis = FramingSelectionBasis::Discovered {
+        report_node: changed,
+    };
+    assert!(apply_with_basis(&mut case, input, &rule, changed_basis).is_err());
+    assert_eq!(case.nodes().len(), initial);
+    Ok(())
 }

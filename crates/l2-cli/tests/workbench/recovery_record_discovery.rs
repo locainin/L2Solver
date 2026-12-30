@@ -83,3 +83,6 @@ mod session_relative_assertions;
 mod session_relative_fixture;
 #[path = "recovery_record_discovery/status_and_exhaustion_tests.rs"]
 mod status_and_exhaustion_tests;
+
+#[path = "recovery_record_discovery/published_receipts.rs"]
+mod published_receipts;

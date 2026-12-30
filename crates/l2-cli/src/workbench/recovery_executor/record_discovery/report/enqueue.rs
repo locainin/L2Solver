@@ -14,25 +14,21 @@ use super::types::{
     LearningSample, PendingRecordSuffix, RecordDiscoveryContext, RecordReportOutput,
     STATUS_NO_CANDIDATES, operational,
 };
+use crate::workbench::recovery_executor::derived_discovery::{RecordSpan, RecordSpans};
 use l2_workbench::{
     job::RecoveryTransitionStage,
     protocol::RecordSchemaProposalLimits,
     recovery::{EnqueueOutcome, RecoveryError, RecoveryResource},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 impl Executor<'_> {
     fn record_discovery_snapshot(
         &mut self,
-    ) -> Result<Option<Arc<RecordDiscoveryPlan>>, RecoveryExecutionError> {
+    ) -> Result<Option<RecordDiscoveryPlan>, RecoveryExecutionError> {
         let snapshot = self.policy.record_discovery_snapshot.clone();
-        let finish_plan =
-            |plan: &RecordDiscoveryPlan,
-             limits: RecordSchemaProposalLimits|
-             -> Result<Option<Arc<RecordDiscoveryPlan>>, RecoveryExecutionError> {
-                Ok(Some(Arc::new(apply_input_limits(plan.clone(), limits)?)))
-            };
+        let limits = self.policy.record_schema_proposal_limits;
         if let Some(snapshot) = &snapshot {
             let suffix_ok = self.charge_record_case_work(snapshot.scan_work())?;
             if !suffix_ok {
@@ -50,10 +46,7 @@ impl Executor<'_> {
                         return Ok(None);
                     }
                     if value {
-                        return finish_plan(
-                            &snapshot.plan,
-                            self.policy.record_schema_proposal_limits,
-                        );
+                        return apply_input_limits((*snapshot.plan).clone(), limits).map(Some);
                     }
                 }
                 ScanAdmission::Exhausted { requested } => {
@@ -68,14 +61,14 @@ impl Executor<'_> {
         let derived_discovery = &self.derived_discovery;
         let admission = preflight_scan(scan_bound, remaining, || {
             let plan = collect_input_plan_excluding(self.case, |node_id| {
-                derived_discovery.has_context(node_id)
+                derived_discovery.registered_frame(self.case, node_id)
             })?;
             let work = plan.graph_work;
-            Ok((Arc::new(plan), work))
+            Ok((plan, work))
         })?;
         match admission {
             ScanAdmission::Scanned { value, work } if self.charge_record_case_work(work)? => {
-                finish_plan(&value, self.policy.record_schema_proposal_limits)
+                apply_input_limits(value, limits).map(Some)
             }
             ScanAdmission::Scanned { .. } => {
                 if let Some(snapshot) = &snapshot {
@@ -106,7 +99,7 @@ impl Executor<'_> {
         let Some(plan) = self.record_discovery_snapshot()? else {
             return Ok(());
         };
-        self.enqueue_record_discovery_plan((*plan).clone(), None)
+        self.enqueue_record_discovery_plan(plan, None)
     }
 
     pub(in crate::workbench::recovery_executor) fn enqueue_relational_record_discovery(
@@ -118,7 +111,6 @@ impl Executor<'_> {
             return Ok(());
         }
         let mut plan = RecordDiscoveryPlan::default();
-        plan.application_cohorts.insert(key.clone(), frames.clone());
         plan.cohorts.insert(key, frames);
         let plan = apply_input_limits(plan, self.policy.record_schema_proposal_limits)?;
         self.enqueue_record_discovery_plan(plan, None)
@@ -127,7 +119,7 @@ impl Executor<'_> {
     pub(in crate::workbench::recovery_executor) fn enqueue_derived_record_discovery(
         &mut self,
         key: RecordCohortKey,
-        frames: Vec<(RecoveryCandidateId, RecordFrameInput)>,
+        mut frames: RecordSpans,
     ) -> Result<(), RecoveryExecutionError> {
         if !self.plan.discover_records || frames.is_empty() {
             return Ok(());
@@ -135,31 +127,21 @@ impl Executor<'_> {
         if !matches!(&key.origin, RecordCohortOrigin::Transformed { .. }) {
             return Err(RecoveryError::InvariantFailure.into());
         }
-        let mut parent_by_frame = HashMap::new();
-        parent_by_frame
-            .try_reserve(frames.len())
-            .map_err(|source| operational("derived record parent allocation failed", source))?;
-        let mut inputs = Vec::new();
-        inputs
-            .try_reserve_exact(frames.len())
-            .map_err(|source| operational("derived record input allocation failed", source))?;
-        for (parent, frame) in frames {
-            if parent_by_frame.insert(frame.node_id, parent).is_some() {
-                return Err(RecoveryError::InvariantFailure.into());
-            }
-            inputs.push(frame);
-        }
+        // The same receipt may arrive in several page turns. Look up parents
+        // only for the bounded learning sample after the ordinary cohort sort
+        frames.sort_unstable_by_key(|(_, span)| span.first());
+        let inputs = self.derived_discovery.record_inputs(self.case, &frames)?;
         let mut plan = RecordDiscoveryPlan::default();
-        plan.application_cohorts.insert(key.clone(), inputs.clone());
+        // Capping moves the complete, sorted input vector to application_cohorts
         plan.cohorts.insert(key, inputs);
         let plan = apply_input_limits(plan, self.policy.record_schema_proposal_limits)?;
-        self.enqueue_record_discovery_plan(plan, Some(&parent_by_frame))
+        self.enqueue_record_discovery_plan(plan, Some(&frames))
     }
 
     fn enqueue_record_discovery_plan(
         &mut self,
         plan: RecordDiscoveryPlan,
-        derived_parents: Option<&HashMap<u64, RecoveryCandidateId>>,
+        derived_parents: Option<&[(RecoveryCandidateId, RecordSpan)]>,
     ) -> Result<(), RecoveryExecutionError> {
         for (source_id, omission) in &plan.omissions {
             for (reason, count) in &omission.reason_counts {
@@ -212,7 +194,7 @@ impl Executor<'_> {
             self.deferred_record_discovery_plan = Some(plan);
             return Ok(());
         }
-        self.enqueue_record_discovery_cohorts(&plan, derived_parents)
+        self.enqueue_record_discovery_cohorts(plan, derived_parents)
     }
 
     pub(in crate::workbench::recovery_executor) fn enqueue_deferred_record_discovery(
@@ -221,21 +203,21 @@ impl Executor<'_> {
         let Some(plan) = self.deferred_record_discovery_plan.take() else {
             return Ok(false);
         };
-        self.enqueue_record_discovery_cohorts(&plan, None)?;
+        self.enqueue_record_discovery_cohorts(plan, None)?;
         Ok(true)
     }
 
     fn enqueue_record_discovery_cohorts(
         &mut self,
-        plan: &RecordDiscoveryPlan,
-        derived_parents: Option<&HashMap<u64, RecoveryCandidateId>>,
+        mut plan: RecordDiscoveryPlan,
+        derived_parents: Option<&[(RecoveryCandidateId, RecordSpan)]>,
     ) -> Result<(), RecoveryExecutionError> {
         let task = RecoveryTask::RecordDiscovery;
-        for (key, inputs) in &plan.cohorts {
+        for (key, inputs) in plan.cohorts {
             if inputs.is_empty() {
                 continue;
             }
-            let node_ids = frame_node_ids(inputs, "record discovery input allocation failed")?;
+            let node_ids = frame_node_ids(&inputs, "record discovery input allocation failed")?;
             let result = if let Some(parents) = derived_parents {
                 let mut parent_child_pairs = Vec::new();
                 parent_child_pairs
@@ -243,11 +225,8 @@ impl Executor<'_> {
                     .map_err(|source| {
                         operational("derived record pair allocation failed", source)
                     })?;
-                for input in inputs {
-                    let parent = parents
-                        .get(&input.node_id)
-                        .copied()
-                        .ok_or(RecoveryError::InvariantFailure)?;
+                for input in &inputs {
+                    let parent = RecordSpan::parent(parents, input.node_id)?;
                     parent_child_pairs.push((parent, input.node_id));
                 }
                 self.coordinator.enqueue_derived_many(
@@ -270,18 +249,18 @@ impl Executor<'_> {
             )?;
             let application_inputs = plan
                 .application_cohorts
-                .get(key)
+                .remove(&key)
                 .ok_or(RecoveryError::InvariantFailure)?;
-            register_record_funnel(self, key, application_inputs, result)?;
+            register_record_funnel(self, &key, &application_inputs, result)?;
             if let Some(candidate_id) = candidate_id {
                 let context = RecordDiscoveryContext {
                     key: key.clone(),
-                    inputs: inputs.clone(),
-                    application_inputs: Arc::from(application_inputs.clone()),
+                    inputs,
+                    application_inputs: Arc::from(application_inputs),
                     sampling: LearningSample::SessionPrefix,
                     omitted_frames: plan
                         .cohort_omitted_frames
-                        .get(key)
+                        .get(&key)
                         .copied()
                         .unwrap_or_default(),
                     eligibility_omissions: plan

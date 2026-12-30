@@ -185,6 +185,33 @@ fn evidence_quota_still_rejects_a_candidate_that_never_started() -> Result<(), B
 }
 
 #[test]
+fn evidence_admission_does_not_hide_job_failures() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::job::MemoryError;
+
+    let mut case = Case::new();
+    let input = case.add_bytes_node("input", b"bytes", Vec::new(), serde_json::json!({}))?;
+    let plan = RecoveryPlan::default();
+    let policy = super::policy();
+    let mut coordinator = RecoveryCoordinator::new(policy.resources);
+    let candidate = candidate_id(&case, &mut coordinator, input, CandidateStart::Running)?;
+    let mut executor = executor(&mut case, &plan, &policy, coordinator)?;
+    for failure in [
+        MemoryError::Cancelled,
+        MemoryError::StatePoisoned,
+        MemoryError::IncompatibleWorkingSet,
+    ] {
+        let error = RecoveryExecutionError::Evidence(EvidenceError::Memory(failure));
+        let result = executor.stop_after_case_evidence_error(candidate, error);
+        assert!(
+            matches!(result, Err(RecoveryExecutionError::Evidence(EvidenceError::Memory(actual))) if actual == failure)
+        );
+    }
+    assert!(!executor.memory_limited);
+    assert_eq!(executor.omissions.len(), 0);
+    Ok(())
+}
+
+#[test]
 fn evidence_quota_finishes_a_candidate_while_its_task_is_running() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
     let input_node = case.add_bytes_node("input", b"bytes", Vec::new(), serde_json::json!({}))?;

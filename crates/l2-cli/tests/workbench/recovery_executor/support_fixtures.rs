@@ -15,8 +15,7 @@ pub(super) fn recover_in_order(
 
     let node_keys = semantic_node_keys(&case)?;
     let mut edges = case
-        .edges()
-        .expect("read fixture relationships")
+        .edges()?
         .iter()
         .filter_map(|edge| {
             Some(format!(
@@ -199,7 +198,11 @@ pub(super) fn candidate_record_schema()
     }))?)
 }
 
-pub(super) fn framing_receipt_for_view(case: &Case, view_id: u64) -> Option<u64> {
+pub(super) fn framing_receipt_for_view(
+    case: &Case,
+    edges: &[l2_workbench::evidence::RetainedEdge],
+    view_id: u64,
+) -> Option<u64> {
     let source_input = case
         .nodes()
         .iter()
@@ -207,8 +210,7 @@ pub(super) fn framing_receipt_for_view(case: &Case, view_id: u64) -> Option<u64>
         .details
         .get("source_input_node")?
         .as_u64()?;
-    case.edges()
-        .expect("read fixture relationships")
+    edges
         .iter()
         .filter(|edge| edge.from == source_input && edge.relation == "derived_from")
         .find_map(|edge| {

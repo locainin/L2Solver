@@ -28,7 +28,8 @@ struct GroupContext<'a> {
 pub(super) fn add_receipt_node(
     case: &mut Case,
     analysis: &Analysis,
-    issues: RecordGroupIssues,
+    issues: RecordGroupIssues<'_>,
+    export: bool,
 ) -> Result<u64, Box<dyn Error>> {
     let complete_groups = analysis
         .assembly
@@ -63,6 +64,10 @@ pub(super) fn add_receipt_node(
         ),
         ("record_count".to_owned(), json!(record_count)),
         (
+            "rejected_input_count".to_owned(),
+            json!(analysis.rejected_inputs.len()),
+        ),
+        (
             "group_count".to_owned(),
             json!(analysis.assembly.groups().len()),
         ),
@@ -73,11 +78,22 @@ pub(super) fn add_receipt_node(
         ),
         ("representation".to_owned(), json!("json_blob")),
     ]);
-    if matches!(issues, RecordGroupIssues::Receipt) {
+    if let Some(paged) = &analysis.paged_input {
+        details.insert("input_count".into(), json!(paged.selected));
+        details.insert("paged_input".into(), json!(paged));
+    }
+    if matches!(issues, RecordGroupIssues::Receipt(_)) {
         details.insert(
             "group_issue_representation".to_owned(),
             json!("parse_receipt"),
         );
+    }
+    if export {
+        return Ok(case.add_export_receipt_node(
+            "record_parse_receipt",
+            &analysis.receipt,
+            Value::Object(details),
+        )?);
     }
     Ok(case.add_bytes_node(
         "record_parse_receipt",
@@ -91,7 +107,7 @@ pub(super) fn record_groups(
     case: &mut Case,
     receipt_node: u64,
     analysis: &Analysis,
-    issues: RecordGroupIssues,
+    issues: RecordGroupIssues<'_>,
 ) -> Result<GroupNodes, Box<dyn Error>> {
     let group_input_nodes = group_input_nodes(analysis)?;
     let force_unresolved = !analysis.rejected_inputs.is_empty();
@@ -136,7 +152,7 @@ pub(super) fn record_groups(
                 case,
                 &context,
                 group.candidate_bytes(),
-                GroupKind::Candidate,
+                GroupKind::Candidate(issues),
             )?;
             group_nodes.push(group_node);
             // The full receipt already keeps every group and its exact contradictions
@@ -205,6 +221,7 @@ pub(super) fn add_receipt_edges(
     case: &mut Case,
     receipt_node: u64,
     analysis: &Analysis,
+    issues: RecordGroupIssues<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let mut count_nodes = BTreeSet::new();
     for input in &analysis.inputs {
@@ -212,33 +229,52 @@ pub(super) fn add_receipt_edges(
             count_nodes.insert(source.node);
         }
     }
+    let ordered = analysis.paged_input.is_some() && analysis.inputs.len() > 1;
     let mut rejected = analysis.rejected_inputs.iter().peekable();
     for (input_index, input) in analysis.inputs.iter().enumerate() {
-        let is_rejected = rejected
-            .peek()
-            .is_some_and(|item| item.input_index == input_index);
-        if is_rejected {
-            rejected.next();
+        // Each compact run can include both accepted and rejected records
+        let is_rejected = if let Some(coverage) = &analysis.paged_input {
+            *coverage
+                .rejected_origins
+                .get(input_index)
+                .ok_or(RecordError::InvalidReport)?
+        } else {
+            rejected
+                .next_if(|item| item.input_index == input_index)
+                .is_some()
+        };
+        if is_rejected || (!ordered && matches!(issues, RecordGroupIssues::Individual)) {
+            case.add_edge(Edge {
+                from: input.node,
+                to: receipt_node,
+                relation: if is_rejected {
+                    "record_parse_rejected".to_owned()
+                } else {
+                    "parsed_by".to_owned()
+                },
+                status: if is_rejected {
+                    EvidenceStatus::ConstraintFailed
+                } else {
+                    EvidenceStatus::Observed
+                },
+                reason: if is_rejected {
+                    "The strict record parser found a contradiction for this ordered input".to_owned()
+                } else {
+                    "The receipt records an explicit record schema, exact input digest, parsed ranges, and complete per-part consumption".to_owned()
+                },
+            })?;
         }
-        case.add_edge(Edge {
-            from: input.node,
-            to: receipt_node,
-            relation: if is_rejected {
-                "record_parse_rejected".to_owned()
-            } else {
-                "parsed_by".to_owned()
-            },
-            status: if is_rejected {
-                EvidenceStatus::ConstraintFailed
-            } else {
-                EvidenceStatus::Observed
-            },
-            reason: if is_rejected {
-                "The strict record parser found a contradiction for this ordered input".to_owned()
-            } else {
-                "The receipt records an explicit record schema, exact input digest, parsed ranges, and complete per-part consumption".to_owned()
-            },
-        })?;
+        // Place each rejection immediately before its own assembly link. The ordered
+        // links retain repeated inputs even when equivalent origins are collapsed
+        if ordered {
+            case.add_edge(Edge {
+                from: receipt_node,
+                to: input.node,
+                relation: "record_assembly".into(),
+                status: EvidenceStatus::Observed,
+                reason: "The parse receipt records this physical source in assembly order".into(),
+            })?;
+        }
     }
     for node in count_nodes {
         case.add_edge(Edge {
@@ -253,16 +289,16 @@ pub(super) fn add_receipt_edges(
 }
 
 #[derive(Clone, Copy)]
-enum GroupKind {
+enum GroupKind<'a> {
     Complete,
-    Candidate,
+    Candidate(RecordGroupIssues<'a>),
 }
 
 fn add_group(
     case: &mut Case,
     context: &GroupContext<'_>,
     bytes: &[u8],
-    kind: GroupKind,
+    kind: GroupKind<'_>,
 ) -> Result<u64, Box<dyn Error>> {
     let (node_kind, input_relation, input_reason, receipt_relation, receipt_status, receipt_reason) =
         match kind {
@@ -274,7 +310,7 @@ fn add_group(
                 EvidenceStatus::Observed,
                 "The complete group receipt maps every output interval to one parsed input part and payload range",
             ),
-            GroupKind::Candidate => (
+            GroupKind::Candidate(_) => (
                 "record_candidate",
                 "candidate_from",
                 "The parse receipt maps the retained candidate bytes to observed payload ranges from this source",
@@ -283,8 +319,38 @@ fn add_group(
                 "Observed payloads are preserved for downstream checks without establishing a complete object boundary",
             ),
         };
-    let node = case.add_bytes_node(node_kind, bytes, Vec::new(), group_details(context))?;
+    let compact = matches!(kind, GroupKind::Candidate(RecordGroupIssues::Receipt(_)))
+        && case.nodes().len() >= l2_workbench::protocol::MAX_PROTOCOL_SAMPLES
+        && context.input_nodes.iter().all(|id| {
+            case.node(*id)
+                .is_some_and(|n| n.kind == "custom_protocol_frame")
+        });
+    if compact
+        && let GroupKind::Candidate(RecordGroupIssues::Receipt(index)) = kind
+        && context.terminal_sequence.is_none()
+        && context.receipt.record_count == context.input_nodes.len()
+        && let Some(node) = super::candidates::representative(
+            case,
+            index,
+            context.input_nodes,
+            context.group_index,
+            bytes,
+        )?
+    {
+        return Ok(node);
+    }
+    let details = if compact {
+        compact_group_details(context)
+    } else {
+        group_details(context)
+    };
+    let node = case.add_bytes_node(node_kind, bytes, Vec::new(), details)?;
     file_signatures::add(case, node, bytes)?;
+    // Single native frames have a direct input reference. Every assembly
+    // still links the candidate to its own parse receipt in the transaction
+    if compact && context.input_nodes.len() == 1 {
+        return Ok(node);
+    }
     for input_node in context.input_nodes {
         case.add_edge(Edge {
             from: *input_node,
@@ -302,6 +368,32 @@ fn add_group(
         reason: receipt_reason.to_owned(),
     })?;
     Ok(node)
+}
+
+// The first receipt gives a direct lookup. Every additional derived_from
+// receipt uses the same group ordinal and retains its own interpretation
+fn compact_group_details(context: &GroupContext<'_>) -> Value {
+    let mut details = json!({
+        "input_node": match context.input_nodes { [input] => Some(input), _ => None },
+        "input_count":context.input_nodes.len(),
+        "receipt_node":context.receipt_node,
+        "group_index":context.group_index,
+        "group_details":"parse_receipt",
+        "record_count":context.receipt.record_count,
+        "completion_basis":completion_basis(context.terminal_sequence),
+        "group_complete":false,
+        "assembly_complete":false
+    });
+    // Longer member lists remain in the receipt and candidate_from links
+    if context.input_nodes.len() > 1
+        && context.input_nodes.len() <= super::candidates::MAX_INDEXED_INPUTS
+        && context.terminal_sequence.is_none()
+        && context.receipt.record_count == context.input_nodes.len()
+        && let Some(fields) = details.as_object_mut()
+    {
+        fields.insert("input_nodes".to_owned(), json!(context.input_nodes));
+    }
+    details
 }
 
 fn add_group_issue(case: &mut Case, context: &GroupContext<'_>) -> Result<u64, Box<dyn Error>> {

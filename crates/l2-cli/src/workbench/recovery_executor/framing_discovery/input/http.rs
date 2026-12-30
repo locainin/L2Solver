@@ -1,7 +1,8 @@
 use super::collect::{framing_op, graph_work_overflow};
-use super::plan::{FramingDiscoveryPlan, NativeHttpCoverage};
+use super::plan::{FramingDiscoveryPlan, HttpChunkLimit, NativeHttpCoverage};
 use crate::workbench::recovery_executor::{RecoveryExecutionError, case_input::json_usize};
 use l2_workbench::{
+    application::http::MAX_HTTP_CHUNKS,
     evidence::{Blob, Node},
     protocol::ByteRange as StreamRange,
     recovery::RecoveryError,
@@ -43,9 +44,72 @@ pub(super) fn index_native_http_message_ranges(
         ) {
             plan.native_http_coverage_by_run
                 .insert(input.node_id, coverage);
+        } else if input.start_known
+            && input.byte_length == blob.bytes.len()
+            && blob.bytes.starts_with(b"HTTP/1.")
+            && let Some(limit) = chunk_limit(input.node_id, input.byte_length, evidence, nodes)
+        {
+            plan.http_chunk_limits.try_reserve(1).map_err(framing_op)?;
+            plan.http_chunk_limits.insert(input.node_id, limit);
         }
     }
     Ok(())
+}
+
+// Only the native parser can establish that a chunked response reached
+// the data range ceiling. A header match or another parser limit is insufficient
+fn chunk_limit(
+    run: u64,
+    length: usize,
+    evidence: &NativeHttpEvidenceIndex,
+    nodes: &HashMap<u64, &Node>,
+) -> Option<HttpChunkLimit> {
+    let [checks] = evidence.application_checks_by_run.get(&run)?.as_slice() else {
+        return None;
+    };
+    let [candidate] = evidence.message_candidates_by_run.get(&run)?.as_slice() else {
+        return None;
+    };
+    let checks_node = nodes.get(checks)?;
+    let http = checks_node.details.get("http")?;
+    let [omission] = http.get("budget_omissions")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let [unparsed] = http.get("unparsed")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if !checks_node.details.get("start_known")?.as_bool()?
+        || http.get("messages")?.as_u64()? != 1
+        || http.get("status")?.as_str()? != "unsupported"
+        || omission.get("budget")?.as_str()? != "http_chunks"
+        || omission.get("range")? != unparsed
+    {
+        return None;
+    }
+    let suffix = parse_application_range(unparsed, length)?;
+    let message = &nodes.get(candidate)?.details;
+    // A nonempty chunk occupies at least six bytes including both CRLFs
+    if suffix.end != length
+        || suffix.start < MAX_HTTP_CHUNKS * 6
+        || message.get("status")?.as_str()? != "unsupported"
+        || message.pointer("/start/kind")?.as_str()? != "response"
+        || message.pointer("/framing/kind")?.as_str()? != "chunked"
+        || json_usize(message, "chunk_count")? != MAX_HTTP_CHUNKS
+        || parse_application_range(message.get("range")?, length)?
+            != (StreamRange {
+                start: 0,
+                end: length,
+            })
+    {
+        return None;
+    }
+    Some(HttpChunkLimit {
+        application_checks_node_id: *checks,
+        message_candidate_node_id: *candidate,
+        chunk_count: MAX_HTTP_CHUNKS,
+        unparsed_offset: suffix.start,
+        unparsed_length: suffix.end - suffix.start,
+    })
 }
 
 fn native_http_coverage_for_run(

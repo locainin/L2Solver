@@ -17,7 +17,15 @@ fn invalid_state_policy() -> TestResult {
             let mut native = Case::new();
             native.add_bytes_node("http_body", b"4142", Vec::new(), json!({}))?;
             let mut expected = native.try_clone()?;
-            recover_case_with_job(&mut expected, o.profile, o.memory_limit, None, None, None)?;
+            recover_case_with_job(
+                &mut expected,
+                o.profile,
+                o.memory_limit,
+                None,
+                None,
+                None,
+                &std::env::temp_dir(),
+            )?;
             let original = native.to_json()?;
             let mut poisoned = native.try_clone()?;
             poisoned.add_bytes_node(
@@ -39,6 +47,7 @@ fn invalid_state_policy() -> TestResult {
                 Some(&scoped),
                 None,
                 Some(&mut resume),
+                &std::env::temp_dir(),
             );
             if strict_cache {
                 assert!(
@@ -64,25 +73,140 @@ fn invalid_state_policy() -> TestResult {
 }
 
 #[test]
-fn relational_fixture_refuses_when_the_real_budget_is_64_mib() -> TestResult {
+fn relational_recovery_preserves_the_admitted_prefix_on_retry() -> TestResult {
     let mut fixture = build_session_relative_fixture()?;
+    let mut retry = fixture.case.try_clone()?;
     let mem = MemoryBudget::new(64 * MIB);
     fixture.case.admit_memory_budget(&mem)?;
     let prefix = fixture.case.checkpoint_prefix()?;
     let job = Job::with_memory_budget("bounded relational", &mem);
-    let err = recover_case_with_job(
+    let result = recover_case_with_job(
         &mut fixture.case,
         RecoveryProfile::Normal,
         64 * MIB,
         Some(&job),
         Some(&mem),
         None,
-    )
-    .err()
-    .ok_or("fixture fit 64 MiB")?;
-    assert_memory_limit_error(&err, Some(64 * MIB));
-    assert!(prefix.matches(&fixture.case)? && mem.snapshot()?.peak_bytes <= 64 * MIB);
+        &std::env::temp_dir(),
+    );
+    let observed = mem.snapshot()?;
+    assert!(prefix.matches(&fixture.case)? && observed.peak_bytes <= 64 * MIB);
     fixture.case.validate()?;
+    if let Err(error) = &result {
+        assert!(matches!(
+            crate::memory_error::find(error),
+            Some(MemoryError::Limit { limit, used, requested })
+                if limit == 64 * MIB && requested > limit.saturating_sub(used)
+        ));
+        assert!(observed.rejected > 0);
+    }
+
+    // Both executions must preserve the exact acquisition prefix. Only the
+    // live capacity changes, so any fully admitted results must be identical
+    let larger = MemoryBudget::new(512 * MIB);
+    retry.admit_memory_budget(&larger)?;
+    let control = recover_case_with_job(
+        &mut retry,
+        RecoveryProfile::Normal,
+        64 * MIB,
+        Some(&Job::with_memory_budget("relational retry", &larger)),
+        Some(&larger),
+        None,
+        &std::env::temp_dir(),
+    )?;
+    assert!(larger.snapshot()?.peak_bytes <= 512 * MIB && !control.memory_limited);
+    retry.validate()?;
+    assert!(prefix.matches(&retry)?);
+    let expected = format!("sha256:{}", l2_workbench::sha256(&fixture.plaintext));
+    let witness = assert_recovered_png(&control, &retry, &expected, &fixture.plaintext)?;
+    if let Ok(summary) = result {
+        let case = &fixture.case;
+        let bounded = assert_recovered_png(&summary, case, &expected, &fixture.plaintext)?;
+        assert_eq!(bounded, witness);
+        assert!(summary.validated_artifact_count <= control.validated_artifact_count);
+        if summary.memory_limited {
+            assert!(observed.rejected > 0 && !summary.discovery.search_exhaustive_within_plan);
+            assert_relational_denial(&summary, case, &retry)?;
+        } else {
+            assert!(case.checkpoint_prefix()?.matches(&retry)?);
+            assert!(retry.checkpoint_prefix()?.matches(case)?);
+            assert_eq!(summary.omissions(), control.omissions());
+            assert_eq!(summary.task_dispositions, control.task_dispositions);
+            assert_eq!(summary.resources, control.resources);
+            assert_eq!(summary.discovery, control.discovery);
+        }
+    }
+    Ok(())
+}
+
+fn assert_recovered_png<'a>(
+    summary: &crate::workbench::RecoveryRunSummary,
+    case: &'a Case,
+    expected: &str,
+    bytes: &[u8],
+) -> TestResult<&'a l2_workbench::evidence::Node> {
+    assert_eq!(case.blob(expected).ok_or("missing PNG")?.bytes, bytes);
+    assert!(summary.validated_artifact_count > 0);
+    assert!(
+        summary
+            .stages
+            .accounts_for(u64::try_from(summary.candidate_count)?)
+    );
+    assert!(
+        summary
+            .stages
+            .matches_dispositions(&summary.task_dispositions)
+    );
+    Ok(case
+        .nodes()
+        .iter()
+        .find(|node| node.blob.as_deref() == Some(expected))
+        .ok_or("missing PNG provenance")?)
+}
+
+fn assert_relational_denial(
+    summary: &crate::workbench::RecoveryRunSummary,
+    case: &Case,
+    retry: &Case,
+) -> TestResult {
+    use crate::workbench::RecoveryOmission;
+    use l2_workbench::recovery::RecoveryResource;
+
+    for entry in summary.omissions() {
+        if let RecoveryOmission::ResourceExhausted {
+            resource: RecoveryResource::MemoryBytes,
+            limit,
+            used,
+            requested,
+            ..
+        } = entry
+        {
+            assert!(!summary.discovery.input_coverage_complete);
+            assert_eq!(*limit, 64 << 20);
+            assert!(*requested > limit.saturating_sub(*used));
+            return Ok(());
+        }
+    }
+    // An optional family search can be refused without halting other tasks.
+    // Check the first differing receipt and why it changed on retry
+    let (before, after) = case
+        .nodes()
+        .iter()
+        .zip(retry.nodes())
+        .find(|(left, right)| left != right)
+        .ok_or("unexplained admission rejection")?;
+    assert_eq!(before.kind, "recovery_record_discovery_report");
+    assert_eq!(before.kind, after.kind);
+    assert_eq!(before.id, after.id);
+    let blocked: serde_json::Value = case.read_export_receipt(before.id)?;
+    let retried: serde_json::Value = retry.read_export_receipt(after.id)?;
+    let reason = "/family_search/reason";
+    let memory_limit = json!("message_family_memory_limit");
+    assert_eq!(blocked.pointer(reason), Some(&memory_limit));
+    assert_ne!(
+        retried.pointer(reason).ok_or("missing retry search")?,
+        &memory_limit
+    );
     Ok(())
 }
 

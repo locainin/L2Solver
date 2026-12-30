@@ -10,7 +10,7 @@ use crate::{
         execution_state::SchedulerCursor,
         relational::{
             GateAssessment, PreparedRelationalCohort, RelationalDiscoveryContext,
-            checkpoint::{ActiveSearch, RelationalProgress, prepared},
+            checkpoint::{ActiveSearch, Boundary, RelationalProgress, prepared},
             history::RelationalReplayHistories,
             operational,
             record_gate::{
@@ -71,6 +71,10 @@ pub(in crate::workbench::recovery_executor) fn prepare(
             resume.executor_limit(),
             resume.executor_limit(),
         )?;
+        // A completed application has no open search, borrowed history or gate to rebuild
+        if matches!(progress.active, Some(Boundary::Applied {})) {
+            cursor.restoration_pending = false;
+        }
     }
     loop {
         executor.check_cancelled()?;
@@ -93,7 +97,10 @@ pub(in crate::workbench::recovery_executor) fn prepare(
             .get(progress.next_context)
             .ok_or(RecoveryError::InvalidCheckpoint)?
             .clone();
-        let saved = progress.active.take();
+        let saved = match progress.active.take() {
+            Some(Boundary::Search(saved)) => Some(saved),
+            Some(Boundary::Applied {}) | None => None,
+        };
         let remaining = progress.work_remaining;
         let preparation =
             search::prepare_cohort_inputs(executor.case, &context, &base_plan, remaining)?;
@@ -143,6 +150,11 @@ pub(in crate::workbench::recovery_executor) fn prepare(
         progress.prepared.push(cohort);
         progress.next_context += 1;
         progress.work_remaining = remaining;
+        // Save the completed rule outcomes and returned history together. This also
+        // covers cohorts with no intermediate search pause and the final publication gap
+        if cursor.begun_relational.is_some() && resume.due() {
+            super::boundary::save_applied(executor, cursor, resume)?;
+        }
     }
 }
 

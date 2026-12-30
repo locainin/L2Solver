@@ -49,6 +49,11 @@ pub(in crate::workbench::recovery_executor) struct TransformExplorationBudget {
 /// Typed resource values passed to every recovery stage
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(in crate::workbench::recovery_executor) struct RecoveryExecutionPolicy {
+    // Only fast automatic discovery prefers complete messages or archives to wire guesses
+    pub(in crate::workbench::recovery_executor) prefer_native_framing: bool,
+    /// Private spill location for this run, never trusted from restored evidence
+    #[serde(skip)]
+    pub(in crate::workbench::recovery_executor) temporary_parent: std::path::PathBuf,
     /// Shared candidate, depth, origin, output, and work ceilings
     pub(in crate::workbench::recovery_executor) resources: RecoveryResourcePolicy,
     /// Per-recipe derivation bounds
@@ -128,6 +133,8 @@ pub(in crate::workbench::recovery_executor) struct RecoveryExecutionOutcome {
     pub candidates: Vec<RecoveryCandidate>,
     /// Number of accepted task identities
     pub candidate_count: usize,
+    pub(crate) stages: crate::recovery_ledger::StageLedger,
+    pub(crate) task_dispositions: String,
     /// Complete transform searches that found no eligible recipes
     pub complete_negative_transform_searches: usize,
     /// Unique retained byte objects with a successful structural validation result
@@ -148,6 +155,8 @@ pub(in crate::workbench::recovery_executor) struct RecoveryExecutionOutcome {
 /// Concise recovery facts required by case-wide artifact collection
 #[derive(Debug)]
 pub struct RecoveryRunSummary {
+    pub(crate) grouped_frame_negatives: u64,
+    pub(crate) record_applications: crate::recovery_ledger::RecordApplications,
     /// A live reservation was denied while performing optional recovery work
     pub(crate) memory_limited: bool,
     /// Whether the Case retained every collection and retention result recorded so far
@@ -156,6 +165,8 @@ pub struct RecoveryRunSummary {
     pub discovery: RecoveryDiscoveryStatus,
     pub(in crate::workbench::recovery_executor) omissions: Vec<RecoveryOmission>,
     pub candidate_count: usize,
+    pub(crate) stages: crate::recovery_ledger::StageLedger,
+    pub(crate) task_dispositions: String,
     /// Complete transform searches that found no eligible recipes
     pub complete_negative_transform_searches: usize,
     pub validated_artifact_count: usize,

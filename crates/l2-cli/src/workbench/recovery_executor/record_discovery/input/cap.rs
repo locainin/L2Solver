@@ -1,8 +1,31 @@
 use super::super::super::{RecoveryExecutionError, RecoveryStage, case_input::vec_with_exact};
 use super::{
-    MAX_OMISSION_EXAMPLES, RecordDiscoveryPlan, RecordFrameInput, invalid_work, operational,
+    MAX_OMISSION_EXAMPLES, RecordCohortOrigin, RecordDiscoveryPlan, RecordFrameInput, invalid_work,
+    operational,
 };
 use l2_workbench::{protocol::RecordSchemaProposalLimits, recovery::RecoveryError};
+
+impl RecordFrameInput {
+    // Decoded views in one session each restart at byte zero. Keep receipts
+    // together at both learning and application, including compact replacements
+    pub(in crate::workbench::recovery_executor::record_discovery) fn sort_cohort(
+        inputs: &mut [Self],
+        origin: &RecordCohortOrigin,
+    ) {
+        let decoded = matches!(origin, RecordCohortOrigin::Transformed { .. });
+        inputs.sort_by_key(|frame| {
+            (
+                frame.session_id,
+                frame.session_node_id,
+                if decoded { frame.receipt_node_id } else { 0 },
+                frame.stream_offset,
+                frame.stream_range.start,
+                frame.frame_index,
+                frame.node_id,
+            )
+        });
+    }
+}
 
 struct LearningPrefix {
     retained_by_session: Vec<usize>,
@@ -70,16 +93,7 @@ fn cap_cohort(
     maximum_messages: usize,
     maximum_bytes: usize,
 ) -> Result<(), RecoveryExecutionError> {
-    inputs.sort_by_key(|input| {
-        (
-            input.session_id,
-            input.session_node_id,
-            input.stream_offset,
-            input.stream_range.start,
-            input.frame_index,
-            input.node_id,
-        )
-    });
+    RecordFrameInput::sort_cohort(&mut inputs, &key.origin);
     let session_ranges = cohort_session_ranges(&inputs)?;
     let prefix = learning_prefix(&inputs, &session_ranges, maximum_messages, maximum_bytes)?;
     let capped = collect_capped_inputs(

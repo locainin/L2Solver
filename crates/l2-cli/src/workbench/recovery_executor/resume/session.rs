@@ -1,7 +1,7 @@
 use super::support::{
-    MAX_METADATA_BYTES, METADATA_VERSION, MetadataRef, SaveCancellation, admit_metadata,
-    cache_error, checkpoint_progress, encode_executor_state, is_runtime_failure, operational,
-    operational_error, unpack_encoded, unpack_save_result,
+    GraphUsage, MAX_METADATA_BYTES, METADATA_VERSION, MetadataRef, SaveCancellation,
+    admit_metadata, cache_error, checkpoint_progress, encode_executor_state, is_runtime_failure,
+    operational, operational_error, unpack_encoded, unpack_save_result,
 };
 use crate::{
     arguments::RecoveryOptions,
@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use l2_workbench::{
-    evidence::{CasePrefixBinding, CaseSnapshotLimits, CaseSnapshotUsage},
+    evidence::{CasePrefixBinding, CaseSnapshotLimits},
     job::{
         CacheFallbackKind, CacheStage, Job, JobError, MemoryBudget, MemoryClass, MemoryError,
         MemoryLease, WorkSnapshot,
@@ -27,6 +27,13 @@ enum BudgetOrigin {
     Discover,
 }
 
+// The live relationship policy comes from trusted caller state. It is
+// intentionally absent from the portable evidence-prefix hash
+struct InitialCase {
+    binding: CasePrefixBinding,
+    paged: bool,
+}
+
 /// One exclusively leased recovery stage and its checkpoint storage policy
 pub struct RecoveryResume<'lease> {
     lease: &'lease mut Lease,
@@ -40,9 +47,9 @@ pub struct RecoveryResume<'lease> {
     strict: bool,
     pub(super) disabled: bool,
     last_save: Option<Instant>,
-    initial: Option<CasePrefixBinding>,
+    initial: Option<InitialCase>,
     pub(super) generation: Option<ExecutionGeneration>,
-    usage: Option<CaseSnapshotUsage>,
+    usage: Option<GraphUsage>,
     metadata_memory: Option<MemoryLease>,
     #[cfg(test)]
     pub(super) test_hooks: RelationalTestHooks,
@@ -115,6 +122,16 @@ impl<'lease> RecoveryResume<'lease> {
         }
     }
 
+    // A job may grant more working memory than the frozen analysis plan.
+    // Never derive the guard from an untrusted Case or a restored snapshot
+    pub(in crate::workbench::recovery_executor) fn bind_job_memory(
+        &mut self,
+        budget: &MemoryBudget,
+    ) -> Result<(), RecoveryExecutionError> {
+        self.memory_limit = budget.snapshot().map_err(operational_error)?.limit_bytes;
+        Ok(())
+    }
+
     pub(in crate::workbench::recovery_executor) fn prepare(
         &mut self,
         initial: &mut Case,
@@ -139,12 +156,28 @@ impl<'lease> RecoveryResume<'lease> {
             .bind_memory_budget(&self.session_memory)
             .map_err(cache_error)?;
         initial.admit_memory_budget(&self.session_memory)?;
-        self.initial = Some(initial.checkpoint_prefix()?);
+        self.initial = Some(InitialCase {
+            binding: initial.checkpoint_prefix()?,
+            paged: initial.relationship_limit() == l2_workbench::evidence::MAX_PAGED_EDGES,
+        });
+        Ok(())
+    }
+
+    // Saving and restoring both require the exact same immutable acquisition prefix
+    fn check_prefix(&self, case: &Case) -> Result<(), RecoveryExecutionError> {
+        let initial = self
+            .initial
+            .as_ref()
+            .ok_or_else(|| cache_error(CacheError::CorruptCheckpoint))?;
+        if !initial.binding.matches(case)? {
+            return Err(cache_error(CacheError::CorruptCheckpoint));
+        }
         Ok(())
     }
 
     pub(in crate::workbench::recovery_executor) fn load(
         &mut self,
+        staging: &std::path::Path,
     ) -> Result<Option<Loaded>, RecoveryExecutionError> {
         if self.refresh || self.disabled {
             return Ok(None);
@@ -166,22 +199,34 @@ impl<'lease> RecoveryResume<'lease> {
             usize::try_from(encoded_bytes).map_err(|_| cache_error(CacheError::SizeOverflow))?;
         let mut state_memory = self.reserve(encoded_bytes)?;
         let (graph, blobs, state) = active.streams();
-        let case = crate::case_snapshot::read_streams(
-            graph,
-            blobs,
-            metadata.value.usage,
-            self.case_limits,
-            Some(&self.session_memory),
-        )
-        .map_err(operational)?;
-        if !self
-            .initial
-            .as_ref()
-            .ok_or_else(|| cache_error(CacheError::CorruptCheckpoint))?
-            .matches(&case)?
-        {
-            return Err(cache_error(CacheError::CorruptCheckpoint));
+        let paged = self.initial.as_ref().is_some_and(|initial| initial.paged);
+        let mut case = match (self.lease.is_dedicated_job(), metadata.value.usage) {
+            (false, GraphUsage::Streams(usage)) => crate::case_snapshot::read_streams(
+                graph,
+                blobs,
+                usage,
+                self.case_limits,
+                Some(&self.session_memory),
+            ),
+            (dedicated, GraphUsage::Database { database_bytes }) if dedicated || paged => {
+                crate::case_snapshot::database::read_workspace_checkpoint(
+                    staging,
+                    graph,
+                    blobs,
+                    database_bytes,
+                    self.case_limits,
+                    Some(&self.session_memory),
+                )
+            }
+            _ => return Err(cache_error(CacheError::CorruptCheckpoint)),
         }
+        .map_err(operational)?;
+        // The initial Case, never checkpoint metadata, sets the live quota
+        // Early checkpoints can still fit the small stream format
+        if paged {
+            case.enable_paged_relationships();
+        }
+        self.check_prefix(&case)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(count)
@@ -255,6 +300,10 @@ impl<'lease> RecoveryResume<'lease> {
                 .is_none_or(|last| last.elapsed() >= CHECKPOINT_INTERVAL)
     }
 
+    fn uses_database(&self, case: &Case) -> bool {
+        self.lease.is_dedicated_job() || case.requires_disk_graph()
+    }
+
     pub(in crate::workbench::recovery_executor) fn save(
         &mut self,
         executor: &Executor<'_>,
@@ -286,14 +335,7 @@ impl<'lease> RecoveryResume<'lease> {
             executor.check_cancelled()?;
         }
         executor.case.validate_memory_budget(&self.session_memory)?;
-        if !self
-            .initial
-            .as_ref()
-            .ok_or_else(|| cache_error(CacheError::CorruptCheckpoint))?
-            .matches(executor.case)?
-        {
-            return Err(cache_error(CacheError::CorruptCheckpoint));
-        }
+        self.check_prefix(executor.case)?;
         let (snapshot, work) = checkpoint_progress(executor)?;
         let mut codec_error = None;
         let mut saved_usage = None;
@@ -303,20 +345,35 @@ impl<'lease> RecoveryResume<'lease> {
         };
         #[cfg(test)]
         let cancel_after_case = std::mem::take(&mut self.test_hooks.cancel_after_case_snapshot);
+        let staging = self
+            .uses_database(executor.case)
+            .then(|| self.lease.directory().to_owned());
         let result = self
             .lease
             .save_active_generation(&snapshot, self.store_limits, |writer| {
                 let encoded = crate::case_snapshot::with_cancellation(job, |cancellation| {
                     let (graph, blobs, state) = writer.streams();
                     let mut state = cancellation.wrap(state);
-                    let usage = crate::case_snapshot::write_streams(
-                        graph,
-                        blobs,
-                        executor.case,
-                        self.case_limits,
-                        Some(&self.session_memory),
-                        cancellation,
-                    )?;
+                    let usage = if let Some(directory) = &staging {
+                        let database_bytes = crate::case_snapshot::database::write_checkpoint(
+                            directory,
+                            graph,
+                            executor.case,
+                            self.case_limits,
+                            Some(&self.session_memory),
+                            cancellation,
+                        )?;
+                        GraphUsage::Database { database_bytes }
+                    } else {
+                        GraphUsage::Streams(crate::case_snapshot::write_streams(
+                            graph,
+                            blobs,
+                            executor.case,
+                            self.case_limits,
+                            Some(&self.session_memory),
+                            cancellation,
+                        )?)
+                    };
                     #[cfg(test)]
                     if cancel_after_case && let Some(job) = job {
                         job.request_cancel();
@@ -395,6 +452,22 @@ impl<'lease> RecoveryResume<'lease> {
         Ok(())
     }
 
+    pub(in crate::workbench::recovery_executor) fn begin_relational(
+        &mut self,
+        executor: &Executor<'_>,
+        cursor: &SchedulerCursor,
+    ) -> Result<(), RecoveryExecutionError> {
+        if self.uses_database(executor.case) && !self.due() {
+            // Short searches share a checkpoint interval instead of rewriting
+            // the entire database per candidate. The previous generation is
+            // durable, but its graph may no longer match the next cursor
+            self.generation = None;
+            self.usage = None;
+            return Ok(());
+        }
+        self.save_or_fallback(executor, cursor)
+    }
+
     pub(in crate::workbench::recovery_executor) fn save_or_fallback(
         &mut self,
         executor: &Executor<'_>,
@@ -409,6 +482,11 @@ impl<'lease> RecoveryResume<'lease> {
         executor: &Executor<'_>,
         cursor: &SchedulerCursor,
     ) -> Result<(), RecoveryExecutionError> {
+        if self.uses_database(executor.case) && self.generation.is_none() {
+            // The first durable pause after a deferred start must include the
+            // graph. Later pauses within this same search can update only the cursor
+            return self.save_or_fallback(executor, cursor);
+        }
         let result = self.save_incremental(executor, cursor);
         self.save_result(executor, result)
     }

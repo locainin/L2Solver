@@ -6,6 +6,11 @@ mod images;
 use super::pdf;
 use std::{ops::Range, path::Path};
 
+// Use the exporter's boundary checks when screening a paged frame or its derivatives
+pub fn contains_bounded_media(bytes: &[u8]) -> bool {
+    candidates(bytes).next().is_some()
+}
+
 pub(super) struct Candidate {
     pub range: Range<usize>,
     pub extension: &'static str,

@@ -127,6 +127,7 @@ fn checkpointed_recovery(
         Some(&scope),
         None,
         Some(&mut resume),
+        &std::env::temp_dir(),
     )?;
     Ok((case, job))
 }

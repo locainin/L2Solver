@@ -23,15 +23,22 @@ fn restored_case_index_admits_derived_entries_and_releases_the_charge() -> TestR
     }
     let cursor = CaseIndex::new(&case)?.checkpoint_cursor();
     let denied = MemoryBudget::new(0);
-    let error = CaseIndex::restore_from_checkpoint(&case, cursor, Some(&denied))
+    let error = CaseIndex::restore_from_checkpoint(&case, cursor, Some(&denied), false)
         .err()
         .ok_or("the Case index ignored its memory budget")?;
     assert_memory_limit_error(&error, None);
     assert_eq!(denied.snapshot()?.used_bytes, 0);
 
     let budget = MemoryBudget::new(MIB);
-    let restored = CaseIndex::restore_from_checkpoint(&case, cursor, Some(&budget))?;
-    assert_eq!(restored.contextual_decoding_views.len(), 64);
+    let restored = CaseIndex::restore_from_checkpoint(&case, cursor, Some(&budget), false)?;
+    let blob = case
+        .node(1)
+        .and_then(|n| n.blob.as_deref())
+        .ok_or("output blob")?;
+    for input in 1..=64 {
+        let key = super::super::contextual_view_key(blob, 1, input)?;
+        assert_eq!(restored.contextual_decoding_views.get(&key)?, Some(input));
+    }
     assert!(budget.snapshot()?.used(MemoryClass::Executor) > 0);
     drop(restored);
     assert_eq!(budget.snapshot()?.used_bytes, 0);
@@ -63,7 +70,9 @@ fn loaded_work_metadata_stays_admitted_while_the_resume_session_is_live() -> Tes
     executor.memory = Some(memory.clone());
     resume.save(&executor, &SchedulerCursor::default())?;
     drop(executor);
-    let loaded = resume.load()?.ok_or("checkpoint missing")?;
+    let loaded = resume
+        .load(&std::env::temp_dir())?
+        .ok_or("checkpoint missing")?;
     assert_eq!(
         loaded
             .work

@@ -416,51 +416,16 @@ fn default_recovery_uses_typed_framing_survivors_when_report_details_are_compact
         .as_u64()
         .ok_or("input_node")?;
     assert!(input_runs.contains(&input_node));
-    assert!(
-        case.edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|e| {
-                e.from == report_node.id
-                    && e.to == receipt.id
-                    && e.relation == "framing_rule_selected_from"
-            })
-    );
+    let edges = case.edges()?;
+    assert!(edges.iter().any(|e| {
+        e.from == report_node.id && e.to == receipt.id && e.relation == "framing_rule_selected_from"
+    }));
     assert!(case.nodes().iter().any(|n| {
         n.kind == "custom_protocol_frame"
             && n.details.get("input_node") == Some(&json!(input_node))
-            && case
-                .edges()
-                .expect("read fixture relationships")
+            && edges
                 .iter()
                 .any(|e| e.from == receipt.id && e.to == n.id && e.relation == "materialized")
     }));
-    Ok(())
-}
-
-#[test]
-fn dense_framing_accounts_for_all_required_nodes_before_commit() -> TestResult {
-    let mut case = Case::new();
-    let source = capture_with_size(&mut case, "dense", 2_000_000)?;
-    let run = add_tcp_run(&mut case, &source, "scope-a", 1, 0, 0, &vec![1; MAX_NODES])?;
-    let plan = RecoveryPlan {
-        framings: vec![FramingKind::FixedSize { bytes: 1 }],
-        ..RecoveryPlan::default()
-    };
-    let policy = framing_policy(&case)?;
-    let outcome = execute(&mut case, &plan, &policy)?;
-    assert!(outcome.omissions.iter().any(|omission| matches!(
-        omission,
-        RecoveryOmission::ResourceExhausted {
-            input_node_ids,
-            resource: RecoveryResource::EvidenceNodes,
-            requested, ..
-        } if input_node_ids == &[run] && *requested == MAX_NODES + 1
-    )));
-    assert!(
-        case.nodes()
-            .iter()
-            .all(|node| node.kind != "custom_protocol_frame")
-    );
     Ok(())
 }

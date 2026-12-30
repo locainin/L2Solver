@@ -40,8 +40,13 @@ fn tcp_graph() -> TestResult<TcpGraph> {
 }
 
 fn index(case: &Case) -> TestResult<TcpAncestryIndex> {
-    let nodes = case.nodes().iter().map(|node| (node.id, node)).collect();
-    Ok(TcpAncestryIndex::index_case(case, &nodes)?)
+    let mut index = TcpAncestryIndex::default();
+    for page in case.edge_pages(0, None) {
+        for edge in page?.iter() {
+            index.index_edge_in_case(edge, case)?;
+        }
+    }
+    Ok(index)
 }
 
 #[test]
@@ -98,11 +103,49 @@ fn repeated_parent_observations_remain_ambiguous_without_extra_map_slots() -> Te
         baseline.direction_parents.capacity()
     );
     assert_eq!(
-        extended.direction_parents.get(&graph.run).map(Vec::len),
-        Some(4_097)
+        extended.direction_parents.get(&graph.run),
+        Some(&ParentObservation::Ambiguous)
     );
     assert_eq!(
         extended.resolve_run(graph.run),
+        Err(TcpAncestryError::Ambiguous)
+    );
+    Ok(())
+}
+
+#[test]
+fn tcp_parent_summaries_match_recorded_observations() -> TestResult<()> {
+    let mut graph = tcp_graph()?;
+    let alternate = graph
+        .case
+        .add_node("tcp_episode", None, vec![], json!({}))?;
+    fixture::link(
+        &mut graph.case,
+        alternate,
+        graph.direction,
+        "contains",
+        EvidenceStatus::Observed,
+    )?;
+    let indexed = index(&graph.case)?;
+    let edges = graph.case.edges()?;
+    for (child, parents) in [
+        (graph.run, &indexed.direction_parents),
+        (graph.direction, &indexed.episode_parents),
+        (alternate, &indexed.episode_parents),
+    ] {
+        let observed: Vec<_> = edges
+            .iter()
+            .filter(|edge| edge.to == child && edge.relation == "contains")
+            .collect();
+        let expected = match observed.as_slice() {
+            [] => None,
+            [link] => Some(ParentObservation::Unique(link.from, link.status)),
+            _ => Some(ParentObservation::Ambiguous),
+        };
+        assert_eq!(parents.get(&child).copied(), expected);
+    }
+    assert_eq!(
+        indexed.resolve_run(graph.run),
         Err(TcpAncestryError::Ambiguous)
     );
     Ok(())

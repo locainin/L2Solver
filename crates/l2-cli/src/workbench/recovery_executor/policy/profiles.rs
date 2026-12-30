@@ -12,7 +12,8 @@ use crate::{
         DecodeBatchLimits, ExpansionLimits, RecoveryExecutionError, RecoveryExecutionPolicy,
         RecoveryPlan,
         case_scan::{
-            RecordDiscoverySnapshot, ScanAdmission, case_scan_work_bounds, preflight_scan,
+            MAX_ANALYSIS_LINKS, RecordDiscoverySnapshot, ScanAdmission, case_scan_work_bounds,
+            preflight_scan,
         },
         framing_discovery::{FramingDiscoveryPlan, collect_plan, scan_work as framing_scan_work},
         model::TransformExplorationBudget,
@@ -31,7 +32,7 @@ use l2_workbench::{
         },
     },
     derivation::DerivationLimits,
-    evidence::{Case, MAX_BLOB_TOTAL_BYTES, MAX_EDGES, MAX_NODES},
+    evidence::{Case, MAX_BLOB_TOTAL_BYTES, MAX_EDGES, MAX_NODES, MAX_PAGED_EDGES},
     protocol::{
         ProtocolLimits, RecordLimits, RecordSchemaProposalLimits, RelationalParserScope,
         RelationalTransformLimits, RelationalTransformPlan,
@@ -196,7 +197,11 @@ pub(in crate::workbench::recovery_executor) fn policy_for_profile(
         limits.max_pair_checks = pairs.clamp(limits.max_pair_checks, MAX_NODES);
     }
     let mut policy = size_policy(case, limits)?;
-    if profile != RecoveryProfile::Fast {
+    if case.relationship_limit() == MAX_PAGED_EDGES {
+        // Multiple tasks can share a node. The queue grows on demand and
+        // holds one ID per admitted candidate, never a second payload copy
+        policy.resources.max_frontier = policy.resources.max_candidates;
+    } else if profile != RecoveryProfile::Fast {
         // Keep the existing small-job ceiling. Allow one extra queue slot per
         // 16 KiB of capacity up to the total number of admissible tasks
         let resources = &mut policy.resources;
@@ -216,6 +221,7 @@ pub(in crate::workbench::recovery_executor) fn policy_for_profile(
         policy.relational_transform_plan =
             relational_plan_for_profile(profile, &mut policy.record_schema_proposal_limits);
     }
+    policy.prefer_native_framing = profile == RecoveryProfile::Fast;
     apply_memory_limit(&mut policy, memory_limit);
     Ok(policy)
 }
@@ -397,6 +403,8 @@ fn build_execution_policy(
         .max_output_bytes
         .min(resources.max_output_bytes);
     Ok(RecoveryExecutionPolicy {
+        prefer_native_framing: false,
+        temporary_parent: std::env::temp_dir(),
         resources,
         derivation_limits: DerivationLimits {
             max_input_bytes,
@@ -524,8 +532,13 @@ fn default_resource_policy(
     let max_candidates = MAX_NODES
         .checked_mul(tasks_per_node)
         .ok_or_else(|| invalid_policy("recovery candidate allowance overflow"))?;
+    // Keep the same frozen plan in either backend. A graph may now carry
+    // more distinct single-task inputs than the legacy multi-task estimate
+    // Candidate identities and lineage work below use this same bound
+    #[cfg(target_pointer_width = "64")]
+    let max_candidates = max_candidates.max(Case::MAX_PAGED_NODES);
     // One evidence relationship may feed several independent recovery operations
-    let max_parent_links = MAX_EDGES
+    let max_parent_links = MAX_ANALYSIS_LINKS
         .checked_mul(parent_task_multiplicity)
         .ok_or_else(|| {
             invalid_policy("recovery parent-link allowance exceeds this platform's address space")
@@ -561,7 +574,7 @@ fn default_resource_policy(
         max_parent_links,
         max_lineage_work: lineage_work_allowance(max_candidates, max_parent_links, max_depth)?,
         max_context_aliases,
-        max_pending_origin_links: MAX_EDGES,
+        max_pending_origin_links: MAX_ANALYSIS_LINKS,
     })
 }
 

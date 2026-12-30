@@ -1,4 +1,7 @@
+pub(super) mod paged;
 mod receipt;
+mod run;
+pub use run::RecordRun;
 
 use super::super::selected;
 use crate::arguments::RecordCountSource;
@@ -10,7 +13,7 @@ use l2_workbench::{
     },
 };
 use receipt::serialize_receipt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, error::Error};
 
 #[derive(Clone, Debug, Serialize)]
@@ -27,6 +30,7 @@ pub(super) struct InputDescriptor {
     pub(super) count_source: Option<CountSourceReceipt>,
     input_length: usize,
     input_sha256: String,
+    frame_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +47,7 @@ struct ParsedInputSlots {
 }
 
 pub(super) struct Analysis {
+    pub(super) paged_input: Option<paged::Coverage>,
     pub(super) inputs: Vec<InputDescriptor>,
     pub(super) assembly_input_indexes: Vec<usize>,
     pub(super) assembly: RecordAssemblyOutcome,
@@ -54,7 +59,8 @@ pub(super) struct Analysis {
 struct SelectedInput<'a> {
     node: u64,
     bytes: &'a [u8],
-    input_sha256: &'a str,
+    input_sha256: Cow<'a, str>,
+    frame_index: Option<usize>,
 }
 
 pub(super) fn analyze(
@@ -100,7 +106,12 @@ fn analyze_with_mode(
     continue_after_structural_rejection: bool,
 ) -> Result<Analysis, Box<dyn Error>> {
     validate_count_source_cardinality(selected_node_ids, count_source_options)?;
-    let selected_inputs = load_selected_inputs(case, selected_node_ids)?;
+    let selected_inputs = load_selected_inputs(
+        case,
+        selected_node_ids,
+        limits,
+        continue_after_structural_rejection && count_source_options.is_none(),
+    )?;
     enforce_aggregate_input_limit(&selected_inputs, limits)?;
     let count_sources = decode_count_sources(case, count_source_options)?;
     let ParsedInputSlots {
@@ -131,7 +142,7 @@ fn analyze_with_mode(
         }
     }
     let assembly = protocol::assemble_record_groups_from_inputs(&assembly_inputs, limits)?;
-    let descriptors = describe_inputs(&selected_inputs, count_sources);
+    let descriptors = describe_inputs(selected_inputs, count_sources);
     let receipt = serialize_receipt(
         &descriptors,
         &parses,
@@ -141,6 +152,7 @@ fn analyze_with_mode(
         limits,
     )?;
     Ok(Analysis {
+        paged_input: None,
         inputs: descriptors,
         assembly_input_indexes,
         assembly,
@@ -291,38 +303,51 @@ fn part_has_records(
 fn load_selected_inputs<'a>(
     case: &'a Case,
     selected_node_ids: &[u64],
+    limits: RecordLimits,
+    allow_runs: bool,
 ) -> Result<Vec<SelectedInput<'a>>, Box<dyn Error>> {
-    selected_node_ids
-        .iter()
-        .map(|node_id| {
-            let (node, bytes) = selected::bytes(case, *node_id)?;
-            // The retained blob ID already carries its validated content digest
-            let input_sha256 = node
-                .blob
-                .as_deref()
-                .and_then(|blob_id| blob_id.strip_prefix("sha256:"))
-                .ok_or("selected input has no canonical SHA-256 blob identifier")?;
-            Ok(SelectedInput {
-                node: *node_id,
-                bytes,
-                input_sha256,
-            })
-        })
-        .collect()
+    let mut inputs = Vec::new();
+    inputs
+        .try_reserve_exact(selected_node_ids.len())
+        .map_err(|_| RecordError::AllocationFailed)?;
+    for &node_id in selected_node_ids {
+        let (node, bytes) = selected::bytes(case, node_id)?;
+        if allow_runs && node.kind == RecordRun::KIND {
+            let selection = RecordRun::deserialize(&node.details)?;
+            selection.expand(case, node, bytes, limits, &mut inputs)?;
+            continue;
+        }
+        let digest = node
+            .blob
+            .as_deref()
+            .and_then(|id| id.strip_prefix("sha256:"))
+            .ok_or("selected input has no canonical SHA-256 blob identifier")?;
+        inputs
+            .try_reserve(1)
+            .map_err(|_| RecordError::AllocationFailed)?;
+        inputs.push(SelectedInput {
+            node: node_id,
+            bytes,
+            input_sha256: Cow::Borrowed(digest),
+            frame_index: None,
+        });
+    }
+    Ok(inputs)
 }
 
 fn describe_inputs(
-    selected_inputs: &[SelectedInput<'_>],
+    selected_inputs: Vec<SelectedInput<'_>>,
     count_sources: Vec<CountSourceReceipt>,
 ) -> Vec<InputDescriptor> {
     let mut count_sources = count_sources.into_iter();
     selected_inputs
-        .iter()
+        .into_iter()
         .map(|input| InputDescriptor {
             node: input.node,
             count_source: count_sources.next(),
             input_length: input.bytes.len(),
-            input_sha256: input.input_sha256.to_owned(),
+            input_sha256: input.input_sha256.into_owned(),
+            frame_index: input.frame_index,
         })
         .collect()
 }

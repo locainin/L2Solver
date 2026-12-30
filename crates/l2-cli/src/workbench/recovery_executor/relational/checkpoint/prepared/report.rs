@@ -1,13 +1,16 @@
 //! Check saved report fields that can be derived from the current cohort
 
 use super::super::super::{
-    MAX_RETAINED_RELATIONAL_APPLICATIONS, PreparedRelationalCohort, report, search,
+    MAX_RETAINED_RELATIONAL_APPLICATIONS, PreparedRelationalCohort,
+    application::{ApplicationCoverage, AppliedCandidates},
+    report, search,
 };
 use crate::workbench::recovery_executor::RecoveryExecutionError;
 use l2_workbench::{
     protocol::{RelationalTransformPlan, RelationalTransformReport},
     recovery::RecoveryError,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(super) fn preflight(
@@ -23,6 +26,7 @@ pub(super) fn preflight(
     };
     if report_value != &expected
         || cohort.reason.as_deref() != Some(reason)
+        || cohort.application_coverage.is_some()
         || !cohort.report_details_complete
         || cohort.search_exhaustive_within_plan
         || cohort.candidate_limit_remaining != plan.limits.max_candidates
@@ -69,7 +73,12 @@ fn verify_shape(check: &SearchedReport<'_>) -> Result<(), RecoveryExecutionError
         value,
         ..
     } = *check;
-    let reference = report::report_json(&cohort.context, canonical, plan, 0, 0, &[], &[]);
+    let reference = report::report_json(
+        &cohort.context,
+        canonical,
+        plan,
+        &AppliedCandidates::default(),
+    );
     let fields = value.as_object().ok_or(RecoveryError::InvalidCheckpoint)?;
     let reference_fields = reference
         .as_object()
@@ -196,10 +205,6 @@ fn verify_counters(check: &SearchedReport<'_>) -> Result<(), RecoveryExecutionEr
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     let reported_application_work = application_work(value)?;
     if !cohort.report_details_complete
-        || !matches!(
-            cohort.reason.as_deref(),
-            None | Some("aggregate_application_unresolved" | "supported_rule_application_limit")
-        )
         || value.get("search_exhaustive_within_plan")
             != Some(&json!(cohort.search_exhaustive_within_plan))
         || candidates > plan.limits.max_candidates
@@ -317,11 +322,24 @@ fn verify_application(
     let application = value
         .get("output_application")
         .ok_or(RecoveryError::InvalidCheckpoint)?;
-    if application.get("uniqueness_established") != Some(&Value::Bool(false))
+    let coverage = verified_coverage(cohort, value)?;
+    let first_limit = value
+        .pointer("/search_limits/0")
+        .map(l2_workbench::protocol::RelationalSearchLimit::deserialize)
+        .transpose()
+        .map_err(|_| RecoveryError::InvalidCheckpoint)?;
+    let reason = coverage
+        .reason()
+        .or_else(|| report::search_reason(cohort.search_exhaustive_within_plan, first_limit));
+    if application.get("coverage") != Some(&json!(coverage))
+        || value.get("application_coverage_complete") != Some(&json!(coverage.complete()))
+        || cohort.application_coverage != Some(coverage)
+        || cohort.reason.as_deref() != reason
+        || application.get("uniqueness_established") != Some(&Value::Bool(false))
         || application.get("terminal_sequence") != Some(&json!("unknown"))
         || application
             .as_object()
-            .is_none_or(|fields| fields.len() != 4)
+            .is_none_or(|fields| fields.len() != 5)
         || number(application, "supported_rules")? != supported
         || retained > supported
         || cohort
@@ -338,6 +356,37 @@ fn verify_application(
         return Err(RecoveryError::InvalidCheckpoint.into());
     }
     Ok(())
+}
+
+fn verified_coverage(
+    cohort: &PreparedRelationalCohort,
+    value: &Value,
+) -> Result<ApplicationCoverage, RecoveryExecutionError> {
+    let entries = |name: &str| {
+        value
+            .get(name)
+            .and_then(Value::as_array)
+            .ok_or(RecoveryError::InvalidCheckpoint)
+    };
+    let indices = entries("retained_rules")?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            matches!(
+                rule.get("status").and_then(Value::as_str),
+                Some("heldout_constraints_satisfied" | "awaiting_across_session_validation")
+            )
+            .then_some(index)
+        });
+    // Prepared checkpoints admit only across-session plans
+    ApplicationCoverage::summarize(
+        cohort.context.input_coverage_complete,
+        indices,
+        true,
+        entries("application_evidence_checks")?,
+        entries("aggregate_parser_checks")?,
+    )
+    .ok_or_else(|| RecoveryError::InvalidCheckpoint.into())
 }
 
 fn application_work(report: &Value) -> Result<usize, RecoveryExecutionError> {
@@ -358,13 +407,37 @@ fn application_work(report: &Value) -> Result<usize, RecoveryExecutionError> {
         .and_then(Value::as_array)
         .ok_or(RecoveryError::InvalidCheckpoint)?;
     for item in evidence {
-        if let Some(fallback) = item.pointer("/details/full_inference_fallback") {
+        if let Some(details) = item.get("details")
+            && let Some(fallback) = details.get("full_inference_fallback")
+        {
             total = total
-                .checked_add(number(fallback, "work_bytes")?)
+                .checked_add(retry_work(details, fallback)?)
                 .ok_or(RecoveryError::InvalidCheckpoint)?;
         }
     }
     Ok(total)
+}
+
+fn retry_work(details: &Value, fallback: &Value) -> Result<usize, RecoveryExecutionError> {
+    let work = number(fallback, "work_bytes")?;
+    let attempted = fallback
+        .get("attempted")
+        .and_then(Value::as_bool)
+        .ok_or(RecoveryError::InvalidCheckpoint)?;
+    if !attempted && work != 0 {
+        return Err(RecoveryError::InvalidCheckpoint.into());
+    }
+    if details.get("primary_header_assessment").is_some() {
+        // Cold full-input inference already consumed search work during ranking
+        if work > number(details, "work_bytes")? || fallback.get("admitted_work_bytes").is_some() {
+            return Err(RecoveryError::InvalidCheckpoint.into());
+        }
+        return Ok(0);
+    }
+    if attempted && work > number(fallback, "admitted_work_bytes")? {
+        return Err(RecoveryError::InvalidCheckpoint.into());
+    }
+    Ok(work)
 }
 
 fn verify_reported_positives(
@@ -451,3 +524,7 @@ fn number(value: &Value, field: &str) -> Result<usize, RecoveryExecutionError> {
         .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| RecoveryError::InvalidCheckpoint.into())
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/workbench/recovery_relational/prepared_checkpoint/application_work.rs"]
+mod application_work_tests;

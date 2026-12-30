@@ -67,7 +67,7 @@ pub(super) fn read_validate(
     limit: usize,
     mem: &MemoryBudget,
 ) -> TestResult {
-    let (exec, cursor) = checkpoint::read(
+    let (exec, mut cursor) = checkpoint::read(
         &mut loaded.case,
         plan,
         policy,
@@ -93,7 +93,9 @@ pub(super) fn assert_gen_restores(
     let mut lease = cache.lease(key)?;
     let mut r = RecoveryResume::new(&mut lease, o, Some(mem));
     r.prepare(&mut orig)?;
-    let mut loaded = r.load()?.ok_or("prior checkpoint did not restore")?;
+    let mut loaded = r
+        .load(&std::env::temp_dir())?
+        .ok_or("prior checkpoint did not restore")?;
     read_validate(
         &mut loaded,
         plan,

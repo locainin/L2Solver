@@ -26,8 +26,8 @@ pub(in crate::workbench::recovery_executor) fn collect_plan(
         .iter()
         .map(|blob| (blob.id.as_str(), blob))
         .collect::<HashMap<_, _>>();
-    let ancestry = TcpAncestryIndex::index_case(case, &node_by_id).map_err(framing_op)?;
-    let (graph_work, native_http_evidence) = case_graph_work(case, &node_by_id)?;
+    let mut ancestry = TcpAncestryIndex::default();
+    let (graph_work, native_http_evidence) = case_graph_work(case, &node_by_id, &mut ancestry)?;
     let mut plan = FramingDiscoveryPlan {
         graph_work,
         case_identity: Some(case.identity()),
@@ -180,6 +180,7 @@ pub(super) fn framing_op(source: impl std::error::Error + 'static) -> RecoveryEx
 fn case_graph_work(
     case: &Case,
     nodes: &HashMap<u64, &Node>,
+    ancestry: &mut TcpAncestryIndex,
 ) -> Result<(usize, NativeHttpEvidenceIndex), RecoveryExecutionError> {
     let node_work = case.nodes().iter().try_fold(0_usize, |total, node| {
         let details_len = case_input::serialized_json_len(
@@ -205,37 +206,43 @@ fn case_graph_work(
     })?;
     let mut native_http_evidence = NativeHttpEvidenceIndex::default();
     let mut edge_work = 0_usize;
-    for edge in case.edges()?.iter() {
-        edge_work = edge_work
-            .checked_add(edge.relation.len())
-            .and_then(|value| value.checked_add(edge.reason.len()))
-            .and_then(|value| value.checked_add(3 * std::mem::size_of::<u64>()))
-            .ok_or_else(graph_work_overflow)?;
-        let Some((target_kind, target)) = (match (edge.relation.as_str(), edge.status) {
-            ("tested_by", EvidenceStatus::Observed) => Some((
-                "application_checks",
-                &mut native_http_evidence.application_checks_by_run,
-            )),
-            ("parsed_as", EvidenceStatus::Hypothesis) => Some((
-                "http_message_candidate",
-                &mut native_http_evidence.message_candidates_by_run,
-            )),
-            _ => None,
-        }) else {
-            continue;
-        };
-        if nodes
-            .get(&edge.from)
-            .is_none_or(|parent| parent.kind != "tcp_byte_run")
-            || nodes
-                .get(&edge.to)
-                .is_none_or(|child| child.kind != target_kind)
-        {
-            continue;
+    // Share the ordered pass between TCP ancestry, HTTP candidates and work accounting
+    for page in case.edge_pages(0, None) {
+        for edge in page.map_err(framing_op)?.iter() {
+            ancestry
+                .index_edge_in_case(edge, case)
+                .map_err(framing_op)?;
+            edge_work = edge_work
+                .checked_add(edge.relation.len())
+                .and_then(|value| value.checked_add(edge.reason.len()))
+                .and_then(|value| value.checked_add(3 * std::mem::size_of::<u64>()))
+                .ok_or_else(graph_work_overflow)?;
+            let Some((target_kind, target)) = (match (edge.relation.as_str(), edge.status) {
+                ("tested_by", EvidenceStatus::Observed) => Some((
+                    "application_checks",
+                    &mut native_http_evidence.application_checks_by_run,
+                )),
+                ("parsed_as", EvidenceStatus::Hypothesis) => Some((
+                    "http_message_candidate",
+                    &mut native_http_evidence.message_candidates_by_run,
+                )),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if nodes
+                .get(&edge.from)
+                .is_none_or(|parent| parent.kind != "tcp_byte_run")
+                || nodes
+                    .get(&edge.to)
+                    .is_none_or(|child| child.kind != target_kind)
+            {
+                continue;
+            }
+            let targets = target.entry(edge.from).or_default();
+            targets.try_reserve(1).map_err(framing_op)?;
+            targets.push(edge.to);
         }
-        let targets = target.entry(edge.from).or_default();
-        targets.try_reserve(1).map_err(framing_op)?;
-        targets.push(edge.to);
     }
     let blob_work = case.blobs().iter().try_fold(0_usize, |total, blob| {
         total

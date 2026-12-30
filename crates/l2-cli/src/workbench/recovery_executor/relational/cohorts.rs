@@ -1,4 +1,5 @@
 use super::{
+    application::ApplicationCoverage,
     publication, search,
     types::{
         OUTPUT_KIND, PreparedRelationalCohort, RelationalDiscoveryContext, RelationalLane,
@@ -71,6 +72,8 @@ impl Executor<'_> {
             self.omissions
                 .push(RecoveryOmission::RelationalTransformAnalysis {
                     source_id,
+                    report_node_id: None,
+                    application_coverage_complete: None,
                     sessions_available,
                     omitted_sessions: cohort.omitted_sessions,
                     omitted_samples: cohort.omitted_samples,
@@ -111,6 +114,8 @@ impl Executor<'_> {
                 source_id: try_clone_string(source_id).map_err(|source| {
                     operational("relational omission source allocation failed", source)
                 })?,
+                report_node_id: None,
+                application_coverage_complete: None,
                 sessions_available: 0,
                 omitted_sessions,
                 omitted_samples,
@@ -276,7 +281,7 @@ impl Executor<'_> {
             publication::publish_prepared_cohorts(case, prepared)
         })?;
         self.record_committed_cohorts(prepared);
-        self.record_relational_omissions(prepared);
+        self.record_relational_omissions(prepared, &committed.report_node_ids);
         for output_node in committed.output_node_ids {
             self.enqueue_root(output_node, OUTPUT_KIND)?;
         }
@@ -344,8 +349,13 @@ impl Executor<'_> {
         }
     }
 
-    fn record_relational_omissions(&mut self, prepared: &[PreparedRelationalCohort]) {
-        for cohort in prepared {
+    fn record_relational_omissions(
+        &mut self,
+        prepared: &[PreparedRelationalCohort],
+        report_node_ids: &[u64],
+    ) {
+        // Publication creates exactly one report per cohort, in preparation order
+        for (cohort, &report_node_id) in prepared.iter().zip(report_node_ids) {
             if cohort.reason.as_deref() == Some("insufficient_independent_sessions")
                 && cohort.context.input_coverage_complete
                 && cohort.context.omitted_sessions == 0
@@ -370,9 +380,13 @@ impl Executor<'_> {
                     sessions_available: cohort.context.sessions_available,
                     omitted_sessions: cohort.context.omitted_sessions,
                     omitted_samples: cohort.context.omitted_samples,
-                    omitted_rules: usize::from(
-                        cohort.reason.as_deref() == Some("supported_rule_application_limit"),
-                    ),
+                    report_node_id: Some(report_node_id),
+                    application_coverage_complete: cohort
+                        .application_coverage
+                        .map(ApplicationCoverage::complete),
+                    omitted_rules: cohort
+                        .application_coverage
+                        .map_or(0, |coverage| coverage.retention_limited_rules),
                     candidate_limit_remaining: cohort.candidate_limit_remaining,
                     locator_candidate_limit_remaining: cohort.locator_candidate_limit_remaining,
                     work_bytes_remaining: cohort.work_bytes_remaining,

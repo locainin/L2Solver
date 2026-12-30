@@ -1,6 +1,6 @@
 use super::profiles::invalid_policy;
 use crate::workbench::recovery_executor::{
-    RecoveryExecutionError, RecoveryPlan,
+    FirstNode, RecoveryExecutionError, RecoveryPlan, case_index_memory,
     case_scan::CaseScanWorkBounds,
     framing_discovery::{
         FramingDiscoveryPlan, case_max_cohort_input_bytes, case_work_bound,
@@ -23,7 +23,6 @@ use l2_workbench::{
         xor::{XOR_MAX_CANDIDATES, xor_proposal_scan_work_bound},
     },
 };
-use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(super) struct SourceWorkProfile {
@@ -31,31 +30,6 @@ pub(super) struct SourceWorkProfile {
     pub(super) record_phase_work: usize,
     pub(super) unique_bytes: usize,
     pub(super) max_candidate_bytes: usize,
-}
-
-pub(in crate::workbench::recovery_executor) fn seed_nodes(case: &Case) -> Vec<(u64, String)> {
-    let mut nodes: Vec<_> = case
-        .nodes()
-        .iter()
-        .filter_map(|node| {
-            Some((
-                source_priority(&node.kind)?,
-                node.id,
-                node.kind.clone(),
-                node.blob.as_ref()?.clone(),
-            ))
-        })
-        .collect();
-    nodes.sort_by(|left, right| {
-        left.0
-            .cmp(&right.0)
-            .then_with(|| left.3.cmp(&right.3))
-            .then_with(|| left.1.cmp(&right.1))
-    });
-    nodes
-        .into_iter()
-        .map(|(_, node_id, kind, _)| (node_id, kind))
-        .collect()
 }
 
 pub(in crate::workbench::recovery_executor) fn source_priority(kind: &str) -> Option<(u8, u8)> {
@@ -120,16 +94,6 @@ pub(super) fn source_work_profile(
     record_limits: RecordSchemaProposalLimits,
     scan_bounds: CaseScanWorkBounds,
 ) -> Result<SourceWorkProfile, RecoveryExecutionError> {
-    let node_blobs: HashMap<_, _> = case
-        .nodes()
-        .iter()
-        .filter_map(|node| node.blob.as_deref().map(|blob_id| (node.id, blob_id)))
-        .collect();
-    let blob_lengths: HashMap<_, _> = case
-        .blobs()
-        .iter()
-        .map(|blob| (blob.id.as_str(), blob.bytes.len()))
-        .collect();
     let plan = RecoveryPlan {
         discover_transforms: true,
         discover_framing: true,
@@ -143,14 +107,7 @@ pub(super) fn source_work_profile(
             .max(case_max_cohort_input_bytes(framing_plan)?)
             .max(record_case_max_input_bytes(record_plan)?),
     };
-    accumulate_seed_task_work(
-        case,
-        &plan,
-        &node_blobs,
-        &blob_lengths,
-        scan_bounds,
-        &mut profile,
-    )?;
+    accumulate_seed_task_work(case, &plan, scan_bounds, &mut profile)?;
     reserve_discovery_phase_work(
         case,
         framing_plan,
@@ -165,45 +122,49 @@ pub(super) fn source_work_profile(
 fn accumulate_seed_task_work(
     case: &Case,
     plan: &RecoveryPlan,
-    node_blobs: &HashMap<u64, &str>,
-    blob_lengths: &HashMap<&str, usize>,
     scan_bounds: CaseScanWorkBounds,
     profile: &mut SourceWorkProfile,
 ) -> Result<(), RecoveryExecutionError> {
-    let mut scheduled = HashMap::<&str, Vec<RecoveryTask>>::new();
-    // Count the same root task identities that the default executor queues
-    for (node_id, kind) in seed_nodes(case) {
-        let blob_id = node_blobs
-            .get(&node_id)
-            .copied()
-            .ok_or(RecoveryError::UnknownEvidenceNode { node_id })?;
-        let input_length = blob_lengths.get(blob_id).copied().ok_or_else(|| {
-            invalid_policy("a retained byte-source node references no stored blob")
-        })?;
-        let scheduled_tasks = scheduled.entry(blob_id).or_default();
-        let xor_work = xor_source_work(case, node_id, &kind, input_length, scan_bounds.framing)?;
+    // The default plan has no caller-supplied framing rules. All sources
+    // share its task templates, but each one contributes context and XOR work
+    let mut memory = case_index_memory::new(case.memory_budget())?;
+    let mut scheduled = FirstNode::<32>::default();
+    for node in case.nodes() {
+        let (Some(_), Some(blob_id)) = (source_priority(&node.kind), node.blob.as_deref()) else {
+            continue;
+        };
+        let digest = blob_id
+            .strip_prefix("sha256:")
+            .and_then(l2_workbench::parse_sha256_digest)
+            .ok_or(RecoveryError::InvariantFailure)?;
+        let input_length = case
+            .blob(blob_id)
+            .ok_or_else(|| invalid_policy("a retained byte-source node references no stored blob"))?
+            .bytes
+            .len();
+        let first = scheduled.get(&digest)?.is_none();
+        let xor_work =
+            xor_source_work(case, node.id, &node.kind, input_length, scan_bounds.framing)?;
         profile.task_work = profile
             .task_work
             .checked_add(xor_work)
             .ok_or(RecoveryError::InvariantFailure)?;
-        if scheduled_tasks.is_empty() {
+        if first {
+            scheduled.insert(digest, node.id, &mut memory)?;
             profile.unique_bytes = profile
                 .unique_bytes
                 .checked_add(input_length)
                 .ok_or_else(|| invalid_policy("unique source byte work cannot be represented"))?;
         }
-        for task in task_templates_for_node(plan, &kind, true) {
+        for task in task_templates_for_node(plan, &node.kind, true) {
             let context_sensitive = matches!(task, RecoveryTask::TransformDiscovery);
-            if !context_sensitive && scheduled_tasks.contains(&task) {
+            if !context_sensitive && !first {
                 continue;
             }
             profile.task_work = profile
                 .task_work
                 .checked_add(task_input_bytes(input_length, &task)?)
                 .ok_or_else(|| invalid_policy("fundamental source work cannot be represented"))?;
-            if !context_sensitive {
-                scheduled_tasks.push(task);
-            }
         }
     }
     Ok(())
@@ -316,3 +277,7 @@ pub(super) fn checked_work_sum(parts: &[usize]) -> Result<usize, RecoveryExecuti
         })
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/workbench/recovery_policy_roots.rs"]
+mod root_tests;

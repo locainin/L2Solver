@@ -134,3 +134,54 @@ fn service_failure_is_atomic() -> Result<(), Box<dyn Error>> {
     assert_eq!(case, original);
     Ok(())
 }
+
+#[test]
+fn indexed_run_retains_rejection_and_short_tail() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let mut bytes = Vec::new();
+    for sequence in 0..=4 {
+        // Each frame has its own count field. One count cannot be satisfied
+        bytes.push(if sequence == 2 { 2 } else { 1 });
+        add_record(&mut bytes, sequence);
+    }
+    bytes.push(1);
+    let mut case = Case::new();
+    let input = case.add_bytes_node("tcp_byte_run", &bytes, Vec::new(), json!({}))?;
+    let blob = find_node(&case, input)?.blob.clone().ok_or("input")?;
+    let receipt = case.add_node(
+        "custom_protocol_framing_receipt",
+        None,
+        Vec::new(),
+        json!({
+            "input_node":input, "frame_width":8, "frame_count":5, "input_length":bytes.len(),
+            "status":"incomplete_tail", "trailing":{"start":40, "end":41}
+        }),
+    )?;
+    let schema = serde_json::from_slice(schema_bytes())?;
+    for (width, count, selected) in [(8, 5, 5), (8, 5, 4), (4, 10, 10)] {
+        let run = case.add_node(service::RecordRun::KIND, Some(&blob), Vec::new(), json!({
+            "input_node":input, "receipt_node":receipt, "frame_width":width, "frame_count":count,
+            "selected":selected, "selector":null
+        }))?;
+        let analysis = super::analysis::analyze_recovery(
+            &case,
+            &[run],
+            None,
+            &schema,
+            RecordLimits::default(),
+        );
+        if width != 8 || selected != 5 {
+            assert!(analysis.is_err(), "forged run was accepted");
+            continue;
+        }
+        let analysis = analysis?;
+        assert_eq!(analysis.assembly_input_indexes, [0, 1, 3, 4]);
+        assert_eq!(analysis.rejected_inputs.len(), 1);
+        let parsed: Value = serde_json::from_slice(&analysis.receipt)?;
+        assert_eq!(parsed.pointer("/inputs/2/frame_index"), Some(&json!(2)));
+        assert!(parsed.pointer("/inputs/2/parse_error").is_some());
+        assert_eq!(parsed.pointer("/inputs/4/frame_index"), Some(&json!(4)));
+        assert!(parsed.pointer("/inputs/4/parse").is_some());
+    }
+    Ok(())
+}

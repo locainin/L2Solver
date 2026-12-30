@@ -5,12 +5,12 @@ use crate::workbench::recovery_executor::{
     relational::{
         AppliedOutput, DecodedFrameOutput, GateAssessment, PreparedRelationalCohort,
         RAW_RUN_FRAMING_RULE, RelationalDiscoveryContext, RelationalLane,
-        application::CandidateApplication,
+        application::{ApplicationCoverage, CandidateApplication},
         check_cancelled,
         history::RelationalReplayHistories,
         invalid_policy, operational,
         record_gate::{AcceptedRecordSchema, StructuralEvidence},
-        report::{budget_report, insufficient_sessions_report, report_json},
+        report::{budget_report, insufficient_sessions_report, report_json, search_reason},
         reserve_exact,
     },
 };
@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(in crate::workbench::recovery_executor::relational) struct CohortSearchResult {
     report_value: Value,
+    application_coverage: Option<ApplicationCoverage>,
     report_details_complete: bool,
     exhaustive: bool,
     candidate_remaining: usize,
@@ -238,6 +239,7 @@ pub(in crate::workbench::recovery_executor::relational) fn finish_cohort(
         producer_memory: result.producer_memory,
         published_rules: result.published_rules,
         history_used: result.history_used,
+        application_coverage: result.application_coverage,
         report_details_complete: result.report_details_complete,
         search_exhaustive_within_plan: result.exhaustive,
         candidate_limit_remaining: result.candidate_remaining,
@@ -262,6 +264,7 @@ const fn preflight_result(
         locator_remaining,
         used_work: 0,
         scanned_input_bytes: 0,
+        application_coverage: None,
         reason: Some(reason),
         outputs: Vec::new(),
         decoded_frames: Vec::new(),
@@ -359,15 +362,7 @@ pub(in crate::workbench::recovery_executor::relational) fn finish_evaluation(
     } else {
         Vec::new()
     };
-    let mut report_value = report_json(
-        context,
-        &report,
-        search_plan,
-        applications.supported_rules,
-        applications.applied_rules,
-        &applications.aggregate_parser_checks,
-        &applications.application_evidence_checks,
-    );
+    let mut report_value = report_json(context, &report, search_plan, &applications);
     if context.lane == RelationalLane::Incremental {
         let fields = report_value
             .as_object_mut()
@@ -388,7 +383,13 @@ pub(in crate::workbench::recovery_executor::relational) fn finish_evaluation(
         locator_remaining: report.locator_candidate_limit_remaining,
         used_work: applications.used_work,
         scanned_input_bytes: sample_bytes,
-        reason: applications.reason,
+        application_coverage: Some(applications.coverage),
+        reason: applications.coverage.reason().or_else(|| {
+            search_reason(
+                report.search_exhaustive_within_plan,
+                report.search_limits.first().copied(),
+            )
+        }),
         outputs: applications.outputs,
         decoded_frames: applications.decoded_frames,
         accepted_schemas: applications.accepted_schemas,

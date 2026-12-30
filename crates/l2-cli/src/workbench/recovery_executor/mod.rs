@@ -23,7 +23,9 @@ mod execution_state;
 #[path = "../../../tests/workbench/recovery_executor_state.rs"]
 mod execution_state_tests;
 mod expansion;
+mod first_node;
 mod format;
+mod frame_queue;
 mod framing;
 mod framing_discovery;
 #[cfg(test)]
@@ -77,6 +79,7 @@ pub(super) use super::{decode::service::DecodeBatchLimits, expand::ExpansionLimi
 #[cfg(test)]
 use case_scan::CaseIndexScanLedger;
 use discovery::TransformDiscoveryState;
+pub(super) use first_node::FirstNode;
 #[cfg(test)]
 use l2_workbench::evidence::EvidenceStatus;
 use l2_workbench::{
@@ -100,9 +103,9 @@ pub use resume::RecoveryResume;
 pub use runner::recover_case;
 pub use runner::recover_case_with_job;
 use runner::{
-    CONTEXT_REASON, CaseIndex, CaseIndexCursor, ContextualDecodingViewKey, DERIVED_REASON,
-    Executor, PROPOSED_BY_REASON, RECORD_SCHEMA_SELECTED_FROM_REASON, RESULT_REASON,
-    contextual_view_key, record_candidate_progress,
+    CONTEXT_REASON, CaseIndex, CaseIndexCursor, DERIVED_REASON, Executor, PROPOSED_BY_REASON,
+    RECORD_SCHEMA_SELECTED_FROM_REASON, RESULT_REASON, contextual_view_key,
+    record_candidate_progress,
 };
 #[cfg(test)]
 use runner::{
@@ -110,5 +113,3 @@ use runner::{
     execute_executor, execute_internal, finish_executor, new_executor, report_details_complete,
     search_exhaustive_within_plan,
 };
-#[cfg(test)]
-use std::collections::BTreeSet;

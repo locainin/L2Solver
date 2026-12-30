@@ -38,21 +38,23 @@ fn duplicate_index_observations_do_not_increase_retained_admission() -> Result<(
     index.refresh(&case)?;
     drop(held);
     assert_eq!(memory.snapshot()?.used(MemoryClass::Executor), retained);
-    assert_eq!(index.contextual_decoding_views.len(), 1);
-    assert_eq!(index.decoding_outputs.get(&input), Some(&output));
+    let blob = case
+        .node(output)
+        .and_then(|n| n.blob.as_deref())
+        .ok_or("output blob")?;
+    let key = contextual_view_key(blob, input, input)?;
+    assert_eq!(index.contextual_decoding_views.get(&key)?, Some(output));
     assert_eq!(
-        index.validated_range_inputs(output).map(BTreeSet::len),
-        Some(1)
+        index.decoding_outputs.get(&input.to_le_bytes())?,
+        Some(output)
     );
+    assert_eq!(index.validated_range_inputs(output, 0, 0)?.len(), 1);
 
     let another = case.add_bytes_node("input", b"new", Vec::new(), json!({}))?;
     add_edge(&mut case, another, output, "validated_range", "new input")?;
     index.refresh(&case)?;
     assert!(memory.snapshot()?.used(MemoryClass::Executor) > retained);
-    assert_eq!(
-        index.validated_range_inputs(output).map(BTreeSet::len),
-        Some(2)
-    );
+    assert_eq!(index.validated_range_inputs(output, 0, 0)?.len(), 2);
     Ok(())
 }
 
@@ -167,5 +169,127 @@ fn relational_lineage_index_updates_only_for_committed_decoded_frames() -> Resul
     index.refresh(&case)?;
     assert!(index.has_relational_frames);
     assert!(CaseIndex::new(&case)?.has_relational_frames);
+    Ok(())
+}
+
+#[test]
+fn validated_inputs_spill_in_sorted_distinct_pages() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::{
+        evidence::Edge,
+        job::{MemoryBudget, MemoryClass},
+    };
+
+    let mut case = Case::new();
+    let receipt = case.add_node("receipt", None, Vec::new(), json!({}))?;
+    let other = case.add_node("other", None, Vec::new(), json!({}))?;
+    let mut inputs = Vec::new();
+    for _ in 0..10_000 {
+        inputs.push(case.add_node("source", None, Vec::new(), json!({}))?);
+    }
+    for &id in inputs.iter().rev() {
+        case.add_edge(Edge {
+            from: id,
+            to: receipt,
+            relation: "validated_range".into(),
+            status: EvidenceStatus::Observed,
+            reason: "verified".into(),
+        })?;
+    }
+    for &to in &[receipt, other] {
+        case.add_edge(Edge {
+            from: other,
+            to,
+            relation: "validated_range".into(),
+            status: EvidenceStatus::Observed,
+            reason: "verified".into(),
+        })?;
+    }
+    let memory = MemoryBudget::new(2 << 20);
+    let mut index = CaseIndex::with_memory(CaseIndexScanLedger::new()?, Some(&memory))?;
+    index.initialize(&case)?;
+    let before = memory.snapshot()?.used(MemoryClass::Executor);
+    for &id in &inputs {
+        case.add_edge(Edge {
+            from: id,
+            to: receipt,
+            relation: "validated_range".into(),
+            status: EvidenceStatus::Observed,
+            reason: "repeat".into(),
+        })?;
+    }
+    index.refresh(&case)?;
+    assert_eq!(memory.snapshot()?.used(MemoryClass::Executor), before);
+    let mut found = Vec::new();
+    loop {
+        let page = index.validated_range_inputs(
+            receipt,
+            found.last().copied().unwrap_or(0),
+            found.len(),
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 1024);
+        found.extend(page);
+    }
+    inputs.insert(0, other);
+    assert_eq!(found, inputs);
+    assert_eq!(index.validated_range_inputs(other, 0, 0)?, [other]);
+    assert!(before < 1 << 20);
+    Ok(())
+}
+
+#[test]
+fn decoding_indexes_restore_with_a_fixed_admission() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::{evidence::Edge, job::MemoryBudget};
+
+    let mut case = Case::new();
+    let input = case.add_bytes_node("input", b"source", vec![], json!({}))?;
+    for serial in 0..9_000 {
+        let receipt = case.add_node("receipt", None, vec![], json!({}))?;
+        let output = case.add_bytes_node(
+            "decoding_output",
+            b"shared",
+            vec![],
+            json!({"shared_transform_receipt": receipt, "source_input_node": input}),
+        )?;
+        case.add_edge(Edge {
+            from: receipt,
+            to: output,
+            relation: "produced".into(),
+            status: EvidenceStatus::Observed,
+            reason: serial.to_string(),
+        })?;
+    }
+    let cursor = CaseIndex::new(&case)?.checkpoint_cursor();
+    let memory = MemoryBudget::new(4 << 20);
+    let mut restored = CaseIndex::restore_from_checkpoint(&case, cursor, Some(&memory), false)?;
+    // Later witnesses must not replace the original output, even across a spill
+    let extra = case.add_bytes_node("decoding_output", b"later", vec![], json!({}))?;
+    case.add_edge(Edge {
+        from: 2,
+        to: extra,
+        relation: "produced".into(),
+        status: EvidenceStatus::Observed,
+        reason: "second".into(),
+    })?;
+    restored.refresh(&case)?;
+    let blob = case
+        .node(3)
+        .and_then(|node| node.blob.as_deref())
+        .ok_or("missing output")?;
+    for receipt in [2u64, 8192, 8194, 18_000] {
+        let key = contextual_view_key(blob, receipt, input)?;
+        assert_eq!(
+            restored.contextual_decoding_views.get(&key)?,
+            Some(receipt + 1)
+        );
+        assert_eq!(
+            restored.decoding_outputs.get(&receipt.to_le_bytes())?,
+            Some(receipt + 1)
+        );
+    }
+    drop(restored);
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
     Ok(())
 }

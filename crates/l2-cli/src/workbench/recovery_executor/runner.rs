@@ -3,10 +3,9 @@
 mod case_index;
 mod execute;
 mod executor;
+mod publication;
 
-pub(super) use case_index::{
-    CaseIndex, CaseIndexCursor, ContextualDecodingViewKey, contextual_view_key,
-};
+pub(super) use case_index::{CaseIndex, CaseIndexCursor, contextual_view_key};
 #[cfg(test)]
 pub use execute::recover_case;
 pub use execute::recover_case_with_job;

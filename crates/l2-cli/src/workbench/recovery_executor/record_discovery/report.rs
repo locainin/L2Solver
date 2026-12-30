@@ -1,8 +1,11 @@
+mod application;
 pub(in crate::workbench::recovery_executor) mod checkpoint;
 mod enqueue;
 mod execute;
 mod family;
 mod format;
+mod indexed;
+mod training;
 mod types;
 
 use super::analysis::reports as strategy_reports;

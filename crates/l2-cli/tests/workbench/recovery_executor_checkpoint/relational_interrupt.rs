@@ -40,6 +40,15 @@ fn options() -> RecoveryOptions {
     }
 }
 
+// Late saves stage a complete replacement alongside the committed graph.
+// Give full recovery the CLI cache capacity independently of live memory
+fn full_checkpoint_options() -> RecoveryOptions {
+    RecoveryOptions {
+        cache_max_bytes: RecoveryOptions::default().cache_max_bytes,
+        ..options()
+    }
+}
+
 fn relational_stage_key() -> TestResult<StageKey> {
     stage_key("relational_cursor_crash", "c", &json!({"profile":"normal"}))
 }
@@ -154,9 +163,24 @@ impl Fixture {
     }
 }
 
+fn evidence_bytes(case: &Case) -> TestResult<Vec<u8>> {
+    if case.relationship_limit() != l2_workbench::evidence::MAX_PAGED_EDGES {
+        return Ok(case.to_json()?);
+    }
+    let mut bytes = Vec::new();
+    l2_workbench::evidence::write_published_case(
+        case,
+        &json!({"kind":"test"}),
+        1,
+        &mut bytes,
+        None,
+    )?;
+    Ok(bytes)
+}
+
 struct ReferenceRun {
     // Both signal paths compare against the same validated, immutable bytes
-    json: Vec<u8>,
+    evidence: Vec<u8>,
     expected: RecoveryExecutionOutcome,
     work: Value,
 }
@@ -183,7 +207,7 @@ impl ReferenceRun {
         );
         let work = work_json(&scope)?;
         Ok(Self {
-            json: uninterrupted.to_json()?,
+            evidence: evidence_bytes(&uninterrupted)?,
             expected,
             work,
         })
@@ -195,7 +219,7 @@ impl ReferenceRun {
         attempt: &Attempt,
         kind: CacheFallbackKind,
     ) -> TestResult {
-        assert_eq!(case.to_json()?, self.json);
+        assert_eq!(evidence_bytes(case)?, self.evidence);
         assert_eq!(work_json(&attempt.scope)?, self.work);
         assert!(
             attempt
@@ -260,12 +284,26 @@ impl ReferenceRun {
 #[ignore = "run by the interruption tests"]
 fn relational_checkpoint_crash_child() -> TestResult {
     let root = std::env::var_os(CHILD_ROOT).ok_or("missing relational checkpoint child root")?;
-    let (root, opts, key) = (Path::new(&root), options(), relational_stage_key()?);
+    let (root, key) = (Path::new(&root), relational_stage_key()?);
+    let workspace = root.join("workspace");
+    let dedicated = workspace.is_dir();
+    let opts = if dedicated {
+        full_checkpoint_options()
+    } else {
+        options()
+    };
     let (mut case, _) = build_fixture_case()?;
     let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+    if dedicated && cfg!(target_pointer_width = "64") {
+        case.enable_paged_relationships();
+    }
     let worker = admit_case(&mut case, &mem)?;
-    let cache = open_cache_with_budget(root, opts.cache_max_bytes, &mem)?
-        .with_memory_scope(worker.budget())?;
+    let cache = if dedicated {
+        Cache::open_job(&workspace, mem.clone())?
+    } else {
+        open_cache_with_budget(root, opts.cache_max_bytes, &mem)?
+    }
+    .with_memory_scope(worker.budget())?;
     let job = Job::with_memory_budget("relational checkpoint child", worker.budget());
     let handler = l2_cli::job_ui::CancellationHandler::install()?;
     let _active = handler.activate(job.clone())?;
@@ -322,6 +360,7 @@ impl Interrupted {
         let committed = child::run_interrupted_child(root.path(), interruption)?;
         let mem = MemoryBudget::new(AGGREGATE_MEMORY);
         let cache = open_cache_with_budget(root.path(), fixture.options.cache_max_bytes, &mem)?;
+        assert!((1..=options().cache_max_bytes).contains(&cache.stats()?.entry_bytes));
         Ok(Self {
             cache,
             mem,
@@ -333,7 +372,12 @@ impl Interrupted {
 
 #[test]
 fn interrupted_populated_relational_search_resumes_committed_candidates() -> TestResult {
-    let fixture = Fixture::new()?;
+    // Both children commit with the original 128 MiB cache. Reopen those
+    // exact checkpoints with room for overlapping generations on long runs
+    let fixture = Fixture {
+        options: full_checkpoint_options(),
+        ..Fixture::new()?
+    };
     let [killed, interrupted] = run_pair([Interruption::Kill, Interruption::Interrupt], |mode| {
         Interrupted::prepare(&fixture, mode)
     })?;
@@ -384,7 +428,7 @@ fn interrupted_populated_relational_search_resumes_committed_candidates() -> Tes
         )?;
         let actual = attempt.result?;
         assert_eq!(attempt.restored, Some(committed));
-        assert_eq!(resumed.to_json()?, reference.json);
+        assert_eq!(evidence_bytes(&resumed)?, reference.evidence);
         assert_same_outcome_summary(&actual, &reference.expected);
         assert_eq!(
             attempt.scope.work_snapshot()?.counter(Counter::CacheHits),
@@ -429,6 +473,7 @@ fn relational_fixture_respects_its_configured_shared_memory_limit() -> TestResul
         Some(&job),
         Some(worker.budget()),
         None,
+        &std::env::temp_dir(),
     );
     let obs = mem.snapshot()?;
     assert!(obs.peak_bytes <= opts.memory_limit && native.matches(&case)?);
@@ -554,4 +599,64 @@ fn corrupt_inner_cursor(
             Ok(&meta)
         })?;
     Ok((fallback, accepted))
+}
+
+#[test]
+fn workspace_crash_reopens_graph_at_committed_cursor() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let job = root.path().join("workspace");
+    std::fs::create_dir(&job)?;
+    let mut fixture = Fixture {
+        options: full_checkpoint_options(),
+        ..Fixture::new()?
+    };
+    // Cursor restoration and uninterrupted execution must share the same
+    // admission policy, including when the fixture exhausts legacy edge slots
+    if cfg!(target_pointer_width = "64") {
+        fixture.initial.enable_paged_relationships();
+    }
+    let committed = child::run_interrupted_child(root.path(), Interruption::Kill)?;
+    let mem = MemoryBudget::new(AGGREGATE_MEMORY);
+    let cache = Cache::open_job(&job, mem.clone())?;
+    {
+        let lease = cache.lease(&fixture.key)?;
+        let mut active = lease
+            .load_active(checkpoint_limits(&fixture.options))?
+            .ok_or("missing active generation")?;
+        let mut header = [0; 16];
+        active.streams().0.read_exact(&mut header)?;
+        assert_eq!(&header, b"SQLite format 3\0");
+    }
+    let reference = ReferenceRun::build(&fixture, "uninterrupted workspace")?;
+    let mut resumed = fixture.initial.try_clone()?;
+    let attempt = run_resumed(
+        &cache,
+        &fixture.key,
+        &fixture.options,
+        &mem,
+        &mut resumed,
+        "restored workspace",
+        |_| {},
+    )?;
+    assert_same_outcome_summary(&attempt.result?, &reference.expected);
+    assert_eq!(attempt.restored, Some(committed));
+    assert_eq!(evidence_bytes(&resumed)?, reference.evidence);
+    assert_eq!(work_json(&attempt.scope)?, reference.work);
+    // Exercise a late full snapshot even when the periodic timer never fired
+    let limits = l2_workbench::evidence::CaseSnapshotLimits::new(
+        fixture.options.cache_max_bytes,
+        fixture.options.memory_limit,
+    );
+    let bytes = crate::case_snapshot::with_cancellation(None, |cancel| {
+        crate::case_snapshot::database::write_checkpoint(
+            &job,
+            &mut std::io::sink(),
+            &resumed,
+            limits,
+            Some(&mem),
+            cancel,
+        )
+    })?;
+    eprintln!("final workspace graph uses {bytes} bytes");
+    Ok(())
 }

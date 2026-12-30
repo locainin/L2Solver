@@ -10,7 +10,7 @@ use crate::workbench::recovery_executor::{
     evidence::case_evidence_quota,
     framing_discovery::{
         input::{
-            FramingCohortKey, FramingDiscoveryPlan, FramingInput, collect_plan,
+            FramingCohortKey, FramingDiscoveryPlan, FramingInput, HttpChunkLimit, collect_plan,
             range_covered_by_native_messages,
         },
         scan_work,
@@ -28,13 +28,34 @@ use l2_workbench::{
     },
     recovery::{
         BudgetCheck, EnqueueOutcome, RecoveryCandidate, RecoveryError, RecoveryInput,
-        RecoveryResource, RecoveryResult,
+        RecoveryResource, RecoveryResult, proposals::TRANSFORM_PROPOSAL_OPERATION_COUNT,
     },
 };
 use serde_json::json;
 use std::sync::Arc;
 
 const REPORT_KIND: &str = "recovery_framing_discovery_report";
+
+enum NativeProtocol {
+    Http,
+    HttpChunkLimit(HttpChunkLimit),
+    Smtp,
+}
+
+impl NativeProtocol {
+    fn record(self, fields: &mut serde_json::Map<String, serde_json::Value>) {
+        let name = match self {
+            Self::Http => "fast_native_http",
+            Self::Smtp => "fast_native_smtp",
+            Self::HttpChunkLimit(limit) => {
+                fields.insert("http_chunk_limit".into(), json!(limit));
+                "fast_http_chunk_limit"
+            }
+        };
+        fields.insert("framing_policy".into(), json!(name));
+        fields.insert("speculative_wire_framing".into(), json!("excluded"));
+    }
+}
 
 impl Executor<'_> {
     fn framing_discovery_snapshot(
@@ -61,7 +82,7 @@ impl Executor<'_> {
                 }
             };
         };
-        if !snapshot.matches_case(self.case) {
+        if !snapshot.matches_case(self.case)? {
             return Err(RecoveryExecutionError::InvalidPolicy(
                 "framing discovery policy snapshot no longer matches the Case".to_owned(),
             ));
@@ -312,6 +333,14 @@ impl Executor<'_> {
         Ok(())
     }
 
+    // An explicit interpretation needs the regular search even for a validated archive
+    const fn allow_native_framing(&self) -> bool {
+        self.policy.prefer_native_framing
+            && self.plan.recipes.is_empty()
+            && self.plan.framings.is_empty()
+            && self.plan.record_schemas.is_empty()
+    }
+
     pub(in crate::workbench::recovery_executor) fn run_framing_discovery(
         &mut self,
         candidate_id: RecoveryCandidateId,
@@ -344,18 +373,42 @@ impl Executor<'_> {
         )? {
             return Ok(());
         }
-        let bootstrap = run_bootstrap(self.case, &context.inputs, limits)?;
+        let native = if self.allow_native_framing() {
+            if self.try_tar(candidate_id, &origins, &context)? {
+                return Ok(());
+            }
+            self.native_protocol(&context)
+        } else {
+            None
+        };
+        let bootstrap = if native.is_some() {
+            None
+        } else {
+            run_bootstrap(self.case, &context.inputs, limits)?
+        };
+        let negatives = self.short_frame_negatives(&candidate, &context, bootstrap.as_ref())?;
         let report_node = self.retain_framing_report(
             candidate_id,
             &context,
             &origins,
             requested_work,
-            limits,
-            bootstrap.as_ref().map(|execution| &execution.report),
+            native,
+            bootstrap
+                .as_ref()
+                .map(|execution| (execution, negatives.as_ref())),
         )?;
         if let (Some(report_node), Some(execution)) = (report_node, bootstrap.as_ref()) {
             for (input, parent) in context.inputs.iter().zip(&context.parents) {
                 for rule in &execution.execution_plan.surviving_hypotheses {
+                    if negatives.as_ref().is_some_and(|pass| match rule {
+                        l2_workbench::protocol::FramingKind::FixedSize { bytes: 1 } => true,
+                        l2_workbench::protocol::FramingKind::FixedSize { bytes: 2 } => {
+                            pass.pair_frames.is_some()
+                        }
+                        _ => false,
+                    }) {
+                        continue;
+                    }
                     if let Some(parent) = parent {
                         self.enqueue_discovered_framing_derived(
                             *parent,
@@ -372,15 +425,106 @@ impl Executor<'_> {
         Ok(())
     }
 
+    fn short_frame_negatives(
+        &mut self,
+        candidate: &RecoveryCandidate,
+        context: &FramingDiscoveryContext,
+        bootstrap: Option<&FramingBootstrapExecution>,
+    ) -> Result<Option<crate::recovery_ledger::ByteNegatives>, RecoveryExecutionError> {
+        let byte_rule = l2_workbench::protocol::FramingKind::FixedSize { bytes: 1 };
+        let pair_rule = l2_workbench::protocol::FramingKind::FixedSize { bytes: 2 };
+        // Learning requires two disjoint fields plus payload. Pairs additionally
+        // feed a cross-session check, so prove that the frozen transport plan
+        // has only one episode before grouping any of them
+        let pairs = bootstrap
+            .is_some_and(|e| e.execution_plan.surviving_hypotheses.contains(&pair_rule))
+            && self
+                .policy
+                .framing_discovery_plan
+                .as_ref()
+                .is_some_and(|plan| {
+                    let mut inputs = plan.cohorts.values().flatten();
+                    inputs.next().is_some_and(|first| {
+                        inputs.all(|input| input.episode_node_id == first.episode_node_id)
+                    })
+                });
+        // Preserve other widths and any positive or uncertain screening results
+        if (pairs || context.inputs.len() >= 2)
+            && context.parents.iter().all(Option::is_some)
+            && bootstrap
+                .as_ref()
+                .is_some_and(|e| e.execution_plan.surviving_hypotheses.contains(&byte_rule))
+        {
+            let proof = self.check_decoded_bytes(candidate, pairs)?;
+            if pairs && proof.is_none() && context.inputs.len() >= 2 {
+                self.check_decoded_bytes(candidate, false)
+            } else {
+                Ok(proof)
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn proposals_per_frame(&self) -> usize {
+        if !self.plan.discover_transforms {
+            return 0;
+        }
+        self.policy
+            .transform_exploration
+            .proposal_budget
+            .max_candidates
+            .min(TRANSFORM_PROPOSAL_OPERATION_COUNT)
+    }
+
+    fn native_protocol(&self, context: &FramingDiscoveryContext) -> Option<NativeProtocol> {
+        if context.inputs.is_empty()
+            || context.parents.iter().any(Option::is_some)
+            || context.inputs.iter().any(|run| !run.start_known)
+        {
+            return None;
+        }
+        // Receipts are built in input order, omitting runs without HTTP evidence
+        let http = &context.native_http_coverage_receipts;
+        if http.len() == context.inputs.len()
+            && http.iter().zip(&context.inputs).all(|(receipt, run)| {
+                receipt.input_run_node_id == run.node_id && receipt.fully_covers_observed_run
+            })
+        {
+            return Some(NativeProtocol::Http);
+        }
+        // Never narrow a shared cohort on the strength of one response
+        if let [run] = context.inputs.as_slice()
+            && let Some(plan) = &self.policy.framing_discovery_plan
+            && let Some(limit) = plan.http_chunk_limits.get(&run.node_id)
+        {
+            return Some(NativeProtocol::HttpChunkLimit(*limit));
+        }
+        if context.inputs.iter().all(|run| {
+            self.case.blob(&run.blob_id).is_some_and(|blob| {
+                blob.bytes.len() == run.byte_length && super::smtp::complete(&blob.bytes)
+            })
+        }) {
+            return Some(NativeProtocol::Smtp);
+        }
+        None
+    }
+
     fn retain_framing_report(
         &mut self,
         candidate_id: RecoveryCandidateId,
         context: &FramingDiscoveryContext,
         origins: &[u64],
         requested_work: usize,
-        limits: ProtocolLimits,
-        bootstrap: Option<&FramingBootstrapReport>,
+        native: Option<NativeProtocol>,
+        analysis: Option<(
+            &FramingBootstrapExecution,
+            Option<&crate::recovery_ledger::ByteNegatives>,
+        )>,
     ) -> Result<Option<u64>, RecoveryExecutionError> {
+        let limits = ProtocolLimits::default();
+        let execution = analysis.map(|(execution, _)| execution);
+        let bootstrap = execution.map(|execution| &execution.report);
         let full_report =
             build_framing_report(context, &context.inputs, requested_work, limits, bootstrap);
         let (report_bytes, report_truncated) =
@@ -394,12 +538,33 @@ impl Executor<'_> {
         )? {
             return Ok(None);
         }
-        let details = json!({
+        let mut details = json!({
             "case_scope": "current_case",
             "source_id": context.source_id,
             "input_run_count": context.inputs.len(),
             "report_bytes": report_bytes.len(),
         });
+        let fields = details
+            .as_object_mut()
+            .ok_or(RecoveryError::InvariantFailure)?;
+        if let Some(policy) = native {
+            policy.record(fields);
+        }
+        if let Some((_, Some(negatives))) = analysis {
+            fields.insert("single_byte_negatives".into(), json!(negatives));
+        }
+        if let Some(execution) = execution
+            && let Some(share) =
+                crate::workbench::framing_materialize::PreparedFraming::cohort_limit(
+                    self.case,
+                    &context.inputs.iter().map(|input| input.byte_length),
+                    &execution.execution_plan.surviving_hypotheses,
+                    self.framing_discoveries.len(),
+                    self.proposals_per_frame(),
+                )
+        {
+            fields.insert("fixed_frame_share".into(), json!(share));
+        }
         let report_node = match self.receipt_node_bytes_and_finish(
             candidate_id,
             REPORT_KIND,

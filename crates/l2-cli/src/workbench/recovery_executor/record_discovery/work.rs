@@ -6,17 +6,23 @@ pub(super) fn cohort_work_bound(
     key: &RecordCohortKey,
     inputs: &[RecordFrameInput],
     limits: RecordSchemaProposalLimits,
+    borrowed_width: Option<usize>,
 ) -> Option<usize> {
+    let message_count = inputs
+        .len()
+        .checked_add(usize::from(borrowed_width.is_some()))?;
     let total_bytes = inputs
         .iter()
-        .try_fold(0_usize, |total, input| total.checked_add(input.byte_length))?;
+        .try_fold(borrowed_width.unwrap_or_default(), |total, input| {
+            total.checked_add(input.byte_length)
+        })?;
     let cohort_bytes = key
         .scope_json
         .len()
         .checked_add(key.endpoints_json.len())?
         .checked_add(key.framing_rule_json.len())?
         .checked_add(key.source_id.len())?;
-    cohort_work_bound_for_sizes(total_bytes, inputs.len(), cohort_bytes, limits)
+    cohort_work_bound_for_sizes(total_bytes, message_count, cohort_bytes, limits)
 }
 
 pub(in crate::workbench::recovery_executor) fn potential_framing_cohort_work_bound(
@@ -84,7 +90,7 @@ pub(in crate::workbench::recovery_executor) fn case_work_bound(
     plan.cohorts
         .iter()
         .try_fold(plan.graph_work, |total, (key, inputs)| {
-            let Some(bound) = cohort_work_bound(key, inputs, limits) else {
+            let Some(bound) = cohort_work_bound(key, inputs, limits, None) else {
                 return Err(RecoveryExecutionError::InvalidPolicy(
                     "record discovery work bound exceeds this platform's address space".to_owned(),
                 ));

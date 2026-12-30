@@ -10,9 +10,8 @@ pub(super) fn assert_derived_framing_reports(
         .nodes()
         .iter()
         .filter(|n| n.kind == "recovery_framing_discovery_report")
-        .filter_map(|n| node_blob_bytes(case, n))
-        .filter_map(|b| serde_json::from_slice(b).ok())
-        .collect();
+        .map(|node| case.read_export_receipt(node.id))
+        .collect::<Result<_, _>>()?;
     let mut ancestry_ids = BTreeSet::new();
     for (ctx, view) in contexts.iter().zip(views) {
         assert_eq!(node_blob_bytes(case, view), Some(ctx.plaintext.as_slice()));
@@ -91,7 +90,7 @@ pub(super) fn assert_derived_framing_and_frames<'a>(
         .collect();
     let mut derived_frames = Vec::new();
     for view in views {
-        let mut frames = frames_for_one_view(case, view.id);
+        let mut frames = frames_for_one_view(case, view.id)?;
         frames.sort_by_key(|f| {
             f.details
                 .get("frame_index")
@@ -219,7 +218,8 @@ pub(super) fn assert_derived_frames_and_records<'a>(
     Ok(())
 }
 
-pub(super) fn assert_tcp_context_ancestry(case: &Case, ctxs: &[TcpContext]) {
+pub(super) fn assert_tcp_context_ancestry(case: &Case, ctxs: &[TcpContext]) -> TestResult<()> {
+    let edges = case.edges()?;
     for c in ctxs {
         assert_eq!(
             case.node(c.run)
@@ -228,16 +228,15 @@ pub(super) fn assert_tcp_context_ancestry(case: &Case, ctxs: &[TcpContext]) {
             Some(c.source_id.as_str())
         );
         assert!(
-            case.edges()
-                .expect("read fixture relationships")
+            edges
                 .iter()
                 .any(|e| e.from == c.episode && e.to == c.direction && e.relation == "contains")
         );
         assert!(
-            case.edges()
-                .expect("read fixture relationships")
+            edges
                 .iter()
                 .any(|e| e.from == c.direction && e.to == c.run && e.relation == "contains")
         );
     }
+    Ok(())
 }

@@ -4,10 +4,7 @@ use crate::workbench::{
         RecoveryExecutionError, RecoveryStage, case_input, tcp_ancestry::TcpAncestryIndex,
     },
 };
-use l2_workbench::{
-    evidence::EvidenceStatus,
-    protocol::{ByteRange, Direction, FramingKind},
-};
+use l2_workbench::protocol::{ByteRange, Direction, FramingKind};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -229,8 +226,8 @@ pub(super) struct ResolvedConversation {
 #[derive(Default)]
 pub(super) struct EdgeIndex {
     pub(super) tcp_ancestry: TcpAncestryIndex,
-    pub(super) receipt_parents_by_frame: HashMap<u64, Vec<(u64, EvidenceStatus)>>,
-    pub(super) selection_report_parents_by_receipt: HashMap<u64, Vec<(u64, EvidenceStatus)>>,
+    pub(super) receipt_parents_by_frame: case_input::ParentIndex,
+    pub(super) selection_report_parents_by_receipt: case_input::ParentIndex,
     pub(super) framing_input_link_counts: HashMap<(u64, u64), usize>,
 }
 

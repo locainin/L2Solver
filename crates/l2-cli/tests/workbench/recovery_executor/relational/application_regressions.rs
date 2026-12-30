@@ -141,3 +141,84 @@ fn duplicate_aggregate_alias_stays_artifact_validated() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn coverage_distinguishes_pending_evidence_and_blockers() -> TestResult {
+    use serde_json::json;
+    let check = |index, status, limit: Option<usize>, retention| {
+        json!({
+            "candidate_index":index, "status":status,
+            "work_limited_at":limit, "retention_limited":retention
+        })
+    };
+    let aggregate = |index, status| json!({"candidate_index":index, "status":status});
+    let checks = [
+        check(0, "pending", None, false),
+        check(1, "pending", Some(0), false),
+        check(2, "contradicted", None, false),
+        check(3, "structurally_supported", None, true),
+        check(4, "contradicted", None, false),
+    ];
+    let aggregates = [
+        aggregate(0, "rejected"),
+        aggregate(1, "unresolved_on_aggregate_work_limit"),
+        aggregate(2, "unresolved_on_aggregate_byte_limit"),
+        aggregate(3, "omitted_on_parser_budget"),
+        aggregate(4, "rejected"),
+    ];
+    let coverage =
+        ApplicationCoverage::summarize(true, 0..5, true, &checks, &aggregates).ok_or("coverage")?;
+    assert_eq!(
+        serde_json::to_value(coverage)?,
+        json!({
+            "input_incomplete":false, "evaluated_rules":1, "pending_evidence_rules":1,
+            "blocked_rules":3, "work_limited_rules":1, "byte_limited_rules":1,
+            "parser_limited_rules":1, "retention_limited_rules":1
+        })
+    );
+    for ((check, aggregate), expected) in checks.iter().zip(&aggregates).zip([
+        Some("application_pending_evidence"),
+        Some("application_work_limit"),
+        Some("application_byte_limit"),
+        Some("application_parser_limit"),
+        None,
+    ]) {
+        let index = usize::try_from(
+            check
+                .get("candidate_index")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or("index")?,
+        )?;
+        let coverage = ApplicationCoverage::summarize(
+            true,
+            std::iter::once(index),
+            true,
+            std::slice::from_ref(check),
+            std::slice::from_ref(aggregate),
+        )
+        .ok_or("single rule")?;
+        assert_eq!(coverage.reason(), expected);
+    }
+    let incomplete = ApplicationCoverage::summarize(false, 0..0, true, &[], &[]).ok_or("input")?;
+    assert_eq!(incomplete.reason(), Some("application_incomplete_input"));
+    Ok(())
+}
+
+#[test]
+fn coverage_rejects_duplicate_and_unrecognized_receipts() {
+    let check = serde_json::json!({"candidate_index":1, "status":"pending",
+        "work_limited_at":null, "retention_limited":false});
+    let aggregate = serde_json::json!({"candidate_index":1, "status":"rejected"});
+    assert!(
+        ApplicationCoverage::summarize(
+            true,
+            1..3,
+            true,
+            &[check.clone(), check.clone()],
+            &[aggregate.clone(), aggregate]
+        )
+        .is_none()
+    );
+    let unknown = serde_json::json!({"candidate_index":1, "status":"unknown_resource_limit"});
+    assert!(ApplicationCoverage::summarize(true, 1..2, true, &[check], &[unknown]).is_none());
+}

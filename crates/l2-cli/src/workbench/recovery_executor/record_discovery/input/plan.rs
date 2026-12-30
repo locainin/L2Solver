@@ -7,7 +7,7 @@ use super::validate::{inspect_frame, resolve_conversation, validate_materializat
 use crate::workbench::recovery_executor::{
     RecoveryExecutionError, RecoveryStage,
     case_input::{
-        self, json_usize, map_with_capacity, push_map_vec, set_with_capacity, vec_with_exact,
+        self, json_usize, map_with_capacity, observe_parent, set_with_capacity, vec_with_exact,
     },
     peer_cohort,
     tcp_ancestry::TcpAncestryError,
@@ -35,7 +35,7 @@ pub(in crate::workbench::recovery_executor) fn collect_input_plan(
 
 pub(in crate::workbench::recovery_executor) fn collect_input_plan_excluding(
     case: &Case,
-    mut is_registered_derived_frame: impl FnMut(u64) -> bool,
+    is_registered_derived_frame: impl FnMut(u64) -> bool,
 ) -> Result<RecordDiscoveryPlan, RecoveryExecutionError> {
     let mut sources = set_with_capacity(
         case.sources().len(),
@@ -43,7 +43,9 @@ pub(in crate::workbench::recovery_executor) fn collect_input_plan_excluding(
         "record discovery source index allocation failed",
     )?;
     sources.extend(case.sources().iter().map(|source| source.id.as_str()));
-    let (edges, edge_scan_work) = index_edges(case)?;
+    let (frames, excluded) = native_frames(case, is_registered_derived_frame)?;
+    let filter = (excluded || frames.is_empty()).then_some(frames.as_slice());
+    let (edges, edge_scan_work) = index_edges(case, filter)?;
     let graph_work = case_input::add_work(
         graph_scan_work(case)?,
         edge_scan_work,
@@ -54,29 +56,32 @@ pub(in crate::workbench::recovery_executor) fn collect_input_plan_excluding(
         ..RecordDiscoveryPlan::default()
     };
     let mut receipt_indexes = map_with_capacity::<(u64, usize), u64>(
-        case.nodes().len(),
+        frames.len(),
         RecoveryStage::RecordDiscovery,
         "record discovery frame index allocation failed",
     )?;
     let mut duplicate_frames = set_with_capacity(
-        case.nodes().len(),
+        frames.len(),
         RecoveryStage::RecordDiscovery,
         "record discovery duplicate index allocation failed",
     )?;
+    // Each observation can reference at most one frame digest, one input
+    // digest and one materialization receipt
     let mut digest_cache = map_with_capacity::<&str, String>(
-        case.blobs().len(),
+        case.blobs().len().min(frames.len().saturating_mul(2)),
         RecoveryStage::RecordDiscovery,
         "record discovery digest cache allocation failed",
     )?;
     let mut receipt_cache = map_with_capacity::<&str, Result<Value, &'static str>>(
-        case.blobs().len(),
+        case.blobs().len().min(frames.len()),
         RecoveryStage::RecordDiscovery,
         "record discovery receipt cache allocation failed",
     )?;
 
-    for frame in case.nodes().iter().filter(|node| {
-        node.kind == "custom_protocol_frame" && !is_registered_derived_frame(node.id)
-    }) {
+    for id in frames {
+        let frame = case
+            .node(id)
+            .ok_or(l2_workbench::recovery::RecoveryError::InvariantFailure)?;
         match collect_frame(
             case,
             frame,
@@ -107,6 +112,31 @@ pub(in crate::workbench::recovery_executor) fn collect_input_plan_excluding(
     Ok(plan)
 }
 
+fn native_frames(
+    case: &Case,
+    mut is_registered_derived_frame: impl FnMut(u64) -> bool,
+) -> Result<(Vec<u64>, bool), RecoveryExecutionError> {
+    // The derived queue already owns its observations. Register eligible IDs
+    // once, in Case order, before sizing indexes for the native pass
+    let mut frames = Vec::new();
+    let mut excluded = false;
+    for frame in case
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == "custom_protocol_frame")
+    {
+        if is_registered_derived_frame(frame.id) {
+            excluded = true;
+        } else {
+            frames
+                .try_reserve(1)
+                .map_err(|error| operational("native record index allocation failed", error))?;
+            frames.push(frame.id);
+        }
+    }
+    Ok((frames, excluded))
+}
+
 pub(in crate::workbench::recovery_executor) fn apply_input_limits(
     mut plan: RecordDiscoveryPlan,
     limits: RecordSchemaProposalLimits,
@@ -120,63 +150,70 @@ pub(in crate::workbench::recovery_executor) fn apply_input_limits(
     Ok(plan)
 }
 
-pub(super) fn index_edges(case: &Case) -> Result<(EdgeIndex, usize), RecoveryExecutionError> {
+pub(super) fn index_edges(
+    case: &Case,
+    frames: Option<&[u64]>,
+) -> Result<(EdgeIndex, usize), RecoveryExecutionError> {
     let mut index = EdgeIndex::default();
     let mut scan_work = 0_usize;
-    for edge in case.edges()?.iter() {
-        index
-            .tcp_ancestry
-            .index_edge_in_case(edge, case)
-            .map_err(|error| {
-                operational("record discovery TCP ancestry allocation failed", error)
-            })?;
-        scan_work = scan_work
-            .checked_add(edge.relation.len())
-            .and_then(|total| total.checked_add(edge.reason.len()))
-            .and_then(|total| total.checked_add(17))
-            .ok_or_else(|| invalid_work("record discovery edge scan work overflowed"))?;
-        if edge.relation == "materialized" {
-            push_map_vec(
-                &mut index.receipt_parents_by_frame,
-                edge.to,
-                (edge.from, edge.status),
-                RecoveryStage::RecordDiscovery,
-                "record discovery receipt index allocation failed",
-                "record discovery receipt edge allocation failed",
-            )?;
-        }
-        if edge.relation == "framing_rule_selected_from" {
-            push_map_vec(
-                &mut index.selection_report_parents_by_receipt,
-                edge.to,
-                (edge.from, edge.status),
-                RecoveryStage::RecordDiscovery,
-                "record discovery selection index allocation failed",
-                "record discovery selection edge allocation failed",
-            )?;
-        }
-        if edge.relation == "framing_tested_by" && edge.status == EvidenceStatus::Observed {
-            let key = (edge.from, edge.to);
-            // Hypothesized links do not consume an observed input slot
-            if !index.framing_input_link_counts.contains_key(&key) {
-                index
-                    .framing_input_link_counts
-                    .try_reserve(1)
-                    .map_err(|error| {
-                        operational("record discovery input-link index allocation failed", error)
-                    })?;
+    for page in case.edge_pages(0, None) {
+        let page = page.map_err(|e| operational("record discovery edge read failed", e))?;
+        for edge in page.iter() {
+            index
+                .tcp_ancestry
+                .index_edge_in_case(edge, case)
+                .map_err(|error| {
+                    operational("record discovery TCP ancestry allocation failed", error)
+                })?;
+            scan_work = scan_work
+                .checked_add(edge.relation.len())
+                .and_then(|total| total.checked_add(edge.reason.len()))
+                .and_then(|total| total.checked_add(17))
+                .ok_or_else(|| invalid_work("record discovery edge scan work overflowed"))?;
+            if frames.is_some_and(<[u64]>::is_empty) {
+                continue;
             }
-            let count = index.framing_input_link_counts.entry(key).or_default();
-            *count = count
-                .checked_add(1)
-                .ok_or_else(|| invalid_work("record discovery input-link count overflowed"))?;
+            if edge.relation == "materialized"
+                && frames.is_none_or(|ids| ids.binary_search(&edge.to).is_ok())
+            {
+                observe_parent(&mut index.receipt_parents_by_frame, edge).map_err(|error| {
+                    operational("record discovery receipt index allocation failed", error)
+                })?;
+            }
+            if edge.relation == "framing_rule_selected_from" {
+                observe_parent(&mut index.selection_report_parents_by_receipt, edge).map_err(
+                    |error| {
+                        operational("record discovery selection index allocation failed", error)
+                    },
+                )?;
+            }
+            if edge.relation == "framing_tested_by" && edge.status == EvidenceStatus::Observed {
+                let key = (edge.from, edge.to);
+                // Hypothesized links do not consume an observed input slot
+                if !index.framing_input_link_counts.contains_key(&key) {
+                    index
+                        .framing_input_link_counts
+                        .try_reserve(1)
+                        .map_err(|error| {
+                            operational(
+                                "record discovery input-link index allocation failed",
+                                error,
+                            )
+                        })?;
+                }
+                let count = index.framing_input_link_counts.entry(key).or_default();
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_work("record discovery input-link count overflowed"))?;
+            }
         }
     }
     Ok((index, scan_work))
 }
 
 fn graph_scan_work(case: &Case) -> Result<usize, RecoveryExecutionError> {
-    let mut work = 0_usize;
+    // Keep scan decisions and downstream work receipts independent of storage
+    let mut work = case.analysis_blob_bytes();
     for node in case.nodes() {
         let details_bytes = case_input::serialized_json_len(
             &node.details,
@@ -210,7 +247,6 @@ fn graph_scan_work(case: &Case) -> Result<usize, RecoveryExecutionError> {
     for blob in case.blobs() {
         work = work
             .checked_add(blob.id.len())
-            .and_then(|total| total.checked_add(blob.bytes.len()))
             .ok_or_else(|| invalid_work("record discovery blob index work overflowed"))?;
     }
     for source in case.sources() {
@@ -377,17 +413,8 @@ fn remove_duplicate_frames(
 }
 
 fn sort_cohorts(plan: &mut RecordDiscoveryPlan) {
-    for inputs in plan.cohorts.values_mut() {
-        inputs.sort_by_key(|input| {
-            (
-                input.session_id,
-                input.session_node_id,
-                input.stream_offset,
-                input.stream_range.start,
-                input.frame_index,
-                input.node_id,
-            )
-        });
+    for (key, inputs) in &mut plan.cohorts {
+        RecordFrameInput::sort_cohort(inputs, &key.origin);
     }
     plan.cohorts.retain(|_, inputs| !inputs.is_empty());
 }

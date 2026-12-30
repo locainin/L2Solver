@@ -27,5 +27,7 @@ use fixtures::{
 mod assertions;
 #[path = "recovery_derived_discovery/fixtures.rs"]
 mod fixtures;
+#[path = "recovery_derived_discovery/paged.rs"]
+mod paged;
 #[path = "recovery_derived_discovery/tests.rs"]
 mod tests;

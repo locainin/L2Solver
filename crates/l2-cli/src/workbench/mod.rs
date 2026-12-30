@@ -32,6 +32,7 @@ mod protocol;
 mod query;
 mod receipt_verification;
 mod records;
+pub use records::service::RecordRun;
 mod recovery_executor;
 mod review;
 mod searches;

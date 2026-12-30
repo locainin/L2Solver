@@ -67,7 +67,6 @@ impl CandidateApplication<'_> {
         status: &'static str,
         maximum: Option<usize>,
     ) {
-        self.application_unresolved = true;
         let mut check = json!({
             "candidate_index":candidate_index,
             "parser_format":format!("{:?}", candidate.rule.parser_format),
@@ -160,11 +159,10 @@ impl CandidateApplication<'_> {
     }
 
     fn record_aggregate_rejection(
-        &mut self,
+        &self,
         validation: &ArtifactValidationOutcome,
     ) -> Result<(), RecoveryExecutionError> {
         let parser_unresolved = matches!(validation, ArtifactValidationOutcome::Omitted { .. });
-        self.application_unresolved |= parser_unresolved;
         if let Some(job) = self.job
             && !parser_unresolved
         {
@@ -272,10 +270,8 @@ impl CandidateApplication<'_> {
             Vec::new()
         };
         let accepted_schema_json = accepted_schema.as_ref().map(accepted_record_schema_json);
-        let actually_retained = if candidate_retained_frames.is_empty() {
-            false
-        } else {
-            self.qualified_rule_count = self.qualified_rule_count.saturating_add(1);
+        let qualified = !candidate_retained_frames.is_empty();
+        let actually_retained = if qualified {
             let candidate_retained_outputs = exact_aggregate_output.into_iter().collect();
             let retained = RetainedRelationalRule {
                 candidate_index,
@@ -287,10 +283,14 @@ impl CandidateApplication<'_> {
                 aggregate_aliases: aggregate_alias.into_iter().collect(),
             };
             self.commit_retained_rule(retained)?
+        } else {
+            false
         };
         self.application_evidence_checks.push(json!({
             "candidate_index":candidate_index,
             "status":status.as_str(),
+            "retention_limited":qualified && !actually_retained,
+            "work_limited_at":assessment.work_limited_at,
             "artifact_validated":actually_retained && status == GateStatus::ArtifactValidated,
             "structurally_supported":actually_retained && status == GateStatus::StructurallySupported,
             "details":assessment.details,
@@ -336,6 +336,7 @@ impl CandidateApplication<'_> {
                     == Some(removed.candidate_index)
                     && let Some(fields) = check.as_object_mut()
                 {
+                    fields.insert("retention_limited".to_owned(), Value::Bool(true));
                     fields.insert("artifact_validated".to_owned(), Value::Bool(false));
                     fields.insert("structurally_supported".to_owned(), Value::Bool(false));
                 }

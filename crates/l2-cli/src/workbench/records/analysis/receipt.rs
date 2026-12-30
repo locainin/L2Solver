@@ -12,6 +12,8 @@ use std::{
 struct InputReceipt<'a> {
     input_index: usize,
     input_node: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_index: Option<usize>,
     input_length: usize,
     input_sha256: &'a str,
     count_source: Option<&'a CountSourceReceipt>,
@@ -94,9 +96,24 @@ pub(super) fn serialize_receipt(
         interpretation: "caller_supplied_record_schema",
     };
 
+    encode(&receipt, report_storage, limits)
+}
+
+pub(super) fn encode(
+    receipt: &impl Serialize,
+    report_storage: usize,
+    limits: RecordLimits,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if report_storage > limits.max_report_bytes {
+        return Err(RecordError::ReportTooLarge {
+            bytes: report_storage,
+            maximum: limits.max_report_bytes,
+        }
+        .into());
+    }
     // Stream directly into a bounded fallible Vec in a single serialization pass
     let mut writer = BoundedReceiptWriter::new(limits.max_report_bytes - report_storage);
-    if let Err(error) = serde_json::to_writer(&mut writer, &receipt) {
+    if let Err(error) = serde_json::to_writer(&mut writer, receipt) {
         if writer.allocation_failed {
             return Err(RecordError::AllocationFailed.into());
         }
@@ -167,14 +184,21 @@ fn build_input_receipts<'a>(
         {
             return Err(RecordError::InvalidReport);
         }
-        let parse_error = rejected
-            .peek()
-            .is_some_and(|item| item.input_index == input_index)
-            .then(|| rejected.next().map(|item| format!("{:?}", item.error)))
-            .flatten();
+        // Multiple logical inputs may share one run node. Verify the rejected
+        // ordinal against its expanded descriptor before committing the receipt
+        let parse_error =
+            if let Some(item) = rejected.next_if(|item| item.input_index == input_index) {
+                if item.input_node_id != input.node || parse.is_some() {
+                    return Err(RecordError::InvalidReport);
+                }
+                Some(format!("{:?}", item.error))
+            } else {
+                None
+            };
         receipts.push(InputReceipt {
             input_index,
             input_node: input.node,
+            frame_index: input.frame_index,
             input_length: input.input_length,
             input_sha256: &input.input_sha256,
             count_source: input.count_source.as_ref(),

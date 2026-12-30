@@ -1,6 +1,7 @@
 //! Explicit repeated-record parsing with durable object and issue receipts
 
 mod analysis;
+mod candidates;
 mod evidence;
 pub mod service;
 

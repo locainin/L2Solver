@@ -1,8 +1,16 @@
+mod content;
+use content::Disposition;
+pub(in crate::workbench) use content::{CheckedRows, ContentScreen, FrameTrace};
 mod input;
+mod paged;
+pub(in crate::workbench) use paged::{PAGE_BYTES, indexed_width, retain_selected};
 
-pub(in crate::workbench) use input::validate_cli_discovered_rule;
+pub(in crate::workbench) use input::{
+    clip_mappings, contextual_bytes, validate_cli_discovered_rule,
+};
 
-use input::{byte_range, clip_mappings, select_input, validate_selection_basis};
+pub(in crate::workbench) use input::SelectionCache;
+use input::{byte_range, select_input};
 use l2_workbench::{
     evidence::{ByteMapping, Case, CheckedByteMappingCursor, Edge, EvidenceError, EvidenceStatus},
     protocol::{self, BoundaryStatus, ByteRange, FrameBoundary, FramingKind},
@@ -49,16 +57,22 @@ impl FramingSelectionBasis {
 }
 
 struct Selection {
+    content_screen: Option<ContentScreen>,
     input_kind: String,
     input_blob: String,
     input_bytes: Vec<u8>,
     mappings: Vec<ByteMapping>,
 }
 
+enum PreparedInput {
+    Individual(Selection),
+    Paged(paged::Pages),
+}
+
 /// Exact output size and verified provenance before frame evidence is committed
 pub(in crate::workbench) struct PreparedFraming {
     input_node: u64,
-    selection: Selection,
+    selection: PreparedInput,
     rule: FramingKind,
     basis: FramingSelectionBasis,
     verified_report_blob: Option<String>,
@@ -67,6 +81,33 @@ pub(in crate::workbench) struct PreparedFraming {
 }
 
 impl PreparedFraming {
+    pub(in crate::workbench) fn individual_bytes(&self) -> Option<&[u8]> {
+        match &self.selection {
+            PreparedInput::Individual(selection) => Some(&selection.input_bytes),
+            PreparedInput::Paged(_) => None,
+        }
+    }
+
+    pub(in crate::workbench) fn record_content_screen(
+        &mut self,
+        mut screen: ContentScreen,
+        work_bytes: usize,
+    ) {
+        if let PreparedInput::Individual(selection) = &mut self.selection {
+            screen.summary.work_bytes = work_bytes;
+            selection.content_screen = Some(screen);
+        }
+    }
+
+    // The stride and occurrence count are established by the same verified
+    // partition. The caller never infers a fixed-size rule from a delimiter
+    pub(in crate::workbench) const fn deferred_partition(&self) -> Option<(usize, usize)> {
+        match &self.selection {
+            PreparedInput::Paged(pages) => pages.deferred_partition(),
+            PreparedInput::Individual(_) => None,
+        }
+    }
+
     pub(in crate::workbench) const fn output_bytes(&self) -> usize {
         self.output_bytes
     }
@@ -86,6 +127,8 @@ struct MaterializationContext<'a> {
 
 #[derive(Serialize)]
 struct FramingReceipt<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_screen: Option<&'a ContentScreen>,
     schema_version: u32,
     input_node: u64,
     input_kind: &'a str,
@@ -121,7 +164,7 @@ pub(in crate::workbench) fn apply_with_basis(
     rule: &FramingKind,
     basis: FramingSelectionBasis,
 ) -> Result<FramingOutcome, Box<dyn Error>> {
-    let prepared = prepare_recovery_with_basis(case, input_node, rule, basis)?;
+    let prepared = prepare_recovery_with_basis(case, input_node, rule, basis, None)?;
     commit_recovery(case, prepared)
 }
 
@@ -131,8 +174,47 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
     input_node: u64,
     rule: &FramingKind,
     basis: FramingSelectionBasis,
+    spill_directory: Option<&std::path::Path>,
 ) -> Result<PreparedFraming, Box<dyn Error>> {
-    let verified_report_blob = validate_selection_basis(case, basis)?;
+    prepare_cached(
+        case,
+        input_node,
+        rule,
+        basis,
+        spill_directory,
+        &mut SelectionCache::default(),
+    )
+}
+
+pub(in crate::workbench) fn prepare_cached(
+    case: &Case,
+    input_node: u64,
+    rule: &FramingKind,
+    basis: FramingSelectionBasis,
+    spill_directory: Option<&std::path::Path>,
+    cache: &mut SelectionCache,
+) -> Result<PreparedFraming, Box<dyn Error>> {
+    let verified_report_blob = cache.validate(case, basis)?;
+    if let Some(directory) = spill_directory
+        && (basis.report_node().is_some()
+            || matches!(
+                rule,
+                FramingKind::FixedSize { bytes: 2.. }
+                    | FramingKind::Delimiter { .. }
+                    | FramingKind::LengthPrefix { .. }
+            ))
+        && let Some(pages) = paged::prepare(case, input_node, rule, basis.report_node(), directory)?
+    {
+        return Ok(PreparedFraming {
+            input_node,
+            rule: rule.clone(),
+            basis,
+            verified_report_blob,
+            output_bytes: pages.len(),
+            required_nodes: pages.required_nodes(),
+            selection: PreparedInput::Paged(pages),
+        });
+    }
     let selection = select_input(case, input_node)?;
     let mut output_bytes = 0_usize;
     // One receipt plus one node per complete frame or trailing range
@@ -154,7 +236,7 @@ pub(in crate::workbench) fn prepare_recovery_with_basis(
     }
     Ok(PreparedFraming {
         input_node,
-        selection,
+        selection: PreparedInput::Individual(selection),
         rule: rule.clone(),
         basis,
         verified_report_blob,
@@ -186,9 +268,13 @@ pub(in crate::workbench) fn commit_recovery(
                 })
             });
             if !unchanged {
-                validate_selection_basis(case, basis)?;
+                SelectionCache::default().validate(case, basis)?;
             }
         }
+        let selection = match selection {
+            PreparedInput::Individual(selection) => selection,
+            PreparedInput::Paged(pages) => return pages.commit(case, input_node, &rule, basis),
+        };
         let materialized = materialize(case, input_node, &selection, &rule)?;
         let receipt_node = add_receipt(case, input_node, &selection, &rule, basis, &materialized)?;
         link_receipt(case, input_node, receipt_node, basis, &materialized)?;
@@ -219,6 +305,7 @@ fn add_receipt(
         &owned_digest
     };
     let receipt = FramingReceipt {
+        content_screen: selection.content_screen.as_ref(),
         schema_version: FRAME_SCHEMA_VERSION,
         input_node,
         input_kind: &selection.input_kind,
@@ -232,24 +319,38 @@ fn add_receipt(
         trailing: materialized.trailing,
         issue_offset: materialized.trailing.map(|range| range.start),
     };
-    let receipt_bytes = serde_json::to_vec(&receipt)?;
-    Ok(case.add_bytes_node(
-        "custom_protocol_framing_receipt",
-        &receipt_bytes,
-        Vec::new(),
-        json!({
-            "representation":"json_blob",
-            "receipt_schema_version":FRAME_SCHEMA_VERSION,
-            "input_node":input_node,
-            "input_length":selection.input_bytes.len(),
-            "input_sha256":input_sha256,
-            "framing_rule":rule,
-            "selection_basis":basis,
-            "status":materialized.status,
-            "frame_count":materialized.nodes.len(),
-            "trailing":materialized.trailing,
-        }),
-    )?)
+    store_receipt(case, &receipt, None)
+}
+
+fn store_receipt(
+    case: &mut Case,
+    receipt: &FramingReceipt<'_>,
+    pages: Option<&paged::Pages>,
+) -> Result<u64, Box<dyn Error>> {
+    let mut details = json!({
+        "representation":"json_blob",
+        "receipt_schema_version":receipt.schema_version,
+        "input_node":receipt.input_node,
+        "input_length":receipt.input_length,
+        "input_sha256":receipt.input_sha256,
+        "framing_rule":receipt.framing_rule,
+        "selection_basis":receipt.selection_basis,
+        "status":receipt.status,
+        "frame_count":receipt.frame_count,
+        "trailing":receipt.trailing,
+    });
+    if let Some(screen) = receipt.content_screen {
+        details
+            .as_object_mut()
+            .ok_or("invalid frame receipt")?
+            .insert("content_screen".into(), json!(screen.summary));
+    }
+    let kind = if let Some(pages) = pages {
+        pages.describe(&mut details)?
+    } else {
+        "custom_protocol_framing_receipt"
+    };
+    Ok(case.add_bytes_node(kind, &serde_json::to_vec(receipt)?, Vec::new(), details)?)
 }
 
 fn link_receipt(
@@ -258,6 +359,48 @@ fn link_receipt(
     receipt_node: u64,
     basis: FramingSelectionBasis,
     materialized: &MaterializedFrames,
+) -> Result<(), Box<dyn Error>> {
+    link_selection(case, input_node, receipt_node, basis)?;
+    for frame in materialized
+        .nodes
+        .iter()
+        .copied()
+        .chain(materialized.tail_node)
+    {
+        link_frame(
+            case,
+            receipt_node,
+            frame,
+            Some(frame) == materialized.tail_node,
+        )?;
+    }
+    Ok(())
+}
+
+fn link_frame(
+    case: &mut Case,
+    receipt_node: u64,
+    frame: u64,
+    tail: bool,
+) -> Result<(), EvidenceError> {
+    add_edge(
+        case,
+        receipt_node,
+        frame,
+        "materialized",
+        if tail {
+            "The receipt records the selected framing rule and exact remaining byte range"
+        } else {
+            "The receipt records the selected framing rule used for this exact byte range"
+        },
+    )
+}
+
+fn link_selection(
+    case: &mut Case,
+    input_node: u64,
+    receipt_node: u64,
+    basis: FramingSelectionBasis,
 ) -> Result<(), Box<dyn Error>> {
     add_edge(
         case,
@@ -273,24 +416,6 @@ fn link_receipt(
             receipt_node,
             "framing_rule_selected_from",
             "The selected framing rule is associated with this retained discovery report",
-        )?;
-    }
-    for frame in &materialized.nodes {
-        add_edge(
-            case,
-            receipt_node,
-            *frame,
-            "materialized",
-            "The receipt records the selected framing rule used for this exact byte range",
-        )?;
-    }
-    if let Some(tail) = materialized.tail_node {
-        add_edge(
-            case,
-            receipt_node,
-            tail,
-            "materialized",
-            "The receipt records the selected framing rule and exact remaining byte range",
         )?;
     }
     Ok(())
@@ -337,7 +462,20 @@ fn materialize(
                     case,
                     &context,
                     range,
-                    SegmentKind::Frame { frame_index },
+                    SegmentKind::Frame {
+                        frame_index,
+                        disposition: selection
+                            .content_screen
+                            .as_ref()
+                            .map(|screen| {
+                                screen
+                                    .children
+                                    .get(frame_index)
+                                    .copied()
+                                    .ok_or("frame screen does not cover every ordinal")
+                            })
+                            .transpose()?,
+                    },
                     &mut cursor,
                 )?;
                 result.nodes.try_reserve(1)?;
@@ -356,13 +494,25 @@ fn materialize(
             }
         }
     }
+    if selection
+        .content_screen
+        .as_ref()
+        .is_some_and(|screen| screen.children.len() != result.nodes.len())
+    {
+        return Err("frame screen exceeds the selected frame sequence".into());
+    }
     Ok(result)
 }
 
 #[derive(Clone, Copy)]
 enum SegmentKind {
-    Frame { frame_index: usize },
-    Tail { status: BoundaryStatus },
+    Frame {
+        frame_index: usize,
+        disposition: Option<Disposition>,
+    },
+    Tail {
+        status: BoundaryStatus,
+    },
 }
 
 fn add_segment(
@@ -374,15 +524,26 @@ fn add_segment(
 ) -> Result<u64, Box<dyn Error>> {
     let bytes = byte_range(&context.selection.input_bytes, range)?;
     let mappings = clip_mappings(&context.selection.mappings, cursor, range.start..range.end)?;
+    store_segment(case, context.input_node, range, segment, bytes, &mappings)
+}
+
+fn store_segment(
+    case: &mut Case,
+    input_node: u64,
+    range: ByteRange,
+    segment: SegmentKind,
+    bytes: &[u8],
+    mappings: &[ByteMapping],
+) -> Result<u64, Box<dyn Error>> {
     let sha256 = l2_workbench::sha256(bytes);
-    let (node_kind, relation, reason, details) = match segment {
-        SegmentKind::Frame { frame_index } => (
+    let (node_kind, relation, reason, mut details) = match segment {
+        SegmentKind::Frame { frame_index, .. } => (
             "custom_protocol_frame",
             "candidate_framed_as",
             FRAMED_REASON,
             json!({
                 "framing_schema_version":FRAME_SCHEMA_VERSION,
-                "input_node":context.input_node,
+                "input_node":input_node,
                 "frame_index":frame_index,
                 "stream_start":range.start,
                 "stream_end":range.end,
@@ -395,7 +556,7 @@ fn add_segment(
             TAIL_REASON,
             json!({
                 "framing_schema_version":FRAME_SCHEMA_VERSION,
-                "input_node":context.input_node,
+                "input_node":input_node,
                 "stream_start":range.start,
                 "stream_end":range.end,
                 "status":status,
@@ -404,9 +565,32 @@ fn add_segment(
             }),
         ),
     };
-    let node = case.add_mapped_bytes_node(node_kind, bytes, &mappings, details)?;
+    if let SegmentKind::Frame {
+        disposition: Some(disposition),
+        ..
+    } = segment
+    {
+        let fields = details.as_object_mut().ok_or("invalid frame details")?;
+        fields.insert(
+            "content_negative".into(),
+            json!(matches!(disposition, Disposition::Negative)),
+        );
+        if let Disposition::Inconclusive {
+            regions,
+            region_bytes,
+        } = disposition
+        {
+            if regions != 0 {
+                fields.insert("omitted_regions".into(), json!(regions));
+            }
+            if region_bytes != 0 {
+                fields.insert("omitted_region_bytes".into(), json!(region_bytes));
+            }
+        }
+    }
+    let node = case.add_mapped_bytes_node(node_kind, bytes, mappings, details)?;
     case.add_edge(Edge {
-        from: context.input_node,
+        from: input_node,
         to: node,
         relation: relation.to_owned(),
         status: EvidenceStatus::Hypothesis,

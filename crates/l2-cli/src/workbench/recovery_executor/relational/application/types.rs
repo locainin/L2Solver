@@ -14,6 +14,7 @@ use l2_workbench::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Default)]
 pub(in crate::workbench::recovery_executor::relational) struct AppliedCandidates {
     pub(in crate::workbench::recovery_executor::relational) outputs: Vec<AppliedOutput>,
     pub(in crate::workbench::recovery_executor::relational) decoded_frames: Vec<DecodedFrameOutput>,
@@ -23,10 +24,9 @@ pub(in crate::workbench::recovery_executor::relational) struct AppliedCandidates
         Vec<(usize, StructuralEvidence)>,
     pub(in crate::workbench::recovery_executor::relational) aggregate_parser_checks: Vec<Value>,
     pub(in crate::workbench::recovery_executor::relational) application_evidence_checks: Vec<Value>,
-    pub(in crate::workbench::recovery_executor::relational) supported_rules: usize,
     pub(in crate::workbench::recovery_executor::relational) applied_rules: usize,
     pub(in crate::workbench::recovery_executor::relational) used_work: usize,
-    pub(in crate::workbench::recovery_executor::relational) reason: Option<&'static str>,
+    pub(in crate::workbench::recovery_executor::relational) coverage: super::ApplicationCoverage,
 }
 
 pub(super) struct AcrossSessionCandidate<'a> {
@@ -129,12 +129,8 @@ pub(in crate::workbench::recovery_executor::relational) struct CandidateApplicat
     pub(super) cohort_work_budget: usize,
     pub(super) replay_work_remaining: usize,
     pub(super) job: Option<&'a Job>,
-    pub(super) supported_rules: usize,
-    pub(super) attempted_rule_count: usize,
-    pub(super) qualified_rule_count: usize,
     pub(super) aggregate_parser_checks: Vec<Value>,
     pub(super) application_evidence_checks: Vec<Value>,
-    pub(super) application_unresolved: bool,
     pub(super) retained_rules: Vec<RetainedRelationalRule>,
     pub(super) structural_evidence: Vec<(usize, StructuralEvidence)>,
     pub(super) retained_frame_bytes: usize,

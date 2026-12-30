@@ -3,6 +3,7 @@
 use super::super::{Executor, RecoveryCandidateId, RecoveryError, RecoveryTask};
 
 pub(super) fn executor(executor: &Executor<'_>) -> Result<(), RecoveryError> {
+    executor.frame_queue.validate(executor)?;
     let coordinator = &executor.coordinator;
     if (executor.snapshot_candidates
         && executor.candidate_ids.len() != coordinator.candidate_count())

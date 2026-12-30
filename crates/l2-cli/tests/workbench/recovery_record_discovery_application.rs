@@ -369,7 +369,7 @@ fn selected_full_session_receipts(
     expected_frames: &[u64],
 ) -> TestResult<Vec<Value>> {
     let mut matching = Vec::new();
-    for receipt_id in selected_record_receipt_ids(case, report_node_id) {
+    for receipt_id in selected_record_receipt_ids(case, report_node_id)? {
         let receipt_node = case
             .node(receipt_id)
             .ok_or("selected record receipt is missing")?;

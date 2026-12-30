@@ -62,6 +62,7 @@ pub(super) fn publish_prepared_cohorts(
     };
     Ok((
         CommittedRelationalOutputs {
+            report_node_ids: report_nodes,
             output_node_ids,
             decoded_record_inputs,
             accepted_record_schemas,
@@ -83,6 +84,7 @@ fn publish_report(
         "work_bytes_remaining":cohort.work_bytes_remaining,
         "search_exhaustive_within_plan":cohort.search_exhaustive_within_plan,
         "report_details_complete":cohort.report_details_complete,
+        "application_coverage_complete":cohort.application_coverage.map(super::application::ApplicationCoverage::complete),
         "source_eligibility_omissions":cohort.context.source_eligibility_omissions,
     });
     let report_node =

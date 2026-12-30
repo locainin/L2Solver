@@ -191,6 +191,7 @@ pub(super) fn merged_base64_transform(
     plaintext: &[u8],
     expected_origins: &BTreeSet<u64>,
 ) -> TestResult<(usize, u64)> {
+    let edges = case.edges()?;
     for (idx, c) in candidates.iter().enumerate() {
         let RecoveryTask::Transform(recipe) = c.task() else {
             continue;
@@ -218,9 +219,7 @@ pub(super) fn merged_base64_transform(
         let produced = case.nodes().iter().any(|n| {
             n.kind == "decoding_output"
                 && node_blob_bytes(case, n) == Some(plaintext)
-                && case
-                    .edges()
-                    .expect("read fixture relationships")
+                && edges
                     .iter()
                     .any(|e| e.from == n.id && e.to == *receipt && e.relation == "derived_from")
         });
@@ -261,26 +260,24 @@ pub(super) fn contextual_outputs<'a>(
     Ok(views)
 }
 
-pub(super) fn frames_for_one_view(case: &Case, view_id: u64) -> Vec<&Node> {
-    case.nodes()
+pub(super) fn frames_for_one_view(case: &Case, view_id: u64) -> TestResult<Vec<&Node>> {
+    let edges = case.edges()?;
+    Ok(case
+        .nodes()
         .iter()
         .filter(|n| {
             n.kind == "custom_protocol_frame"
                 && n.details.get("input_node").and_then(Value::as_u64) == Some(view_id)
-                && case
-                    .edges()
-                    .expect("read fixture relationships")
-                    .iter()
-                    .any(|e| {
-                        e.to == n.id
-                            && e.relation == "materialized"
-                            && case.node(e.from).is_some_and(|r| {
-                                r.details.get("framing_rule").is_some_and(|rule| {
-                                    rule.get("kind").and_then(Value::as_str) == Some("delimiter")
-                                        && rule.get("byte").and_then(Value::as_u64) == Some(0xff)
-                                })
+                && edges.iter().any(|e| {
+                    e.to == n.id
+                        && e.relation == "materialized"
+                        && case.node(e.from).is_some_and(|r| {
+                            r.details.get("framing_rule").is_some_and(|rule| {
+                                rule.get("kind").and_then(Value::as_str) == Some("delimiter")
+                                    && rule.get("byte").and_then(Value::as_u64) == Some(0xff)
                             })
-                    })
+                        })
+                })
         })
-        .collect()
+        .collect())
 }

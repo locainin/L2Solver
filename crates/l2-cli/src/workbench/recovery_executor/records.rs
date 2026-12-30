@@ -1,3 +1,7 @@
+mod paged;
+use paged::IndexedInput;
+pub(super) use paged::PageStep;
+
 use super::super::records as record_service;
 use super::evidence::{add_transaction_edge, add_transaction_links};
 use super::{
@@ -52,6 +56,7 @@ impl Executor<'_> {
         candidate_id: RecoveryCandidateId,
         candidate: &l2_workbench::recovery::RecoveryCandidate,
         schema: &RecordSchema,
+        indexed: Option<IndexedInput>,
     ) -> Result<(), RecoveryExecutionError> {
         let mut input_node_ids = Vec::new();
         let mut origin_node_ids = Vec::new();
@@ -87,7 +92,13 @@ impl Executor<'_> {
                 (self.policy.record_limits.max_input_bytes, 0, input_length),
             );
         }
-        self.run_records(candidate_id, &input_node_ids, &origin_node_ids, schema)
+        self.run_records(
+            candidate_id,
+            &input_node_ids,
+            &origin_node_ids,
+            schema,
+            indexed,
+        )
     }
 
     fn run_records(
@@ -96,8 +107,10 @@ impl Executor<'_> {
         input_node_ids: &[u64],
         origins: &[u64],
         schema: &RecordSchema,
+        indexed: Option<IndexedInput>,
     ) -> Result<(), RecoveryExecutionError> {
-        let Some(prepared) = self.prepare_records(candidate_id, input_node_ids, origins, schema)?
+        let Some(prepared) =
+            self.prepare_records(candidate_id, input_node_ids, origins, schema, indexed)?
         else {
             return Ok(());
         };
@@ -114,7 +127,7 @@ impl Executor<'_> {
         if !self.charge_work(candidate_id, &task, origins, retained_output_bytes)? {
             return Ok(());
         }
-        self.commit_records(candidate_id, input_node_ids, origins, schema, prepared)
+        self.commit_records(candidate_id, origins, schema, prepared)
     }
 
     fn prepare_records(
@@ -123,6 +136,7 @@ impl Executor<'_> {
         input_node_ids: &[u64],
         origins: &[u64],
         schema: &RecordSchema,
+        indexed: Option<IndexedInput>,
     ) -> Result<Option<record_service::service::PreparedRecordService>, RecoveryExecutionError>
     {
         let (remaining_work, work_limit, work_used) = self.record_phase_work_budget()?;
@@ -139,15 +153,21 @@ impl Executor<'_> {
         let mut record_limits = self.policy.record_limits;
         let report_work_limited = remaining_work < record_limits.max_report_bytes;
         record_limits.max_report_bytes = record_limits.max_report_bytes.min(remaining_work);
-        let prepared = record_service::service::prepare_recovery(
-            self.case,
-            &record_service::service::RecordServiceInput {
-                selected_node_ids: input_node_ids,
-                count_sources: None::<&[RecordCountSource]>,
-                schema,
-                limits: record_limits,
-            },
-        );
+        let prepared = if let Some(indexed) = indexed {
+            indexed.and_then(|cursor| {
+                record_service::service::prepare_index(self.case, *cursor, schema, record_limits)
+            })
+        } else {
+            record_service::service::prepare_recovery(
+                self.case,
+                &record_service::service::RecordServiceInput {
+                    selected_node_ids: input_node_ids,
+                    count_sources: None::<&[RecordCountSource]>,
+                    schema,
+                    limits: record_limits,
+                },
+            )
+        };
         match prepared {
             Ok(prepared) => Ok(Some(prepared)),
             Err(error) => self.handle_record_prepare_error(
@@ -221,30 +241,25 @@ impl Executor<'_> {
     fn commit_records(
         &mut self,
         candidate_id: RecoveryCandidateId,
-        input_node_ids: &[u64],
         origins: &[u64],
         schema: &RecordSchema,
         prepared: record_service::service::PreparedRecordService,
     ) -> Result<(), RecoveryExecutionError> {
         let parsed_record_count = prepared.parsed_record_count();
+        let input_count = prepared.input_count();
         let report_nodes = self
             .record_schema_report_links
             .get(&candidate_id)
             .map(|reports| reports.as_slice().to_vec())
             .unwrap_or_default();
         // Caller-supplied schemas keep the existing individual issue evidence
-        let issues = if !report_nodes.is_empty() && !self.plan.record_schemas.contains(schema) {
-            record_service::service::RecordGroupIssues::Receipt
-        } else {
-            record_service::service::RecordGroupIssues::Individual
-        };
+        let inferred = !report_nodes.is_empty() && !self.plan.record_schemas.contains(schema);
         let committed = match self.commit_record_artifacts(
             candidate_id,
-            input_node_ids,
             origins,
             &report_nodes,
             prepared,
-            issues,
+            inferred,
         ) {
             Ok(committed) => committed,
             Err(error) => {
@@ -259,7 +274,7 @@ impl Executor<'_> {
         };
         if let Some(progress) = &self.job {
             progress.parsed_records_committed(parsed_record_count)?;
-            progress.record_input_applications_committed(input_node_ids.len())?;
+            progress.record_input_applications_committed(input_count)?;
         }
         if let Some(links) = self.record_schema_report_links.get_mut(&candidate_id) {
             links.mark_linked(committed.receipt_node_id);
@@ -284,26 +299,37 @@ impl Executor<'_> {
     fn commit_record_artifacts(
         &mut self,
         candidate_id: RecoveryCandidateId,
-        input_node_ids: &[u64],
         origins: &[u64],
         report_nodes: &[u64],
         prepared: record_service::service::PreparedRecordService,
-        issues: record_service::service::RecordGroupIssues,
+        inferred: bool,
     ) -> Result<RecordCommitArtifacts, RecoveryExecutionError> {
-        self.case_transaction_and_finish(candidate_id, |case| {
-            let recovery_outcome = record_service::service::commit_recovery(case, prepared, issues)
+        let export = !self.snapshot_candidates;
+        self.case_transaction_and_finish_with_context(candidate_id, |case, _, index| {
+            let issues = if inferred {
+                record_service::service::RecordGroupIssues::Receipt(&index.record_candidates)
+            } else {
+                record_service::service::RecordGroupIssues::Individual
+            };
+            let input_count = prepared.input_count();
+            let ordered_origins = prepared.ordered_origins();
+            let recovery_outcome = record_service::service::commit_recovery(case, prepared, issues, export)
                 .map_err(map_record_commit_error)?;
             let outcome = &recovery_outcome.outcome;
             let rejected_inputs = &recovery_outcome.rejected_inputs;
             let receipt_node_id = outcome.receipt_node_id;
-            add_transaction_links(
-                case,
-                receipt_node_id,
-                origins,
-                "record_assembly",
-                EvidenceStatus::Observed,
-                "The receipt records the exact supplied schema, input digest, and assembly result",
-            )?;
+            // Paged batches emit their own ordered assembly links. Canonical
+            // result links separately account for every equivalent origin
+            if !ordered_origins {
+                add_transaction_links(
+                    case,
+                    receipt_node_id,
+                    origins,
+                    "record_assembly",
+                    EvidenceStatus::Observed,
+                    "The receipt records the exact supplied schema, input digest, and assembly result",
+                )?;
+            }
             for report_node_id in report_nodes {
                 add_transaction_edge(
                     case,
@@ -316,17 +342,7 @@ impl Executor<'_> {
                     },
                 )?;
             }
-            for rejected in rejected_inputs {
-                let selected_input = input_node_ids
-                    .get(rejected.input_index)
-                    .copied()
-                    .ok_or(RecoveryError::InvariantFailure)?;
-                if selected_input != rejected.input_node_id {
-                    return Err(RecoveryError::InvariantFailure.into());
-                }
-            }
-            let derived =
-                rejected_inputs.is_empty() || rejected_inputs.len() != input_node_ids.len();
+            let derived = rejected_inputs.is_empty() || rejected_inputs.len() != input_count;
             let children = if derived {
                 record_children(case, &outcome.group_node_ids)
             } else {

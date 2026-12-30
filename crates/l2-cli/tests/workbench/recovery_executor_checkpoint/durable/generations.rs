@@ -100,6 +100,80 @@ fn memory_skips_cannot_advance_a_durable_checkpoint() -> TestResult {
 }
 
 #[test]
+fn rejected_evidence_write_keeps_the_last_runnable_generation() -> TestResult {
+    use l2_workbench::recovery::{
+        RecoveryCandidate, RecoveryCandidateState, RecoveryResource, RecoveryResult,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let options = opts(64 * MIB, 128 * MIB, true);
+    let memory = MemoryBudget::new(options.memory_limit);
+    let cache = open_cache_with_budget(tmp.path(), options.cache_max_bytes, &memory)?;
+    let key = stage_key("evidence_admission", "d", &json!({}))?;
+    let mut case = Case::new();
+    case.add_bytes_node(
+        "http_body",
+        &test_support::tiny_png()?,
+        Vec::new(),
+        json!({}),
+    )?;
+    let original = case.to_json()?;
+    let (plan, policy) = (RecoveryPlan::default(), normal_policy(&case)?);
+    let mut lease = cache.lease(&key)?;
+    let mut resume = RecoveryResume::new(&mut lease, &options, Some(&memory));
+    resume.prepare(&mut case)?;
+    let mut exec = crate::workbench::recovery_executor::new_executor(
+        &mut case,
+        &plan,
+        policy.clone(),
+        false,
+        None,
+        Some(&memory),
+    )?;
+    let mut cursor = SchedulerCursor::default();
+    while !matches!(cursor.phase, SchedulerPhase::Running) {
+        assert!(step(&mut exec, &mut cursor)?);
+    }
+    let first = exec.coordinator.peek_next_id().ok_or("no candidate")?;
+    resume.save(&exec, &cursor)?;
+
+    // Leave one byte to force a real admission denial during the candidate write
+    let before = memory.snapshot()?;
+    let held = memory.try_reserve(
+        MemoryClass::Executor,
+        before.limit_bytes - before.used_bytes - 1,
+    )?;
+    while step(&mut exec, &mut cursor)? {}
+    assert!(exec.memory_limited);
+    assert!(matches!(
+        exec.coordinator.candidate(first).map(RecoveryCandidate::state),
+        Some(RecoveryCandidateState::Finished {
+            result: RecoveryResult::ResourceExhausted { resource: RecoveryResource::MemoryBytes, limit, used, requested },
+            ..
+        }) if *limit == 64 * 1024 * 1024 && *used == limit - 1 && *requested > 1
+    ));
+    drop(held);
+    assert_eq!(exec.case.to_json()?, original);
+    // Even after pressure lifts, an exhausted frontier cannot overwrite runnable work
+    resume.save(&exec, &cursor)?;
+    drop(exec);
+    let mut restored = resume.load(tmp.path())?.ok_or("lost generation")?;
+    let (mut retried, mut position) = checkpoint::read(
+        &mut restored.case,
+        &plan,
+        &policy,
+        &restored.state,
+        resume.executor_limit(),
+        Some(&memory),
+    )?;
+    assert_eq!(retried.coordinator.peek_next_id(), Some(first));
+    while step(&mut retried, &mut position)? {}
+    assert!(!retried.memory_limited);
+    assert_eq!(retried.validated_artifacts.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn failed_checkpoint_saves_preserve_the_prior_durable_generation() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let o = opts(64 * MIB, 128 * MIB, true);
@@ -182,7 +256,7 @@ fn oversized_case_checkpoint_preserves_the_prior_generation_and_cache_policy() -
         resume.prepare(exec.case)?;
         assert_eq!(
             resume
-                .load()?
+                .load(&std::env::temp_dir())?
                 .ok_or("no restore")?
                 .case
                 .resource_usage()
@@ -258,7 +332,9 @@ fn historical_case_checkpoint_restores_across_shared_memory_sizes() -> TestResul
         let mut lease = f.cache.lease(&f.key)?;
         let mut resume = RecoveryResume::new(&mut lease, &f.opts, Some(f.worker.budget()));
         resume.prepare(&mut native)?;
-        let mut loaded = resume.load()?.ok_or("checkpoint missing")?;
+        let mut loaded = resume
+            .load(&std::env::temp_dir())?
+            .ok_or("checkpoint missing")?;
         assert_eq!(loaded.case.resource_usage().blob_bytes, 31_311_328);
         assert!(native.checkpoint_prefix()?.matches(&loaded.case)?);
         assert!(f.memory.snapshot()?.used(MemoryClass::Case) > native_charge);
@@ -294,7 +370,10 @@ fn checkpoint_restore_refuses_when_native_and_restored_cases_exceed_the_shared_l
         let mut lease = f.cache.lease(&f.key)?;
         let mut resume = RecoveryResume::new(&mut lease, &o, Some(f.worker.budget()));
         resume.prepare(&mut native)?;
-        let load_err = resume.load().err().ok_or("restore exceeded live budget")?;
+        let load_err = resume
+            .load(&std::env::temp_dir())
+            .err()
+            .ok_or("restore exceeded live budget")?;
         let err = resume
             .invalid(load_err, None)
             .err()
@@ -310,7 +389,14 @@ fn checkpoint_restore_refuses_when_native_and_restored_cases_exceed_the_shared_l
     let mut lease = f.cache.lease(&f.key)?;
     let mut resume = RecoveryResume::new(&mut lease, &f.opts, Some(f.worker.budget()));
     resume.prepare(&mut empty)?;
-    let mut loaded = resume.load()?.ok_or("durable gen did not restore")?;
+    let mut loaded = resume
+        .load(&std::env::temp_dir())?
+        .ok_or("durable gen did not restore")?;
+    // Strict cache validation alone must not grant workspace relationship limits
+    assert_eq!(
+        loaded.case.relationship_limit(),
+        Case::new().relationship_limit()
+    );
     assert_eq!(loaded.case.resource_usage().blob_bytes, 34 * 1024 * 1024);
     read_validate(
         &mut loaded,
@@ -322,5 +408,124 @@ fn checkpoint_restore_refuses_when_native_and_restored_cases_exceed_the_shared_l
     drop((loaded, resume));
     drop(lease);
     assert_eq!(active_generation(&f.cache, &f.key, &f.opts)?, prior);
+    Ok(())
+}
+
+#[test]
+fn fast_workspace_candidates_share_one_checkpoint_interval() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let options = opts(64 * MIB, 128 * MIB, true);
+    let memory = MemoryBudget::new(options.memory_limit);
+    let cache = l2_workbench::job::cache::Cache::open_job(tmp.path(), memory.clone())?;
+    let key = stage_key("short_workspace_steps", "a", &json!({}))?;
+    let mut lease = cache.lease(&key)?;
+    let mut case = Case::new();
+    let (plan, policy) = (RecoveryPlan::default(), normal_policy(&case)?);
+    let exec = test_support::build_executor(&mut case, &plan, &policy)?;
+    let cursor = SchedulerCursor::default();
+    let mut resume = RecoveryResume::new(&mut lease, &options, Some(&memory));
+    resume.prepare(exec.case)?;
+    resume.save(&exec, &cursor)?;
+    let first = resume
+        .load(&std::env::temp_dir())?
+        .ok_or("missing initial checkpoint")?;
+    // A new candidate can depend on evidence added since the last full save
+    exec.case
+        .add_bytes_node("new_input", b"new observation", Vec::new(), json!({}))?;
+    resume.begin_relational(&exec, &cursor)?;
+    let prior = resume
+        .load(&std::env::temp_dir())?
+        .ok_or("lost previous checkpoint")?;
+    assert_eq!(prior.case.to_json()?, first.case.to_json()?);
+    // Reloading restores the old generation, so try a new boundary again
+    resume.begin_relational(&exec, &cursor)?;
+    resume.save_incremental_or_fallback(&exec, &cursor)?;
+    let current = resume
+        .load(&std::env::temp_dir())?
+        .ok_or("missing updated checkpoint")?;
+    assert_eq!(
+        current.case.relationship_limit(),
+        if cfg!(target_pointer_width = "64") {
+            l2_workbench::evidence::MAX_PAGED_EDGES
+        } else {
+            l2_workbench::evidence::MAX_EDGES
+        }
+    );
+    assert_eq!(current.case.to_json()?, exec.case.to_json()?);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn shared_cache_pages_across_checkpoint_formats() -> TestResult {
+    use l2_workbench::evidence::{Edge, EvidenceStatus, MAX_EDGES, MAX_PAGED_EDGES};
+
+    let tmp = tempfile::tempdir()?;
+    let options = opts(256 * MIB, 256 * MIB, true);
+    let cache = open_cache(tmp.path(), options.cache_max_bytes)?;
+    let key = stage_key("paged_restart", "a", &json!({}))?;
+    let mut lease = cache.lease(&key)?;
+    let mut native = Case::new();
+    native.enable_paged_relationships();
+    let from = native.add_node("origin", None, vec![], json!({}))?;
+    let to = native.add_node("receipt", None, vec![], json!({}))?;
+    let (plan, policy) = (RecoveryPlan::default(), normal_policy(&native)?);
+    let mut resume = RecoveryResume::new(&mut lease, &options, None);
+    resume.prepare(&mut native)?;
+    let cursor = SchedulerCursor::default();
+    resume.save(
+        &test_support::build_executor(&mut native, &plan, &policy)?,
+        &cursor,
+    )?;
+    // An early compressed checkpoint must still allow the next phase to
+    // grow past the stream codec's legacy slot limit
+    let mut case = resume
+        .load(&std::env::temp_dir())?
+        .ok_or("missing small checkpoint")?
+        .case;
+    assert_eq!(case.relationship_limit(), MAX_PAGED_EDGES);
+    let observation = Edge {
+        from,
+        to,
+        relation: "mapped_by".into(),
+        status: EvidenceStatus::Observed,
+        reason: "repeat".into(),
+    };
+    for _ in 0..=MAX_EDGES {
+        case.add_edge(observation.clone())?;
+    }
+    assert!(case.requires_disk_graph());
+    let exec = test_support::build_executor(&mut case, &plan, &policy)?;
+    // Short searches share the previous generation even after the graph
+    // grows past the stream codec. A real pause must rebind the new graph
+    assert!(!resume.due());
+    resume.begin_relational(&exec, &cursor)?;
+    let prior = resume.load(tmp.path())?.ok_or("lost stream checkpoint")?;
+    assert_eq!(prior.case.edge_count(), 0);
+    drop(prior);
+    resume.begin_relational(&exec, &cursor)?;
+    resume.save_incremental_or_fallback(&exec, &cursor)?;
+    drop(exec);
+    drop(case);
+    let mut restored = resume
+        .load(&std::env::temp_dir())?
+        .ok_or("missing large checkpoint")?
+        .case;
+    assert_eq!(restored.edge_count(), MAX_EDGES + 1);
+    restored.add_edge(observation)?;
+    let mut exec = test_support::build_executor(&mut restored, &plan, &policy)?;
+    resume.begin_relational(&exec, &cursor)?;
+    let job = Job::with_memory_budget("cancel paged recovery", &resume.session_memory())
+        .work_scope(key.as_str())?;
+    job.request_cancel();
+    exec.job = Some(JobProgress::new(job));
+    assert!(matches!(
+        resume.save(&exec, &cursor),
+        Err(RecoveryExecutionError::Job(JobError::Cancelled))
+    ));
+    // Cancellation at the next safe boundary overrides the time interval
+    resume.save_at_cancel_boundary(&exec, &cursor)?;
+    let saved = resume.load(tmp.path())?.ok_or("lost cancel checkpoint")?;
+    assert_eq!(saved.case.edge_count(), MAX_EDGES + 2);
     Ok(())
 }

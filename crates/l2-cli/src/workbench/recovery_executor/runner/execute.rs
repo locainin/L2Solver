@@ -46,6 +46,7 @@ pub fn recover_case(case: &mut Case) -> Result<RecoveryRunSummary, RecoveryExecu
         None,
         None,
         None,
+        &std::env::temp_dir(),
     )
 }
 
@@ -57,11 +58,13 @@ pub fn recover_case_with_job(
     job: Option<&Job>,
     memory: Option<&MemoryBudget>,
     resume: Option<&mut RecoveryResume<'_>>,
+    temporary_parent: &std::path::Path,
 ) -> Result<RecoveryRunSummary, RecoveryExecutionError> {
     if let Some(job) = job {
         job.check_cancelled()?;
     }
-    let policy = policy_for_profile(case, profile, memory_limit_bytes)?;
+    let mut policy = policy_for_profile(case, profile, memory_limit_bytes)?;
+    temporary_parent.clone_into(&mut policy.temporary_parent);
     let plan = RecoveryPlan {
         discover_transforms: true,
         discover_framing: true,
@@ -79,6 +82,18 @@ pub fn recover_case_with_job(
         resume,
     )?;
     Ok(RecoveryRunSummary {
+        grouped_frame_negatives: crate::recovery_ledger::ByteNegatives::capture(case).map_err(
+            |source| RecoveryExecutionError::Operational {
+                stage: RecoveryStage::FramingDiscovery,
+                source: Box::new(source),
+            },
+        )?,
+        record_applications: crate::recovery_ledger::RecordApplications::capture(case).map_err(
+            |source| RecoveryExecutionError::Operational {
+                stage: RecoveryStage::AssembleRecords,
+                source: Box::new(source),
+            },
+        )?,
         memory_limited: outcome.memory_limited,
         case_evidence_collection_complete: case.collection_complete(),
         discovery: RecoveryDiscoveryStatus {
@@ -88,6 +103,8 @@ pub fn recover_case_with_job(
         },
         omissions: outcome.omissions,
         candidate_count: outcome.candidate_count,
+        stages: outcome.stages,
+        task_dispositions: outcome.task_dispositions,
         complete_negative_transform_searches: outcome.complete_negative_transform_searches,
         validated_artifact_count: outcome.validated_artifact_count,
         cycle_skips: outcome.cycle_skips,
@@ -114,7 +131,13 @@ pub(in crate::workbench::recovery_executor) fn discovery_input_coverage_complete
     omissions: &[RecoveryOmission],
 ) -> bool {
     omissions.iter().all(|omission| match omission {
-        RecoveryOmission::RelationalIncrementalMetadata { .. }
+        RecoveryOmission::ResourceExhausted {
+            resource: RecoveryResource::MemoryBytes,
+            ..
+        }
+        | RecoveryOmission::FramingMappingRejected { .. }
+        | RecoveryOmission::PagedFrameAnalysis { .. }
+        | RecoveryOmission::RelationalIncrementalMetadata { .. }
         | RecoveryOmission::XorMessageOmission { .. } => false,
         RecoveryOmission::XorSearchLimit {
             sample_truncated, ..
@@ -145,7 +168,14 @@ pub(in crate::workbench::recovery_executor) fn search_exhaustive_within_plan(
         RecoveryOmission::TransformDiscoveryAnalysis {
             omitted_candidates, ..
         } => *omitted_candidates == 0,
-        RecoveryOmission::RecordDiscoveryLearningSample { .. }
+        RecoveryOmission::ResourceExhausted {
+            resource: RecoveryResource::MemoryBytes,
+            ..
+        }
+        | RecoveryOmission::FramingMappingRejected { .. }
+        | RecoveryOmission::PagedFrameAnalysis { .. }
+        | RecoveryOmission::FrameTransformLimit { .. }
+        | RecoveryOmission::RecordDiscoveryLearningSample { .. }
         | RecoveryOmission::XorSearchLimit { .. }
         | RecoveryOmission::XorMessageOmission { .. }
         | RecoveryOmission::RelationalIncrementalMetadata { .. }
@@ -199,7 +229,11 @@ pub(in crate::workbench::recovery_executor) fn report_details_complete(
             report_details_complete,
             ..
         } => *report_details_complete,
-        RecoveryOmission::RelationalIncrementalMetadata { .. }
+        RecoveryOmission::ResourceExhausted {
+            resource: RecoveryResource::MemoryBytes,
+            ..
+        }
+        | RecoveryOmission::RelationalIncrementalMetadata { .. }
         | RecoveryOmission::XorMessageOmission { .. }
         | RecoveryOmission::FramingDiscoveryReportDetails { .. }
         | RecoveryOmission::RecordDiscoveryReportDetails { .. } => false,
@@ -244,7 +278,9 @@ pub(in crate::workbench::recovery_executor) fn execute_internal(
     // An optional resume session supplies the ledger for every restored allocation
     let memory = session_memory.as_ref().or(memory);
     if let Some(active) = resume.as_deref_mut() {
-        match active.load() {
+        // A restored graph can outlive its lease. Scratch files must stay
+        // outside the directory committed as the next cache generation
+        match active.load(&policy.temporary_parent) {
             Ok(Some(mut loaded)) => {
                 match checkpoint::read(
                     &mut loaded.case,
@@ -328,9 +364,12 @@ fn prepare_resume(
     let Some(active) = active else {
         return Ok(None);
     };
+    let supplied_job = job.and_then(|progress| progress.job.memory_budget());
+    if let Some(budget) = supplied_job {
+        active.bind_job_memory(budget)?;
+    }
     active.prepare(case)?;
     let session = active.session_memory();
-    let supplied_job = job.and_then(|progress| progress.job.memory_budget());
     if memory.is_some_and(|budget| !budget.same_ledger(&session))
         || supplied_job.is_some_and(|budget| !budget.same_ledger(&session))
     {
@@ -378,6 +417,7 @@ pub(in crate::workbench::recovery_executor) fn new_executor<'case>(
         record_schema_report_links: HashMap::new(),
         record_schema_associations_charged: 0,
         record_phase_work_charged: 0,
+        frame_queue: super::super::frame_queue::FrameQueue::default(),
         pending_record_assemblies: VecDeque::new(),
         pending_record_suffixes: VecDeque::new(),
         pending_record_assembly_count: 0,
@@ -404,6 +444,7 @@ pub(in crate::workbench::recovery_executor) fn execute_cursor(
     cursor: &mut execution_state::SchedulerCursor,
     mut resume: Option<&mut RecoveryResume<'_>>,
 ) -> Result<(), RecoveryExecutionError> {
+    let mut publication = super::publication::Allowance::default();
     loop {
         if let Err(error) = executor.check_cancelled() {
             if let Some(active) = resume
@@ -415,6 +456,7 @@ pub(in crate::workbench::recovery_executor) fn execute_cursor(
             }
             return Err(error);
         }
+        publication.update(executor)?;
         if !execution_state::step_with_resume(executor, cursor, resume.as_deref_mut())? {
             break;
         }

@@ -14,18 +14,16 @@ pub(super) fn assert_relational_schema_handoff(
     let expected_sha256 = l2_workbench::sha256(expected_artifact);
     assert_exact_schema_artifact_receipt(accepted, &expected_sha256, expected_artifact.len())?;
     let expected_members = accepted_frame_members(frame_identities)?;
-    let selected_receipts = selected_record_receipt_ids(case, report_node_id);
+    let selected_receipts = selected_record_receipt_ids(case, report_node_id)?;
     assert!(
         !selected_receipts.is_empty(),
         "the frozen relational schema was not scheduled for final assembly"
     );
+    let published = published_receipts::Receipts::read(case)?;
     for receipt_id in selected_receipts {
-        let receipt_node = case
-            .node(receipt_id)
-            .ok_or("selected record receipt disappeared")?;
         assert_receipt_uses_accepted_schema(
             case,
-            receipt_node,
+            &published.receipt(receipt_id)?,
             schema,
             &expected_members,
             &expected_sha256,
@@ -146,9 +144,12 @@ pub(super) fn accepted_frame_members(
         .collect()
 }
 
-pub(super) fn selected_record_receipt_ids(case: &Case, report_node_id: u64) -> Vec<u64> {
-    case.edges()
-        .expect("read fixture relationships")
+pub(super) fn selected_record_receipt_ids(
+    case: &Case,
+    report_node_id: u64,
+) -> TestResult<Vec<u64>> {
+    Ok(case
+        .edges()?
         .iter()
         .filter(|edge| {
             edge.from == report_node_id && edge.relation == "record_schema_selected_from"
@@ -158,25 +159,17 @@ pub(super) fn selected_record_receipt_ids(case: &Case, report_node_id: u64) -> V
             case.node(*node_id)
                 .is_some_and(|node| node.kind == "record_parse_receipt")
         })
-        .collect()
+        .collect())
 }
 
 pub(super) fn assert_receipt_uses_accepted_schema(
     case: &Case,
-    receipt_node: &l2_workbench::evidence::Node,
+    receipt: &Value,
     schema: &Value,
     expected_members: &std::collections::BTreeSet<AcceptedFrameMember>,
     expected_sha256: &str,
     expected_length: usize,
 ) -> TestResult<()> {
-    let blob_id = receipt_node
-        .blob
-        .as_deref()
-        .ok_or("selected record receipt has no serialized evidence")?;
-    let blob = case
-        .blob(blob_id)
-        .ok_or("selected record receipt bytes are missing")?;
-    let receipt: Value = serde_json::from_slice(&blob.bytes)?;
     let inputs = receipt
         .get("inputs")
         .and_then(Value::as_array)
@@ -184,7 +177,7 @@ pub(super) fn assert_receipt_uses_accepted_schema(
     assert_eq!(inputs.len(), expected_members.len());
     assert_receipt_input_members(case, inputs, schema, expected_members)?;
     assert!(
-        receipt_has_exact_artifact(&receipt, expected_sha256, expected_length),
+        receipt_has_exact_artifact(receipt, expected_sha256, expected_length),
         "record receipt omitted the exact expected artifact group"
     );
     Ok(())
@@ -274,7 +267,8 @@ pub(super) fn receipt_has_exact_artifact(
         })
 }
 
-pub(super) fn assert_decoded_frames_feed_record_parser(case: &Case) {
+pub(super) fn assert_decoded_frames_feed_record_parser(case: &Case) -> TestResult<()> {
+    let edges = case.edges()?;
     let decoded_frames: std::collections::BTreeSet<u64> = case
         .nodes()
         .iter()
@@ -284,10 +278,9 @@ pub(super) fn assert_decoded_frames_feed_record_parser(case: &Case) {
     assert_ne!(decoded_frames.len(), 0);
     assert!(case.nodes().iter().any(|n| {
         matches!(n.kind.as_str(), "record_candidate" | "record_object")
-            && case
-                .edges()
-                .expect("read fixture relationships")
+            && edges
                 .iter()
                 .any(|e| e.to == n.id && decoded_frames.contains(&e.from))
     }));
+    Ok(())
 }

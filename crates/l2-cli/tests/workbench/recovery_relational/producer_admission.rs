@@ -106,18 +106,11 @@ fn candidate() -> RelationalTransformCandidate {
 
 fn applications() -> AppliedCandidates {
     AppliedCandidates {
-        outputs: Vec::new(),
-        decoded_frames: Vec::new(),
-        accepted_schemas: Vec::new(),
-        structural_evidence: Vec::new(),
         application_evidence_checks: vec![
             json!({"candidate_index": 0, "status": "structurally_supported", "artifact_validated": false, "structurally_supported": false}),
             json!({"candidate_index": 1, "status": "artifact_validated", "artifact_validated": true}),
         ],
         aggregate_parser_checks: vec![json!({"candidate_index": 2, "accepted": true})],
-        supported_rules: 0,
-        applied_rules: 0,
-        used_work: 0,
-        reason: None,
+        ..AppliedCandidates::default()
     }
 }

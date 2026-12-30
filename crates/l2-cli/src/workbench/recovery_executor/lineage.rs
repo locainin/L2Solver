@@ -325,8 +325,7 @@ impl Executor<'_> {
         let output_node = self
             .case_index
             .decoding_outputs
-            .get(&receipt_node)
-            .copied()
+            .get(&receipt_node.to_le_bytes())?
             .ok_or(RecoveryError::InvariantFailure)?;
         if let std::collections::hash_map::Entry::Vacant(entry) =
             state.successful_outputs.entry(candidate)

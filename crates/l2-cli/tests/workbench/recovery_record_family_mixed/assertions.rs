@@ -165,7 +165,7 @@ pub(super) fn assert_selected_family_receipts(
     report_node: u64,
     data_frames: &[Vec<u64>],
 ) -> TestResult<()> {
-    let receipts = selected_record_receipt_ids(&run.case, report_node)
+    let receipts = selected_record_receipt_ids(&run.case, report_node)?
         .into_iter()
         .map(|id| {
             let node = run.case.node(id).ok_or("record receipt is missing")?;

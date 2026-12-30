@@ -158,7 +158,36 @@ fn all_normal_cohorts_finish_before_incremental_search() -> TestResult {
         add_cohort_views(&mut executor, key, &samples, &samples);
     }
     execute_executor(&mut executor)?;
-    assert_report_order(&reports(executor.case)?)
+    assert_report_order(&reports(executor.case)?)?;
+    let mut bounded_reports = 0;
+    for omission in &executor.omissions {
+        let super::RecoveryOmission::RelationalTransformAnalysis {
+            report_node_id: Some(node_id),
+            search_exhaustive_within_plan: false,
+            application_coverage_complete: Some(application),
+            reason,
+            ..
+        } = omission
+        else {
+            continue;
+        };
+        let report = executor.case.node(*node_id).ok_or("missing report node")?;
+        assert_eq!(report.kind, super::REPORT_KIND);
+        assert_eq!(
+            report.details.get("application_coverage_complete"),
+            Some(&json!(application))
+        );
+        if *application {
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|cause| cause.starts_with("search_"))
+            );
+            bounded_reports += 1;
+        }
+    }
+    assert!(bounded_reports > 0);
+    Ok(())
 }
 
 #[test]
@@ -222,7 +251,7 @@ fn wider_cohort_keeps_normal_artifacts_and_reports_its_heldout_contradiction() -
     add_cohort_views(&mut executor, key, narrow_samples, &stored);
     execute_executor(&mut executor)?;
 
-    assert_normal_outputs(executor.case, narrow_samples, &expected);
+    assert_normal_outputs(executor.case, narrow_samples, &expected)?;
     let incremental = reports(executor.case)?
         .into_iter()
         .find(|report| report.get("search_lane").and_then(Value::as_str) == Some("incremental"))
@@ -261,7 +290,7 @@ fn incremental_search_reuses_rules_only_after_their_outputs_are_published() -> T
     let mut executor = test_support::build_executor(&mut case, &plan, &policy)?;
     add_cohort_views(&mut executor, key, samples, samples);
     execute_executor(&mut executor)?;
-    assert_normal_outputs(executor.case, samples, &expected);
+    assert_normal_outputs(executor.case, samples, &expected)?;
     let incremental = reports(executor.case)?
         .into_iter()
         .find(|report| report.get("search_lane").and_then(Value::as_str) == Some("incremental"))
@@ -518,7 +547,12 @@ fn assert_wider_search_rejects_normal_rule(
     Ok(())
 }
 
-fn assert_normal_outputs(case: &Case, stored: &[StoredSample], expected: &[Vec<u8>]) {
+fn assert_normal_outputs(
+    case: &Case,
+    stored: &[StoredSample],
+    expected: &[Vec<u8>],
+) -> TestResult<()> {
+    let edges = case.edges()?;
     for (sample, plaintext) in stored.iter().zip(expected) {
         let output = case.nodes().iter().find(|node| {
             node.kind == "relational_transform_output"
@@ -527,19 +561,16 @@ fn assert_normal_outputs(case: &Case, stored: &[StoredSample], expected: &[Vec<u
                     .as_deref()
                     .and_then(|id| case.blob(id))
                     .is_some_and(|blob| &blob.bytes == plaintext)
-                && case
-                    .edges()
-                    .expect("read fixture relationships")
-                    .iter()
-                    .any(|edge| {
-                        edge.from == node.id
-                            && edge.to == sample.node_id
-                            && edge.relation == "derived_from"
-                    })
+                && edges.iter().any(|edge| {
+                    edge.from == node.id
+                        && edge.to == sample.node_id
+                        && edge.relation == "derived_from"
+                })
         });
         assert!(
             output.is_some(),
             "normal artifact and its source must survive the wider contradiction"
         );
     }
+    Ok(())
 }

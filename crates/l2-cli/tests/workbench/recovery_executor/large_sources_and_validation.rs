@@ -69,7 +69,7 @@ fn large_source_reaches_discovery() -> Result<(), Box<dyn Error>> {
         .ok_or("parent task multiplicity is not representable")?;
     assert_eq!(
         policy.resources.max_parent_links,
-        MAX_EDGES * parent_task_multiplicity
+        super::super::case_scan::MAX_ANALYSIS_LINKS * parent_task_multiplicity
     );
     assert_eq!(
         policy.resources.max_lineage_work,

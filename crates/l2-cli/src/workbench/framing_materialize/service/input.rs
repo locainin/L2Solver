@@ -1,20 +1,64 @@
 use super::{FramingSelectionBasis, Selection};
 use l2_workbench::{
-    carrier::discovery::{DiscoveryMapping, mapped_node_with_supporting_mappings},
+    carrier::discovery::mapped_node_with_supporting_mappings,
     evidence::{ByteMapping, Case, CheckedByteMappingCursor, EvidenceError, clip_byte_mappings},
     protocol::{ByteRange, FramingKind},
 };
 use std::{error::Error, ops::Range};
 
-pub(super) fn validate_selection_basis(
-    case: &Case,
-    basis: FramingSelectionBasis,
-) -> Result<Option<String>, Box<dyn Error>> {
-    let Some(report_node) = basis.report_node() else {
-        return Ok(None);
-    };
-    let (blob_id, _) = retained_discovery_report(case, report_node)?;
-    Ok(Some(blob_id))
+// An immutable physical blob digest witnesses both its packed header and bytes.
+// This one-entry cache never enters a checkpoint or replaces a CLI rule check
+#[derive(Default)]
+pub(in crate::workbench) struct SelectionCache {
+    verified: Option<String>,
+}
+
+impl SelectionCache {
+    pub(super) fn validate(
+        &mut self,
+        case: &Case,
+        basis: FramingSelectionBasis,
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        let Some(id) = basis.report_node() else {
+            return Ok(None);
+        };
+        let blob_id = report_blob(case, id)?;
+        if self.verified.as_deref() != Some(blob_id) {
+            retained_discovery_report(case, id)?;
+            self.verified = Some(blob_id.to_owned());
+        }
+        Ok(self.verified.clone())
+    }
+}
+
+fn report_blob(case: &Case, id: u64) -> Result<&str, Box<dyn Error>> {
+    let report = case
+        .node(id)
+        .ok_or("selected framing discovery report is missing")?;
+    if report.kind != "recovery_framing_discovery_report" {
+        return Err("selected node is not a framing discovery report".into());
+    }
+    report
+        .blob
+        .as_deref()
+        .ok_or_else(|| "selected framing discovery report has no retained bytes".into())
+}
+
+// Skip per-run boundary and holdout arrays during selection. They can be
+// several MiB even for a rule with only a handful of hypotheses
+#[derive(serde::Deserialize)]
+struct DiscoveryReport {
+    version: u64,
+    case_scope: String,
+    source_id: String,
+    #[serde(rename = "cohort")]
+    _cohort: serde_json::Map<String, serde_json::Value>,
+    bootstrap: Option<Bootstrap>,
+}
+
+#[derive(serde::Deserialize)]
+struct Bootstrap {
+    hypotheses: Option<Vec<serde_json::Value>>,
 }
 
 /// Check caller-specified discovery provenance when the retained report includes candidates
@@ -23,56 +67,28 @@ pub(in crate::workbench) fn validate_cli_discovered_rule(
     report_node: u64,
     rule: &FramingKind,
 ) -> Result<(), Box<dyn Error>> {
-    let (_, report) = retained_discovery_report(case, report_node)?;
+    report_blob(case, report_node)?;
+    let report = retained_discovery_report(case, report_node)?;
     let selected_rule = serde_json::to_value(rule)?;
     let hypotheses = report
-        .pointer("/bootstrap/hypotheses")
-        .and_then(serde_json::Value::as_array)
+        .bootstrap
+        .and_then(|bootstrap| bootstrap.hypotheses)
         .ok_or("selected framing discovery report has no retained hypotheses")?;
-    if !hypotheses
-        .iter()
-        .any(|hypothesis| hypothesis == &selected_rule)
-    {
+    if !hypotheses.contains(&selected_rule) {
         return Err("selected framing rule is not listed in the discovery report".into());
     }
     Ok(())
 }
 
-fn retained_discovery_report(
-    case: &Case,
-    report_node_id: u64,
-) -> Result<(String, serde_json::Value), Box<dyn Error>> {
-    let report_node = case
-        .node(report_node_id)
-        .ok_or("selected framing discovery report is missing")?;
-    if report_node.kind != "recovery_framing_discovery_report" {
-        return Err("selected node is not a framing discovery report".into());
-    }
-    let blob_id = report_node
-        .blob
-        .as_deref()
-        .ok_or("selected framing discovery report has no retained bytes")?;
-    let report_blob = case
-        .blob(blob_id)
-        .ok_or("selected framing discovery report has no retained bytes")?;
-    let report: serde_json::Value = serde_json::from_slice(&report_blob.bytes)?;
-    let has_source_identity = report
-        .get("source_id")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|source_id| !source_id.is_empty());
-    if report.get("version").and_then(serde_json::Value::as_u64) != Some(1)
-        || report.get("case_scope").and_then(serde_json::Value::as_str) != Some("current_case")
-        || !has_source_identity
-        || !report
-            .get("cohort")
-            .is_some_and(serde_json::Value::is_object)
-    {
+fn retained_discovery_report(case: &Case, id: u64) -> Result<DiscoveryReport, Box<dyn Error>> {
+    let report: DiscoveryReport = case.read_export_receipt(id)?;
+    if report.version != 1 || report.case_scope != "current_case" || report.source_id.is_empty() {
         return Err("selected framing discovery report has an unsupported schema".into());
     }
-    Ok((blob_id.to_owned(), report))
+    Ok(report)
 }
 
-pub(super) fn clip_mappings(
+pub(in crate::workbench) fn clip_mappings(
     mappings: &[ByteMapping],
     cursor: &mut Option<CheckedByteMappingCursor<'_>>,
     range: Range<usize>,
@@ -113,8 +129,9 @@ pub(super) fn select_input(case: &Case, node_id: u64) -> Result<Selection, Box<d
     input_bytes.extend_from_slice(mapped.bytes);
     let mut mappings = Vec::new();
     mappings.try_reserve_exact(mapped.mappings.len())?;
-    mappings.extend(mapped.mappings.into_iter().map(to_mapping));
+    mappings.extend(mapped.mappings.into_iter().map(ByteMapping::from));
     Ok(Selection {
+        content_screen: None,
         input_kind: mapped.node.kind.clone(),
         input_blob,
         input_bytes,
@@ -126,6 +143,25 @@ fn select_contextual_output(
     case: &Case,
     node: &l2_workbench::evidence::Node,
 ) -> Result<Selection, Box<dyn Error>> {
+    let (blob_id, bytes) = contextual_bytes(case, node)?;
+    let mut input_bytes = Vec::new();
+    input_bytes.try_reserve_exact(bytes.len())?;
+    input_bytes.extend_from_slice(bytes);
+    Ok(Selection {
+        content_screen: None,
+        input_kind: node.kind.clone(),
+        input_blob: blob_id.to_owned(),
+        input_bytes,
+        mappings: Vec::new(),
+    })
+}
+
+// Contextual streams retain their decoder lineage and logical offsets. A
+// successful decode does not establish a bytewise mapping to packet data
+pub(in crate::workbench) fn contextual_bytes<'a>(
+    case: &'a Case,
+    node: &'a l2_workbench::evidence::Node,
+) -> Result<(&'a str, &'a [u8]), Box<dyn Error>> {
     let source_input_node = node
         .details
         .get("source_input_node")
@@ -138,7 +174,7 @@ fn select_contextual_output(
         .and_then(serde_json::Value::as_u64)
         .filter(|node_id| *node_id != 0)
         .ok_or("contextual transform output has no decoder receipt")?;
-    if !node.ranges.is_empty() {
+    if node.kind != "decoding_output" || !node.ranges.is_empty() {
         return Err("contextual transform output has invalid source provenance".into());
     }
     let receipt_node = case
@@ -150,15 +186,7 @@ fn select_contextual_output(
     if bytes.is_empty() {
         return Err("selected framing input is empty".into());
     }
-    let mut input_bytes = Vec::new();
-    input_bytes.try_reserve_exact(bytes.len())?;
-    input_bytes.extend_from_slice(bytes);
-    Ok(Selection {
-        input_kind: node.kind.clone(),
-        input_blob: blob_id.to_owned(),
-        input_bytes,
-        mappings: Vec::new(),
-    })
+    Ok((blob_id, bytes))
 }
 
 fn validate_contextual_decoder_receipt<'a>(
@@ -222,13 +250,6 @@ fn validate_contextual_decoder_receipt<'a>(
         return Err("decoder receipt does not match the contextual output bytes".into());
     }
     Ok((output_blob_id, output_blob.bytes.as_slice()))
-}
-
-fn to_mapping(mapping: DiscoveryMapping) -> ByteMapping {
-    ByteMapping {
-        offset: mapping.offset,
-        range: mapping.range,
-    }
 }
 
 pub(super) fn byte_range(bytes: &[u8], range: ByteRange) -> Result<&[u8], Box<dyn Error>> {

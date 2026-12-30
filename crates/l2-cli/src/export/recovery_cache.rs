@@ -136,6 +136,7 @@ pub(super) fn recover(
         recovery_job.as_ref(),
         context.memory,
         resume.as_mut(),
+        &std::env::temp_dir(),
     )?;
     drop(resume);
     let mut coverage = RecoveryCoverage::default();

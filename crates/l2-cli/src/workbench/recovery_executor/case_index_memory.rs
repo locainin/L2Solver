@@ -1,8 +1,7 @@
 //! Admit Case-derived executor index entries before allocating them
 
-use super::{ContextualDecodingViewKey, RecoveryError, RecoveryExecutionError, RecoveryStage};
+use super::{RecoveryError, RecoveryExecutionError, RecoveryStage};
 use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryLease};
-use std::collections::BTreeSet;
 
 // Allow the live hash table and its replacement during a growth operation
 const HASH_BUCKETS_PER_ENTRY: usize = 8;
@@ -17,33 +16,73 @@ pub(super) fn new(
         .map_err(operational)
 }
 
-pub(super) fn decoding_output(
-    memory: &mut Option<MemoryLease>,
-) -> Result<(), RecoveryExecutionError> {
-    admit(memory, hash_entry::<u64, u64>()?)
+pub(super) fn hash_row<K>(memory: &mut Option<MemoryLease>) -> Result<(), RecoveryExecutionError> {
+    admit(memory, hash_entry::<K, u64>()?)
 }
 
-pub(super) fn contextual_view(
+pub(super) fn release_hash_rows<K>(
     memory: &mut Option<MemoryLease>,
+    rows: usize,
 ) -> Result<(), RecoveryExecutionError> {
-    admit(memory, hash_entry::<ContextualDecodingViewKey, u64>()?)
+    if let Some(memory) = memory {
+        let retained = hash_entry::<K, u64>()?
+            .checked_mul(rows)
+            .and_then(|bytes| memory.bytes().checked_sub(bytes as u64))
+            .ok_or(RecoveryError::InvariantFailure)?;
+        memory.try_resize(retained).map_err(operational)?;
+    }
+    Ok(())
 }
 
-pub(super) fn validated_range(
+pub(super) fn validated_range<T>(
     memory: &mut Option<MemoryLease>,
     new_receipt: bool,
+    resident: bool,
 ) -> Result<(), RecoveryExecutionError> {
     // One full BTree node per edge also bounds sparse trees with different receipt IDs
-    let tree =
-        l2_workbench::btree_node_bytes::<u64, ()>().ok_or(RecoveryError::AllocationFailed)?;
+    let tree = if resident {
+        l2_workbench::btree_node_bytes::<u64, ()>().ok_or(RecoveryError::AllocationFailed)?
+    } else {
+        0
+    };
     let bytes = if new_receipt {
-        hash_entry::<u64, BTreeSet<u64>>()?
+        hash_entry::<u64, T>()?
             .checked_add(tree)
             .ok_or(RecoveryError::AllocationFailed)?
     } else {
         tree
     };
     admit(memory, bytes)
+}
+
+// A temporary SQLite database has no reusable pathname. Each index can
+// be reconstructed from the authenticated evidence prefix after a restart
+pub(super) fn open_index(
+    memory: &mut Option<MemoryLease>,
+) -> Result<rusqlite::Connection, RecoveryExecutionError> {
+    // One 256 KiB cache plus statements, bucket counts, the schema and a page
+    admit(memory, 512 << 10)?;
+    let db = rusqlite::Connection::open("").map_err(operational)?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA cache_size=-256;
+         PRAGMA temp_store=FILE; PRAGMA mmap_size=0;",
+    )
+    .map_err(operational)?;
+    Ok(db)
+}
+
+pub(super) fn end_range_spill(
+    memory: &mut Option<MemoryLease>,
+    pairs: usize,
+) -> Result<(), RecoveryExecutionError> {
+    if let Some(memory) = memory {
+        let retained = l2_workbench::btree_node_bytes::<u64, ()>()
+            .and_then(|size| size.checked_mul(pairs))
+            .and_then(|bytes| memory.bytes().checked_sub(bytes as u64))
+            .ok_or(RecoveryError::InvariantFailure)?;
+        memory.try_resize(retained).map_err(operational)?;
+    }
+    Ok(())
 }
 
 fn hash_entry<K, V>() -> Result<usize, RecoveryExecutionError> {
@@ -65,7 +104,7 @@ fn admit(memory: &mut Option<MemoryLease>, bytes: usize) -> Result<(), RecoveryE
     memory.try_resize(requested).map_err(operational)
 }
 
-fn operational(error: l2_workbench::job::MemoryError) -> RecoveryExecutionError {
+pub(super) fn operational(error: impl std::error::Error + 'static) -> RecoveryExecutionError {
     RecoveryExecutionError::Operational {
         stage: RecoveryStage::StructuralValidation,
         source: Box::new(error),

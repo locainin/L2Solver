@@ -281,7 +281,7 @@ fn contextual_decoding_view_reuses_repairs_and_rolls_back_on_quota() -> Result<(
     let key = super::super::contextual_view_key(&blob_id(b"output"), rc, inp)?;
     assert!(ex.contextual_decoding_view(out, rc, inp).is_err());
     assert_eq!(*ex.case, before);
-    assert!(!ex.case_index.contextual_decoding_views.contains_key(&key));
+    assert!(ex.case_index.contextual_decoding_views.get(&key)?.is_none());
     Ok(())
 }
 

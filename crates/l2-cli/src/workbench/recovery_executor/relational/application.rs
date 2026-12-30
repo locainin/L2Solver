@@ -1,8 +1,10 @@
+mod coverage;
 mod frames;
 mod replay;
 mod retain;
 mod types;
 
+pub(super) use coverage::ApplicationCoverage;
 pub(in crate::workbench::recovery_executor) use frames::aggregate_validator;
 #[cfg(test)]
 pub(super) use frames::decoded_payload_frames;

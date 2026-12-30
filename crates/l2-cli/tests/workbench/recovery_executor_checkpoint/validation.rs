@@ -7,6 +7,20 @@ use serde_json::{Value, json};
 fn checkpoint_validation() -> TestResult {
     let (case, plan, policy, valid) = checkpoint_fixture()?;
     for (change, path, replacement) in [
+        ("pre_paging_version", "/version", json!(3)),
+        ("materialized_roots_version", "/version", json!(10)),
+        ("before_application_boundary", "/version", json!(12)),
+        ("wrong_seed_total", "/cursor/phase/Seeding/total", json!(2)),
+        (
+            "missing_seed_boundary",
+            "/cursor/phase/Seeding/previous",
+            Value::Null,
+        ),
+        (
+            "incorrect_seed_predecessor",
+            "/cursor/phase/Seeding/previous",
+            json!(2),
+        ),
         (
             "seed_position",
             "/cursor/phase/Seeding/next",

@@ -24,6 +24,8 @@ use support::{
 mod assertions;
 #[path = "recovery_record_family_mixed/families.rs"]
 mod families;
+#[path = "recovery_record_family_mixed/indexed.rs"]
+mod indexed;
 #[path = "recovery_record_family_mixed/limits_and_checkpoints.rs"]
 mod limits_and_checkpoints;
 #[path = "recovery_record_family_mixed/support.rs"]

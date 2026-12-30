@@ -285,6 +285,7 @@ pub(in crate::workbench::recovery_executor) struct PreparedRelationalCohort {
     pub(super) producer_memory: Option<MemoryLease>,
     pub(super) published_rules: Vec<RelationalTransformRule>,
     pub(super) history_used: bool,
+    pub(super) application_coverage: Option<super::application::ApplicationCoverage>,
     pub(super) report_details_complete: bool,
     pub(super) search_exhaustive_within_plan: bool,
     pub(super) candidate_limit_remaining: usize,
@@ -354,6 +355,7 @@ pub(super) struct RetainedRelationalRule {
 }
 
 pub(super) struct CommittedRelationalOutputs {
+    pub(super) report_node_ids: Vec<u64>,
     pub(super) output_node_ids: Vec<u64>,
     pub(super) decoded_record_inputs: Vec<(RecordCohortKey, Vec<RecordFrameInput>)>,
     pub(super) accepted_record_schemas: Vec<(Vec<u64>, RecordSchema, u64)>,

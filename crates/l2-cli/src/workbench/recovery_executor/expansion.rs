@@ -42,7 +42,7 @@ impl Executor<'_> {
         let limits = self.policy.expansion_limits;
         let memory = self.memory.clone();
         let commit =
-            self.case_transaction_and_finish_with_coordinator(candidate_id, |case, coordinator| {
+            self.case_transaction_and_finish_with_context(candidate_id, |case, coordinator, _| {
                 let request = ExpansionRequest {
                     candidate_id,
                     input_node,

@@ -20,11 +20,19 @@ use std::time::Duration;
 pub(super) const METADATA_VERSION: u32 = 1;
 pub(super) const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
+// Existing shared-cache receipts keep the compressed two-stream representation
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum GraphUsage {
+    Streams(CaseSnapshotUsage),
+    Database { database_bytes: u64 },
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Metadata {
     pub(super) version: u32,
-    pub(super) usage: CaseSnapshotUsage,
+    pub(super) usage: GraphUsage,
     pub(super) work: Option<WorkSnapshot>,
 }
 
@@ -36,7 +44,7 @@ pub(super) struct AdmittedMetadata {
 #[derive(Serialize)]
 pub(super) struct MetadataRef<'a> {
     pub(super) version: u32,
-    pub(super) usage: CaseSnapshotUsage,
+    pub(super) usage: GraphUsage,
     pub(super) work: Option<&'a WorkSnapshot>,
 }
 
@@ -125,7 +133,10 @@ impl RecoveryResume<'_> {
                     "history_entries": history_entries,
                 }))
                 .map_err(operational_error)?;
-            std::fs::write(path, marker).map_err(operational_error)?;
+            // The supervising test reads the marker immediately on appearance
+            let pending = path.with_extension("pending");
+            std::fs::write(&pending, marker).map_err(operational_error)?;
+            std::fs::rename(pending, path).map_err(operational_error)?;
             loop {
                 job.check_cancelled()?;
                 std::thread::sleep(Duration::from_millis(20));
@@ -396,7 +407,7 @@ mod regression_tests {
 
         // Cancel-boundary save must persist the last committed boundary so resume can load it
         resume.save_at_cancel_boundary(&executor, &cursor)?;
-        let loaded = resume.load()?;
+        let loaded = resume.load(&std::env::temp_dir())?;
         assert!(loaded.is_some());
         Ok(())
     }

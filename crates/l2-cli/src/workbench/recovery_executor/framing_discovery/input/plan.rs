@@ -1,4 +1,4 @@
-use super::collect::graph_work_overflow;
+use super::collect::{framing_op, graph_work_overflow};
 use crate::workbench::recovery_executor::{RecoveryError, RecoveryExecutionError};
 use l2_workbench::{
     evidence::{Case, CaseIdentity, EvidenceStatus, RetainedEdge},
@@ -61,6 +61,14 @@ pub(in crate::workbench::recovery_executor) struct FramingDiscoveryPlan {
     pub(in crate::workbench::recovery_executor::framing_discovery) graph_work: usize,
     #[serde(with = "crate::workbench::recovery_executor::checkpoint::collections::hash_map")]
     pub(super) native_http_coverage_by_run: HashMap<u64, NativeHttpCoverage>,
+    // Budget-limited messages never enter the complete native coverage index
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        with = "crate::workbench::recovery_executor::checkpoint::collections::hash_map"
+    )]
+    pub(in crate::workbench::recovery_executor::framing_discovery) http_chunk_limits:
+        HashMap<u64, HttpChunkLimit>,
     #[serde(skip)]
     pub(super) case_identity: Option<CaseIdentity>,
     pub(super) node_high_water_mark: usize,
@@ -94,34 +102,36 @@ impl FramingDiscoveryPlan {
     pub(in crate::workbench::recovery_executor::framing_discovery) fn matches_case(
         &self,
         case: &Case,
-    ) -> bool {
+    ) -> Result<bool, RecoveryExecutionError> {
         let has_same_case_identity = self
             .case_identity
             .as_ref()
             .is_some_and(|identity| identity.identifies(case));
         if !has_same_case_identity || case.blobs().len() < self.blob_high_water_mark {
-            return false;
+            return Ok(false);
         }
 
         let Some(appended_nodes) = case.nodes().get(self.node_high_water_mark..) else {
-            return false;
+            return Ok(false);
         };
         if appended_nodes
             .iter()
             .any(|node| node.kind == "tcp_byte_run")
         {
-            return false;
+            return Ok(false);
         }
 
-        let Ok(edges) = case.edges() else {
-            return false;
-        };
-        let Some(appended_edges) = edges.get(self.edge_high_water_mark..) else {
-            return false;
-        };
-        !appended_edges
-            .iter()
-            .any(|edge| appended_edge_changes_framing_inputs(case, edge, self.node_high_water_mark))
+        if self.edge_high_water_mark > case.edge_count() {
+            return Ok(false);
+        }
+        for page in case.edge_pages(self.edge_high_water_mark, None) {
+            if page.map_err(framing_op)?.iter().any(|edge| {
+                appended_edge_changes_framing_inputs(case, edge, self.node_high_water_mark)
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(in crate::workbench::recovery_executor) fn native_http_message_ranges(
@@ -162,6 +172,15 @@ impl FramingDiscoveryPlan {
             .or_default()
             .record(reason, node_id)
     }
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(in crate::workbench::recovery_executor::framing_discovery) struct HttpChunkLimit {
+    pub(super) application_checks_node_id: u64,
+    pub(super) message_candidate_node_id: u64,
+    pub(super) chunk_count: usize,
+    pub(super) unparsed_offset: usize,
+    pub(super) unparsed_length: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

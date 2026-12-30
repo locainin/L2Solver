@@ -8,7 +8,7 @@ use l2_workbench::{
     },
     recovery::{
         RecoveryCandidate, RecoveryCandidateId, RecoveryCandidateState, RecoveryCoordinator,
-        RecoveryError, RecoveryResult, RecoveryTask,
+        RecoveryError, RecoveryInput, RecoveryResult, RecoveryTask,
     },
 };
 use sha2::{Digest, Sha256};
@@ -127,6 +127,39 @@ pub(super) fn funnel_candidate_outcome(
     }
 }
 
+// Rejected input positions count selected occurrences. A compact run occupies
+// one coordinator slot and can span many logical positions. Advance monotonically
+// through ordered rejections to keep attribution linear in the number of inputs
+fn record_input_for_position<'a>(
+    case: &Case,
+    inputs: &mut &'a [RecoveryInput],
+    first: &mut usize,
+    position: usize,
+) -> Result<&'a RecoveryInput, RecoveryError> {
+    while let Some((input, rest)) = inputs.split_first() {
+        let node = input
+            .origin_node_ids()
+            .first()
+            .and_then(|id| case.node(*id))
+            .ok_or(RecoveryError::InvariantFailure)?;
+        let count = if node.kind == crate::workbench::records::service::RecordRun::KIND {
+            super::super::case_input::json_usize(&node.details, "selected")
+                .ok_or(RecoveryError::InvariantFailure)?
+        } else {
+            1
+        };
+        let end = first
+            .checked_add(count)
+            .ok_or(RecoveryError::InvariantFailure)?;
+        if (*first..end).contains(&position) {
+            return Ok(input);
+        }
+        *first = end;
+        *inputs = rest;
+    }
+    Err(RecoveryError::InvariantFailure)
+}
+
 fn record_omission_transitions(
     job: &Job,
     case: &Case,
@@ -135,6 +168,8 @@ fn record_omission_transitions(
     sample: RecoveryCandidateSample,
     omissions: &[RecoveryOmission],
 ) -> Result<(), RecoveryExecutionError> {
+    let mut inputs = candidate.inputs();
+    let mut first = 0;
     for omission in omissions {
         match omission {
             RecoveryOmission::RecordInputRejected {
@@ -142,10 +177,7 @@ fn record_omission_transitions(
                 input_node_id,
                 ..
             } => {
-                let input = candidate
-                    .inputs()
-                    .get(*input_index)
-                    .ok_or(RecoveryError::InvariantFailure)?;
+                let input = record_input_for_position(case, &mut inputs, &mut first, *input_index)?;
                 if !input.origin_node_ids().contains(input_node_id) {
                     return Err(RecoveryError::InvariantFailure.into());
                 }

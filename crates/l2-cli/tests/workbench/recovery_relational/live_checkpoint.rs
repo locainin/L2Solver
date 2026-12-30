@@ -263,6 +263,7 @@ fn prepared_cohort(report_bytes: usize) -> PreparedRelationalCohort {
         producer_memory: None,
         published_rules: Vec::new(),
         history_used: false,
+        application_coverage: None,
         report_details_complete: true,
         search_exhaustive_within_plan: false,
         candidate_limit_remaining: 0,

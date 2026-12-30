@@ -1,17 +1,33 @@
 // Describe frozen relational rules and their limits without repeating source bytes
 
-use super::{REPORT_VERSION, RelationalDiscoveryContext};
-use l2_workbench::protocol::{RelationalTransformPlan, RelationalTransformReport};
+use super::{REPORT_VERSION, RelationalDiscoveryContext, application::AppliedCandidates};
+use l2_workbench::protocol::{
+    RelationalSearchLimit, RelationalTransformPlan, RelationalTransformReport,
+};
 use serde_json::{Map, Value, json};
+
+// The receipt keeps all simultaneous limits, while the omission names the first search stop
+pub(super) const fn search_reason(
+    exhaustive: bool,
+    first: Option<RelationalSearchLimit>,
+) -> Option<&'static str> {
+    if exhaustive {
+        return None;
+    }
+    Some(match first {
+        Some(RelationalSearchLimit::WorkBytes) => "search_work_limit",
+        Some(RelationalSearchLimit::CandidateCount) => "search_candidate_limit",
+        Some(RelationalSearchLimit::LocatorCount) => "search_locator_limit",
+        Some(RelationalSearchLimit::RetainedCandidates) => "search_retention_limit",
+        None => "search_incomplete",
+    })
+}
 
 pub(super) fn report_json(
     context: &RelationalDiscoveryContext,
     report: &RelationalTransformReport,
     plan: &RelationalTransformPlan,
-    supported_rules: usize,
-    applied_rules: usize,
-    aggregate_parser_checks: &[Value],
-    application_evidence_checks: &[Value],
+    applications: &AppliedCandidates,
 ) -> Value {
     let mut fields = Map::new();
     add_cohort_and_membership_fields(&mut fields, context, report, plan);
@@ -19,13 +35,7 @@ pub(super) fn report_json(
     add_prefix_probe_fields(&mut fields, report);
     add_search_status_fields(&mut fields, report);
     add_search_domain_fields(&mut fields, report, plan);
-    add_application_fields(
-        &mut fields,
-        supported_rules,
-        applied_rules,
-        aggregate_parser_checks,
-        application_evidence_checks,
-    );
+    add_application_fields(&mut fields, applications);
     Value::Object(fields)
 }
 
@@ -188,27 +198,26 @@ fn add_search_domain_fields(
     ]);
 }
 
-fn add_application_fields(
-    fields: &mut Map<String, Value>,
-    supported_rules: usize,
-    applied_rules: usize,
-    aggregate_parser_checks: &[Value],
-    application_evidence_checks: &[Value],
-) {
+fn add_application_fields(fields: &mut Map<String, Value>, applications: &AppliedCandidates) {
     fields.extend([
         (
             "aggregate_parser_checks".to_owned(),
-            json!(aggregate_parser_checks),
+            json!(&applications.aggregate_parser_checks),
         ),
         (
             "application_evidence_checks".to_owned(),
-            json!(application_evidence_checks),
+            json!(&applications.application_evidence_checks),
+        ),
+        (
+            "application_coverage_complete".to_owned(),
+            json!(applications.coverage.complete()),
         ),
         (
             "output_application".to_owned(),
             json!({
-                "supported_rules":supported_rules,
-                "applied_rules":applied_rules,
+                "supported_rules":applications.application_evidence_checks.len(),
+                "applied_rules":applications.applied_rules,
+                "coverage":applications.coverage,
                 "uniqueness_established":false,
                 "terminal_sequence":"unknown",
             }),
@@ -332,6 +341,7 @@ fn preflight_base_report(
         "locator_candidate_limit_remaining":plan.limits.max_locator_candidates.saturating_mul(2),
         "work_bytes_remaining":plan.limits.max_work_bytes,
         "search_exhaustive_within_plan":exhaustive,
+        "application_coverage_complete":Value::Null,
         "retained_rules":[],
     });
     if context.lane == super::RelationalLane::Incremental

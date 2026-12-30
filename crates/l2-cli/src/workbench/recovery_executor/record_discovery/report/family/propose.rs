@@ -318,6 +318,11 @@ fn make_group(
         selection: FamilySelection {
             selector_range: selector.range,
             selector_value: family.value.clone(),
+            known_values: selector
+                .families
+                .iter()
+                .map(|item| item.value.clone())
+                .collect(),
             selected_frame_count: selected_count,
             excluded_frame_count: context.application_inputs.len() - selected_count,
             unassigned_frame_count: unassigned,

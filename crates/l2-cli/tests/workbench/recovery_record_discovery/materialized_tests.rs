@@ -10,7 +10,7 @@ fn record_discovery_uses_only_materialized_frames_and_keeps_sessions_whole() -> 
     let report = decode_report(&fixture.case, node_id)?;
 
     assert_primary_report(&report, &fixture, node_id)?;
-    assert_report_is_evidence_only(&fixture.case, &outcome, node_id);
+    assert_report_is_evidence_only(&fixture.case, &outcome, node_id)?;
     assert_primary_omissions(&outcome, &fixture)?;
     assert!(!super::super::discovery_input_coverage_complete(
         &outcome.omissions
@@ -228,6 +228,7 @@ fn single_session_relational_cohort_is_informational_and_does_not_block_recovery
         None,
         None,
         None,
+        &std::env::temp_dir(),
     )?;
     let relational_reports = case
         .nodes()
@@ -275,6 +276,7 @@ fn default_recovery_learns_and_applies_session_relative_record_transform() -> Te
         None,
         None,
         None,
+        &std::env::temp_dir(),
     )?;
     assert!(
         summary.discovery.input_coverage_complete,
@@ -300,7 +302,15 @@ fn deep_recovery_preserves_normal_exact_artifact_and_source_provenance() -> Test
 fn recovered_sources(profile: RecoveryProfile) -> TestResult<Vec<u64>> {
     let fixture = build_session_relative_fixture()?;
     let mut case = fixture.case;
-    let summary = recover_case_with_job(&mut case, profile, 64 * 1024 * 1024, None, None, None)?;
+    let summary = recover_case_with_job(
+        &mut case,
+        profile,
+        64 * 1024 * 1024,
+        None,
+        None,
+        None,
+        &std::env::temp_dir(),
+    )?;
     let output =
         assert_session_relative_recovery(&case, &fixture.plaintext, &fixture.episode_nodes)?;
     let sources = relational_output_sources(&case, output)?;

@@ -5,8 +5,11 @@ use crate::{
         checkpoint::{self as executor_checkpoint, CheckpointUnavailable},
         execution_state::SchedulerCursor,
         relational::{
-            GateAssessment, PreparedRelationalCohort, check_cancelled, checkpoint::ActiveSearch,
-            operational, record_gate::GateStatus, reserve_exact, reserve_executor_memory,
+            GateAssessment, PreparedRelationalCohort, check_cancelled,
+            checkpoint::{ActiveSearch, Boundary},
+            operational,
+            record_gate::GateStatus,
+            reserve_exact, reserve_executor_memory,
             search::CandidateGate,
         },
         resume::RecoveryResume,
@@ -113,6 +116,23 @@ fn prepared_cohorts_have_complete_structural_evidence(
     })
 }
 
+pub(super) fn save_applied(
+    executor: &Executor<'_>,
+    cursor: &mut SchedulerCursor,
+    resume: &mut RecoveryResume<'_>,
+) -> Result<(), RecoveryExecutionError> {
+    let progress = cursor
+        .active_relational
+        .as_ref()
+        .ok_or(RecoveryError::InvariantFailure)?;
+    // Keep the previous generation when the optional late boundary cannot provide
+    // all proofs. The next ordinary scheduler save can include the published Case
+    if prepared_cohorts_have_complete_structural_evidence(&progress.prepared) {
+        commit_boundary(executor, cursor, resume, Boundary::Applied {})?;
+    }
+    Ok(())
+}
+
 pub(super) fn save_boundary(
     executor: &Executor<'_>,
     cursor: &mut SchedulerCursor,
@@ -178,28 +198,38 @@ pub(super) fn save_boundary(
     } else {
         (Vec::new(), None)
     };
-    let active = cursor
-        .active_relational
-        .as_mut()
-        .ok_or(RecoveryError::InvariantFailure)?;
     let mut leases = reserve_exact(3, "relational checkpoint charge allocation failed")?;
     leases.push(cursor_buffer.1);
     leases.extend(gate_buffer.1);
     leases.extend(history_buffer.1);
-    active.active = Some(ActiveSearch {
+    let search = ActiveSearch {
         cursor: cursor_buffer.0,
         gate: gate_buffer.0,
         history: history_buffer.0,
         candidates_examined: search_cursor.candidates_examined(),
         _memory: leases,
-    });
-    resume.save_incremental_or_fallback(executor, cursor)?;
+    };
+    commit_boundary(executor, cursor, resume, Boundary::Search(search))
+}
+
+fn commit_boundary(
+    executor: &Executor<'_>,
+    cursor: &mut SchedulerCursor,
+    resume: &mut RecoveryResume<'_>,
+    boundary: Boundary,
+) -> Result<(), RecoveryExecutionError> {
+    cursor
+        .active_relational
+        .as_mut()
+        .ok_or(RecoveryError::InvariantFailure)?
+        .active = Some(boundary);
+    let result = resume.save_incremental_or_fallback(executor, cursor);
     cursor
         .active_relational
         .as_mut()
         .ok_or(RecoveryError::InvariantFailure)?
         .active = None;
-    Ok(())
+    result
 }
 
 fn encode_cursor(
@@ -363,6 +393,7 @@ mod regression_tests {
             producer_memory: None,
             published_rules: Vec::new(),
             history_used: false,
+            application_coverage: None,
             report_details_complete: true,
             search_exhaustive_within_plan: false,
             candidate_limit_remaining: 0,

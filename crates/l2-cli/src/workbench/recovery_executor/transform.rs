@@ -184,6 +184,7 @@ impl Executor<'_> {
             origins,
         } = prepared;
         let item_state = summary.state;
+        let speculative = self.is_speculative_transform(candidate_id, recipe);
         let commit_result = self.case_transaction_and_finish(candidate_id, |case| {
             let outcome = decode::service::commit_prepared_recipe(case, prepared)
                 .map_err(map_transform_commit_error)?;
@@ -191,12 +192,20 @@ impl Executor<'_> {
                 .created_nodes
                 .first()
                 .ok_or(RecoveryError::InvariantFailure)?;
-            transform_result(case, item, item_state, input_node, recipe, &origins)
+            transform_result(
+                case,
+                item,
+                item_state,
+                input_node,
+                recipe,
+                &origins,
+                speculative,
+            )
         });
         let commit = match commit_result {
             Ok(commit) => commit,
             Err(error) => {
-                if self.is_speculative_transform(candidate_id, recipe) {
+                if speculative {
                     return self.finish_case_evidence_quota(
                         candidate_id,
                         RecoveryTask::Transform(recipe.clone()),
@@ -303,10 +312,11 @@ fn transform_result(
     input_node: u64,
     recipe: &Recipe,
     origins: &[u64],
+    speculative: bool,
 ) -> Result<(TransformCommit, RecoveryResult), RecoveryExecutionError> {
     match state {
         decode::service::DecodeItemState::Completed => {
-            completed_transform(case, item, recipe, origins)
+            completed_transform(case, item, recipe, origins, speculative)
         }
         decode::service::DecodeItemState::Rejected => {
             rejected_transform(case, item.receipt_node, origins)
@@ -322,20 +332,25 @@ fn completed_transform(
     item: &decode::service::DecodeCreatedNodes,
     recipe: &Recipe,
     origins: &[u64],
+    speculative: bool,
 ) -> Result<(TransformCommit, RecoveryResult), RecoveryExecutionError> {
     let status = if recipe.constraints.is_empty() {
         EvidenceStatus::Observed
     } else {
         EvidenceStatus::ConstraintSatisfied
     };
-    add_transaction_links(
-        case,
-        item.receipt_node,
-        origins,
-        "decoding_result",
-        status,
-        DERIVED_REASON,
-    )?;
+    // A merged unconstrained proposal already gets one observed canonical
+    // link per origin. Keep named links for explicit recipes and constraints
+    if !speculative || origins.len() <= 1 || !recipe.constraints.is_empty() {
+        add_transaction_links(
+            case,
+            item.receipt_node,
+            origins,
+            "decoding_result",
+            status,
+            DERIVED_REASON,
+        )?;
+    }
     add_transaction_edge(
         case,
         l2_workbench::evidence::Edge {

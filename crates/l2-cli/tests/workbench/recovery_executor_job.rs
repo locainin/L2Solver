@@ -23,6 +23,7 @@ fn cancelled_job_stops_recovery_before_policy_scans_or_case_mutation() -> Result
         Some(&job),
         None,
         None,
+        &std::env::temp_dir(),
     )
     .err()
     .ok_or("cancelled recovery unexpectedly completed")?;
@@ -49,6 +50,7 @@ fn job_aware_recovery_accepts_profile_and_memory_limits() -> Result<(), Box<dyn 
         Some(&job),
         None,
         None,
+        &std::env::temp_dir(),
     )?;
 
     assert!(summary.case_evidence_collection_complete);
@@ -58,10 +60,11 @@ fn job_aware_recovery_accepts_profile_and_memory_limits() -> Result<(), Box<dyn 
 
 #[test]
 fn recovery_forwards_the_shared_budget_to_recursive_expansion() -> Result<(), Box<dyn Error>> {
-    let (_, archive) = archive_with_duplicate_png_members()?;
+    // The scheduler can admit the root, but expansion cannot copy its full input
+    let archive = stored_zip_entries(&[(b"example.bin", &[0x5a; 8 << 10])])?;
     let mut case = Case::new();
     let root = case.add_bytes_node("http_body", &archive, Vec::new(), serde_json::json!({}))?;
-    let budget = l2_workbench::job::MemoryBudget::new(0);
+    let budget = l2_workbench::job::MemoryBudget::new(4 << 10);
     let error = recover_case_with_job(
         &mut case,
         RecoveryProfile::Fast,
@@ -69,12 +72,24 @@ fn recovery_forwards_the_shared_budget_to_recursive_expansion() -> Result<(), Bo
         None,
         Some(&budget),
         None,
+        &std::env::temp_dir(),
     )
     .err()
     .ok_or("recursive expansion ignored the shared budget")?;
+    assert!(
+        matches!(
+            error,
+            RecoveryExecutionError::Operational {
+                stage: RecoveryStage::RecursiveExpansion,
+                ..
+            }
+        ),
+        "unexpected failure before archive expansion: {error:?}"
+    );
     assert!(matches!(
         crate::memory_error::find(&error),
-        Some(l2_workbench::job::MemoryError::Limit { .. })
+        Some(l2_workbench::job::MemoryError::Limit { requested, .. })
+            if requested == archive.len() as u64
     ));
     assert_eq!(budget.snapshot()?.used_bytes, 0);
     assert!(
@@ -113,6 +128,7 @@ fn recovery_job_counts_committed_validated_artifacts_and_archive_members()
         Some(&job),
         None,
         None,
+        &std::env::temp_dir(),
     )?;
     let snapshot = job.snapshot()?;
     let validated_artifacts = snapshot

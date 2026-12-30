@@ -155,3 +155,6 @@ fn resume_pending_assembly(
 
 #[path = "recovery_executor_checkpoint/lease_lifetime.rs"]
 mod lease_lifetime;
+
+#[path = "recovery_executor_checkpoint/record_run.rs"]
+mod record_run;

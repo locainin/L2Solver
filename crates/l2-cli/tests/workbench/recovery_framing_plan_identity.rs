@@ -9,6 +9,36 @@ use std::error::Error;
 
 const RUN_BYTES: &[u8] = b"one|two|";
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn post_framing_scan_covers_both_storage_backends() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::protocol::RecordSchemaProposalLimits;
+
+    // An empty framing plan isolates the allowance for scanning future evidence
+    let mut case = Case::new();
+    let limits = ProtocolLimits::default();
+    let plan = collect_plan(&case, limits)?;
+    let bound = |case: &Case, output| {
+        super::post_framing_record_phase_work_bound(
+            case,
+            &plan,
+            limits,
+            RecordSchemaProposalLimits::default(),
+            output,
+        )
+    };
+    let output = 1 << 20;
+    let legacy = bound(&case, output)?;
+    case.enable_paged_relationships();
+    let paged = bound(&case, output)?;
+    // This allowance enters the retained decoding receipt, even for tiny inputs
+    assert_eq!(paged, legacy);
+    // Every output blob and two complete node detail scans must fit the plan
+    assert!(paged >= case.blob_count_limit() * output + 2 * case.details_limit());
+    assert!(bound(&case, usize::MAX).is_err());
+    Ok(())
+}
+
 fn framing_case() -> Result<(Case, String, u64), Box<dyn Error>> {
     let mut case = Case::new();
     let source = case.add_source(
@@ -48,7 +78,7 @@ fn add_tcp_run(
 fn unrelated_appended_nodes_blobs_and_edges_keep_the_plan_current() -> Result<(), Box<dyn Error>> {
     let (mut case, _, _) = framing_case()?;
     let plan = collect_plan(&case, ProtocolLimits::default())?;
-    assert!(plan.matches_case(&case));
+    assert!(plan.matches_case(&case)?);
 
     case.add_blob(b"unrelated retained bytes")?;
     let unrelated = case.add_node("unrelated_evidence", None, Vec::new(), json!({}))?;
@@ -60,7 +90,7 @@ fn unrelated_appended_nodes_blobs_and_edges_keep_the_plan_current() -> Result<()
         reason: "Unrelated evidence does not affect framing inputs".to_owned(),
     })?;
 
-    assert!(plan.matches_case(&case));
+    assert!(plan.matches_case(&case)?);
     Ok(())
 }
 
@@ -71,7 +101,7 @@ fn appended_tcp_run_invalidates_the_plan() -> Result<(), Box<dyn Error>> {
 
     add_tcp_run(&mut case, &source, 2, b"red|blue|")?;
 
-    assert!(!plan.matches_case(&case));
+    assert!(!plan.matches_case(&case)?);
     Ok(())
 }
 
@@ -89,7 +119,7 @@ fn appended_contains_edge_for_a_retained_run_invalidates_the_plan() -> Result<()
         reason: "A second parent changes run ancestry".to_owned(),
     })?;
 
-    assert!(!plan.matches_case(&case));
+    assert!(!plan.matches_case(&case)?);
     Ok(())
 }
 
@@ -114,7 +144,7 @@ fn appended_contains_edge_for_a_retained_direction_invalidates_the_plan()
         reason: "A second parent changes direction ancestry".to_owned(),
     })?;
 
-    assert!(!plan.matches_case(&case));
+    assert!(!plan.matches_case(&case)?);
     Ok(())
 }
 
@@ -158,7 +188,7 @@ fn appended_native_application_receipt_invalidates_the_coverage_plan() -> Result
         reason: "A complete native message was recorded".to_owned(),
     })?;
 
-    assert!(!plan.matches_case(&case));
+    assert!(!plan.matches_case(&case)?);
     Ok(())
 }
 
@@ -174,7 +204,7 @@ fn a_rewound_case_does_not_match_a_plan_from_after_the_rewind() -> Result<(), Bo
 
     assert!(transaction_result.is_err());
     let plan_after_append = plan_after_append.ok_or("transaction did not collect a plan")?;
-    assert!(!plan_after_append.matches_case(&case));
+    assert!(!plan_after_append.matches_case(&case)?);
     Ok(())
 }
 
@@ -193,8 +223,8 @@ fn a_different_case_with_identical_contents_and_counts_invalidates_the_plan()
     assert_eq!(case.nodes().len(), deserialized.nodes().len());
     assert_eq!(case.edge_count(), deserialized.edge_count());
     assert_eq!(case.blobs().len(), deserialized.blobs().len());
-    assert!(plan.matches_case(&case));
-    assert!(!plan.matches_case(&cloned));
-    assert!(!plan.matches_case(&deserialized));
+    assert!(plan.matches_case(&case)?);
+    assert!(!plan.matches_case(&cloned)?);
+    assert!(!plan.matches_case(&deserialized)?);
     Ok(())
 }

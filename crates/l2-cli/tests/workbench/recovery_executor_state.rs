@@ -73,7 +73,7 @@ fn cancellation_during_seeding_keeps_the_cursor_and_frontier_unchanged() -> Test
 }
 
 #[test]
-fn invalid_seed_position_or_kind_is_rejected_before_admitting_work() -> TestResult {
+fn invalid_seed_position_or_predecessor_is_rejected_before_admitting_work() -> TestResult {
     for invalid_position in [false, true] {
         let mut case = Case::new();
         case.add_bytes_node("http_body", b"4142", Vec::new(), serde_json::json!({}))?;
@@ -83,13 +83,18 @@ fn invalid_seed_position_or_kind_is_rejected_before_admitting_work() -> TestResu
         executor.case_index = CaseIndex::with_ledger(CaseIndexScanLedger::new()?);
         let mut cursor = SchedulerCursor::default();
         assert!(step(&mut executor, &mut cursor)?);
-        let SchedulerPhase::Seeding { roots, next } = &mut cursor.phase else {
+        let SchedulerPhase::Seeding {
+            total,
+            previous,
+            next,
+        } = &mut cursor.phase
+        else {
             return Err("fixture has no source admission phase".into());
         };
         if invalid_position {
-            *next = roots.len() + 1;
+            *next = *total + 1;
         } else {
-            roots.first_mut().ok_or("missing source")?.1 = "changed_kind".to_owned();
+            *previous = Some(1);
         }
         let candidates = executor.coordinator.candidate_count();
         assert!(step(&mut executor, &mut cursor).is_err());
@@ -113,5 +118,93 @@ fn finished_control_cursor_never_reopens_a_cancelled_job() -> TestResult {
     executor.job = Some(JobProgress::new(job));
     assert!(!step(&mut executor, &mut cursor)?);
     assert_eq!(executor.coordinator.candidate_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn large_root_seeding_uses_a_compact_cursor() -> TestResult {
+    let mut case = Case::new();
+    for id in 0_u64..4_321 {
+        let kind = if id.is_multiple_of(3) {
+            "http_body"
+        } else {
+            "udp_payload"
+        };
+        case.add_bytes_node(
+            kind,
+            &(id % 43).to_be_bytes(),
+            vec![],
+            serde_json::json!({}),
+        )?;
+    }
+    let plan = RecoveryPlan::default();
+    let policy = normal_policy(&case)?;
+    let mut executor = super::new_executor(&mut case, &plan, policy, true, None, None)?;
+    let mut cursor = SchedulerCursor::default();
+    assert!(step(&mut executor, &mut cursor)?);
+    let saved = serde_json::to_vec(&cursor)?;
+    assert!(
+        saved.len() < 512,
+        "seeding cursor used {} bytes",
+        saved.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn spilled_seed_checkpoint_rebuilds_only_the_remaining_schedule() -> TestResult {
+    use super::checkpoint;
+    use l2_workbench::job::MemoryBudget;
+    let mut case = Case::new();
+    for n in 0_u64..1_151 {
+        let kind = if n.is_multiple_of(5) {
+            "udp_payload"
+        } else {
+            "http_body"
+        };
+        case.add_bytes_node(kind, &(n % 17).to_be_bytes(), vec![], serde_json::json!({}))?;
+    }
+    let plan = RecoveryPlan::default();
+    let policy = normal_policy(&case)?;
+    let mut executor = super::new_executor(&mut case, &plan, policy.clone(), true, None, None)?;
+    let mut cursor = SchedulerCursor::default();
+    // Cross the first page, then restart in the middle of a repeated digest
+    for _ in 0..=149 {
+        assert!(step(&mut executor, &mut cursor)?);
+    }
+    let before = executor.case_index.scan_ledger.charged();
+    let mut bytes = Vec::new();
+    checkpoint::write(&executor, &cursor, &mut bytes, 8 << 20)?;
+    let mut expected = Vec::new();
+    while matches!(cursor.phase, SchedulerPhase::Seeding { .. }) {
+        assert!(step(&mut executor, &mut cursor)?);
+        if let SchedulerPhase::Seeding { previous, .. } = cursor.phase {
+            expected.push(previous);
+        }
+    }
+    assert_eq!(expected.len(), 1_151 - 149);
+    let candidates = executor.coordinator.candidate_count();
+    drop(executor);
+
+    let memory = MemoryBudget::new(64 << 20);
+    let (mut resumed, mut saved) =
+        checkpoint::read(&mut case, &plan, &policy, &bytes, 8 << 20, Some(&memory))?;
+    assert_eq!(resumed.case_index.scan_ledger.charged(), before);
+    let during_seeding = memory.snapshot()?.used_bytes;
+    for expected_id in expected {
+        assert!(step(&mut resumed, &mut saved)?);
+        let SchedulerPhase::Seeding { previous, .. } = saved.phase else {
+            return Err("source admission finished early".into());
+        };
+        assert_eq!(previous, expected_id);
+    }
+    assert!(step(&mut resumed, &mut saved)?);
+    assert!(matches!(saved.phase, SchedulerPhase::Running));
+    assert_eq!(resumed.coordinator.candidate_count(), candidates);
+    assert_eq!(resumed.case_index.scan_ledger.charged(), before);
+    assert!(during_seeding >= memory.snapshot()?.used_bytes + (512 << 10));
+    drop(resumed);
+    drop(saved);
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
     Ok(())
 }

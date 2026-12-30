@@ -35,6 +35,7 @@ mod provenance_tests;
 #[path = "../../tests/export/source_identity.rs"]
 mod source_identity_tests;
 
+pub use media::contains_bounded_media;
 pub use run::run_with_job;
 
 #[cfg(test)]

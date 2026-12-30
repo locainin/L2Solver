@@ -2,8 +2,7 @@ use super::*;
 
 pub(super) fn relational_output_sources(case: &Case, output: u64) -> TestResult<Vec<u64>> {
     let mut nodes = case
-        .edges()
-        .expect("read fixture relationships")
+        .edges()?
         .iter()
         .filter(|edge| edge.from == output && edge.relation == "derived_from")
         .map(|edge| edge.to)
@@ -18,8 +17,7 @@ pub(super) fn relational_output_sources(case: &Case, output: u64) -> TestResult<
             let frame_id = frame_id.as_u64().ok_or("invalid decoded frame id")?;
             let before = nodes.len();
             nodes.extend(
-                case.edges()
-                    .expect("read fixture relationships")
+                case.edges()?
                     .iter()
                     .filter(|edge| edge.from == frame_id && edge.relation == "decoded_from")
                     .map(|edge| edge.to),
@@ -44,9 +42,9 @@ pub(super) fn assert_session_relative_recovery(
         0,
         "relational analysis was not scheduled"
     );
-    let (report_node_id, report, output_node_id) = select_session_relative_report(case, plaintext)
+    let (report_node_id, report, output_node_id) = select_session_relative_report(case, plaintext)?
         .ok_or("no relational report is linked to the exact expected output")?;
-    let selected_receipts = selected_record_receipt_ids(case, report_node_id);
+    let selected_receipts = selected_record_receipt_ids(case, report_node_id)?;
     assert_ne!(
         selected_receipts.len(),
         0,
@@ -81,7 +79,7 @@ pub(super) fn assert_session_relative_recovery(
     );
     assert_deferred_fallback_work_is_visible(&report)?;
     assert_relational_schema_handoff(case, report_node_id, &report, plaintext)?;
-    assert_decoded_frames_feed_record_parser(case);
+    assert_decoded_frames_feed_record_parser(case)?;
     Ok(output_node_id)
 }
 
@@ -243,33 +241,30 @@ pub(super) fn session_relative_session_wire(
 fn select_session_relative_report(
     case: &Case,
     expected_output: &[u8],
-) -> Option<(u64, Value, u64)> {
-    case.nodes()
+) -> TestResult<Option<(u64, Value, u64)>> {
+    let edges = case.edges()?;
+    Ok(case
+        .nodes()
         .iter()
         .filter(|n| n.kind == "recovery_relational_transform_report")
         .find_map(|node| {
             let report: Value =
                 serde_json::from_slice(&case.blob(node.blob.as_deref()?)?.bytes).ok()?;
-            let out_id = case
-                .edges()
-                .expect("read fixture relationships")
-                .iter()
-                .find_map(|edge| {
-                    if edge.from != node.id || edge.relation != "supports_relational_output" {
-                        return None;
-                    }
-                    let out = case.node(edge.to)?;
-                    if out.kind != "relational_transform_output"
-                        || out.details.get("report_node_id").and_then(Value::as_u64)
-                            != Some(node.id)
-                    {
-                        return None;
-                    }
-                    (case.blob(out.blob.as_deref()?)?.bytes.as_slice() == expected_output)
-                        .then_some(out.id)
-                })?;
+            let out_id = edges.iter().find_map(|edge| {
+                if edge.from != node.id || edge.relation != "supports_relational_output" {
+                    return None;
+                }
+                let out = case.node(edge.to)?;
+                if out.kind != "relational_transform_output"
+                    || out.details.get("report_node_id").and_then(Value::as_u64) != Some(node.id)
+                {
+                    return None;
+                }
+                (case.blob(out.blob.as_deref()?)?.bytes.as_slice() == expected_output)
+                    .then_some(out.id)
+            })?;
             Some((node.id, report, out_id))
-        })
+        }))
 }
 
 pub(super) fn assert_report_links_exact_output(
@@ -280,14 +275,11 @@ pub(super) fn assert_report_links_exact_output(
     expected_output: &[u8],
 ) -> TestResult<()> {
     assert!(
-        case.edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == report_node_id
-                    && edge.to == output_node_id
-                    && edge.relation == "supports_relational_output"
-            }),
+        case.edges()?.iter().any(|edge| {
+            edge.from == report_node_id
+                && edge.to == output_node_id
+                && edge.relation == "supports_relational_output"
+        }),
         "the selected exact output is not linked to its report"
     );
     let output = case

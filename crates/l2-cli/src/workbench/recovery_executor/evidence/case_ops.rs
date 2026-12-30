@@ -84,7 +84,7 @@ impl Executor<'_> {
     ) -> Result<u64, RecoveryExecutionError> {
         let blob_id = self.node_blob_id(output_node)?.to_owned();
         let key = contextual_view_key(&blob_id, receipt_node, input_node)?;
-        if let Some(view_node) = self.case_index.contextual_decoding_views.get(&key).copied() {
+        if let Some(view_node) = self.case_index.contextual_decoding_views.get(&key)? {
             self.ensure_contextual_decoding_view_edges(view_node, receipt_node, input_node)?;
             return Ok(view_node);
         }
@@ -158,17 +158,16 @@ impl Executor<'_> {
         candidate_id: RecoveryCandidateId,
         write: impl FnOnce(&mut Case) -> Result<(T, RecoveryResult), RecoveryExecutionError>,
     ) -> Result<T, RecoveryExecutionError> {
-        self.case_transaction_and_finish_with_coordinator(candidate_id, |case, _| write(case))
+        self.case_transaction_and_finish_with_context(candidate_id, |case, _, _| write(case))
     }
 
-    pub(in crate::workbench::recovery_executor) fn case_transaction_and_finish_with_coordinator<
-        T,
-    >(
+    pub(in crate::workbench::recovery_executor) fn case_transaction_and_finish_with_context<T>(
         &mut self,
         candidate_id: RecoveryCandidateId,
         write: impl FnOnce(
             &mut Case,
             &mut RecoveryCoordinator,
+            &super::super::CaseIndex,
         ) -> Result<(T, RecoveryResult), RecoveryExecutionError>,
     ) -> Result<T, RecoveryExecutionError> {
         self.refresh_case_index()?;
@@ -176,7 +175,7 @@ impl Executor<'_> {
         let case = &mut *self.case;
         let coordinator = &mut self.coordinator;
         let result = case.transaction(|case| {
-            let (value, recovery_result) = write(case, coordinator)?;
+            let (value, recovery_result) = write(case, coordinator, &self.case_index)?;
             if let Some(contract) = recovery_result.evidence_link_contract() {
                 add_transaction_links(
                     case,
@@ -254,8 +253,13 @@ impl Executor<'_> {
         details: Value,
         result_for_node: impl FnOnce(u64) -> RecoveryResult,
     ) -> Result<u64, RecoveryExecutionError> {
+        let export = !self.snapshot_candidates;
         self.case_transaction_and_finish(candidate_id, |case| {
-            let node_id = case.add_bytes_node(kind, bytes, Vec::new(), details)?;
+            let node_id = if export {
+                case.add_export_receipt_node(kind, bytes, details)?
+            } else {
+                case.add_bytes_node(kind, bytes, Vec::new(), details)?
+            };
             let result = result_for_node(node_id);
             Ok((node_id, result))
         })

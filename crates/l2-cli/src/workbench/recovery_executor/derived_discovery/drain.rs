@@ -1,10 +1,10 @@
+use super::spans::RecordSpans;
 use super::state::{
     DerivedDiscovery, DerivedFramingCohort, DerivedFramingCohortKey, DerivedGenerationId,
     PendingFramingInput, TransformOutputRegistration,
 };
 use crate::workbench::recovery_executor::{
-    Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission, RecoveryStage,
-    RecoveryTask, case_input,
+    Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryStage, RecoveryTask, case_input,
     framing_discovery::{FramingDiscoveryPlan, FramingInput},
     record_discovery::{RecordCohortKey, RecordFrameInput},
 };
@@ -53,8 +53,8 @@ impl DerivedDiscovery {
         let mut retained = 0_usize;
         let mut total_bytes = 0_usize;
         for entry in entries {
-            let input = entry.context.input;
-            if let Some(reason) = framing_input_omission(&input, retained, total_bytes, limits) {
+            let input = &entry.context.input;
+            if let Some(reason) = framing_input_omission(input, retained, total_bytes, limits) {
                 self.record_omission(&input.source_id, reason)?;
                 continue;
             }
@@ -67,7 +67,7 @@ impl DerivedDiscovery {
             retained = retained
                 .checked_add(1)
                 .ok_or_else(|| invalid_work("derived framing input count overflowed"))?;
-            inputs.push(input);
+            inputs.push(input.clone());
             parents.push(entry.parent);
         }
         if inputs.is_empty() {
@@ -83,31 +83,8 @@ impl DerivedDiscovery {
 
     pub(in crate::workbench::recovery_executor) fn take_record_cohorts(
         &mut self,
-    ) -> BTreeMap<RecordCohortKey, Vec<(RecoveryCandidateId, RecordFrameInput)>> {
+    ) -> BTreeMap<RecordCohortKey, RecordSpans> {
         std::mem::take(&mut self.pending_records)
-    }
-
-    pub(in crate::workbench::recovery_executor) fn take_omissions(
-        &mut self,
-    ) -> Result<Vec<RecoveryOmission>, RecoveryExecutionError> {
-        let pending = std::mem::take(&mut self.omission_counts);
-        let mut omissions = Vec::new();
-        omissions
-            .try_reserve_exact(pending.len())
-            .map_err(|source| operational("derived omission allocation failed", source))?;
-        for (source_id, reason_counts) in pending {
-            let omitted_runs = reason_counts
-                .values()
-                .try_fold(0_usize, |total, count| total.checked_add(*count));
-            let omitted_runs =
-                omitted_runs.ok_or_else(|| invalid_work("derived omission count overflowed"))?;
-            omissions.push(RecoveryOmission::FramingDiscoveryInputs {
-                source_id: Some(source_id),
-                omitted_runs,
-                reason_counts,
-            });
-        }
-        Ok(omissions)
     }
 }
 
@@ -281,8 +258,8 @@ impl Executor<'_> {
         for cohort in cohorts {
             self.enqueue_derived_framing_discovery(cohort)?;
         }
-        self.omissions
-            .extend(self.derived_discovery.take_omissions()?);
+        self.derived_discovery
+            .flush_omissions(&mut self.omissions)?;
         Ok(scheduled)
     }
 
@@ -291,8 +268,8 @@ impl Executor<'_> {
     ) -> Result<bool, RecoveryExecutionError> {
         if !self.plan.discover_records {
             self.derived_discovery.take_record_cohorts();
-            self.omissions
-                .extend(self.derived_discovery.take_omissions()?);
+            self.derived_discovery
+                .flush_omissions(&mut self.omissions)?;
             return Ok(false);
         }
         let cohorts = self.derived_discovery.take_record_cohorts();
@@ -300,8 +277,8 @@ impl Executor<'_> {
         for (key, frames) in cohorts {
             self.enqueue_derived_record_discovery(key, frames)?;
         }
-        self.omissions
-            .extend(self.derived_discovery.take_omissions()?);
+        self.derived_discovery
+            .flush_omissions(&mut self.omissions)?;
         Ok(scheduled)
     }
 
@@ -314,8 +291,8 @@ impl Executor<'_> {
         if transform_candidates_enabled {
             self.derived_discovery
                 .seed_tcp_contexts(plan, self.policy.resources.max_context_aliases)?;
-            self.omissions
-                .extend(self.derived_discovery.take_omissions()?);
+            self.derived_discovery
+                .flush_omissions(&mut self.omissions)?;
         }
         Ok(())
     }
@@ -346,8 +323,8 @@ impl Executor<'_> {
                 limits: ProtocolLimits::default(),
             },
         )?;
-        self.omissions
-            .extend(self.derived_discovery.take_omissions()?);
+        self.derived_discovery
+            .flush_omissions(&mut self.omissions)?;
         Ok(())
     }
 }

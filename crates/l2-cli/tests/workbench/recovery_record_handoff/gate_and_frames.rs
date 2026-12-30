@@ -44,7 +44,8 @@ pub(in super::super) fn assert_exact_raw_handoff(
     let candidate = required_node(case, candidate_node_id, "record_candidate")?;
     let receipt_node_id = required_u64(&candidate.details, "receipt_node")?;
     let receipt = required_node(case, receipt_node_id, "record_parse_receipt")?;
-    let receipt_json = json_blob(case, receipt)?;
+    let receipt_json =
+        super::super::published_receipts::Receipts::read(case)?.receipt(receipt.id)?;
     let schema = assert_parse_receipt(case, &receipt_json, &frame_ids)?;
     assert_application_gate_matches_assembly(
         case,

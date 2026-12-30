@@ -1,6 +1,4 @@
-use super::case_index::CaseIndex;
-#[cfg(test)]
-use super::case_index::index_allocation_error;
+use super::case_index::{CaseIndex, index_allocation_error};
 use crate::workbench::{
     framing_materialize::FramingSelectionBasis,
     recovery_executor::{
@@ -75,6 +73,7 @@ pub(in crate::workbench::recovery_executor) struct Executor<'a> {
         HashMap<RecoveryCandidateId, Vec<RelationalDiscoveryContext>>,
     pub(in crate::workbench::recovery_executor) transform_proposal_receipts:
         HashMap<RecoveryCandidateId, discovery::OrderedProposalReceipts>,
+    pub(in crate::workbench::recovery_executor) frame_queue: super::super::frame_queue::FrameQueue,
     pub(in crate::workbench::recovery_executor) omissions: Vec<RecoveryOmission>,
     pub(in crate::workbench::recovery_executor) complete_negative_transform_searches: usize,
     pub(in crate::workbench::recovery_executor) cycle_skips: usize,
@@ -225,7 +224,7 @@ impl Executor<'_> {
 
     pub(in crate::workbench::recovery_executor) fn initialize_case_index(
         &mut self,
-    ) -> Result<Vec<(u64, String)>, RecoveryExecutionError> {
+    ) -> Result<usize, RecoveryExecutionError> {
         self.case_index.initialize(self.case)
     }
 
@@ -347,21 +346,35 @@ pub(in crate::workbench::recovery_executor) struct JsonReceiptSpec {
 }
 
 pub(in crate::workbench::recovery_executor) fn finish_executor(
-    executor: Executor<'_>,
+    mut executor: Executor<'_>,
 ) -> Result<RecoveryExecutionOutcome, RecoveryExecutionError> {
-    #[cfg(test)]
-    let mut executor = executor;
+    // A borrowed page can resolve the final pending learning occurrence.
+    // Keep its slot stable until no candidate or checkpoint refers to indexes
+    executor.omissions.retain(|item| {
+        !matches!(
+            item,
+            RecoveryOmission::RecordDiscoveryLearningSample {
+                unsampled_frames: 0,
+                ..
+            }
+        )
+    });
     let candidate_count = executor.coordinator.candidate_count();
     #[cfg(test)]
     let candidates = snapshot_candidates(&mut executor)?;
     #[cfg(test)]
     let complete = executor.omissions.is_empty() && executor.case.collection_complete();
     let resources = resource_summary(&executor)?;
+    let (stages, task_dispositions) =
+        crate::recovery_ledger::StageLedger::capture(executor.coordinator.candidates())
+            .map_err(index_allocation_error)?;
     Ok(RecoveryExecutionOutcome {
         memory_limited: executor.memory_limited,
         #[cfg(test)]
         candidates,
         candidate_count,
+        stages,
+        task_dispositions,
         complete_negative_transform_searches: executor.complete_negative_transform_searches,
         validated_artifact_count: executor.validated_artifacts.len(),
         omissions: executor.omissions,
