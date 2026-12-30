@@ -58,6 +58,8 @@ mod record;
 #[cfg(feature = "workbench")]
 mod recovery_job;
 #[cfg(feature = "workbench")]
+mod recovery_ledger;
+#[cfg(feature = "workbench")]
 mod refine;
 mod relationships;
 mod relationships_report;
