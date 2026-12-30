@@ -60,7 +60,7 @@ pub use records::{
     RecordBoundaryCue, RecordCount, RecordDiscoveryError, RecordDiscoveryLimits,
     RecordDiscoveryPartition, RecordDiscoveryValidationBasis, RecordError, RecordGroupOutcome,
     RecordGroupReceipt, RecordInput, RecordLengthMeaning, RecordLimits, RecordParseReport,
-    RecordSchema, RecordSchemaAnalysisReport, RecordSchemaDiscoveryReport,
+    RecordRunIndex, RecordSchema, RecordSchemaAnalysisReport, RecordSchemaDiscoveryReport,
     RecordSchemaDiscoverySpace, RecordSchemaFalsification, RecordSchemaHypothesis,
     RecordSchemaMultiStrategyAnalysisReport, RecordSchemaProposalLimits,
     RecordSchemaProposalReport, RecordSchemaProposalValidationBasis, RecordSchemaStrategy,

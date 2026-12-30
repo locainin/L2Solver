@@ -1,4 +1,5 @@
 mod assembly;
+mod indexed;
 mod parsing;
 
 use crate::support::{TestResult, protocol::counted_schema};

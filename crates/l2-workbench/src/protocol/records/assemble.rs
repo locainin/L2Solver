@@ -1,4 +1,7 @@
 mod budget;
+mod indexed;
+
+pub use indexed::RecordRunIndex;
 mod sequence;
 mod validation;
 

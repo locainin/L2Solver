@@ -10,7 +10,7 @@ mod parse;
 mod proposal;
 mod work;
 
-pub use assemble::{assemble_record_groups, assemble_record_groups_from_inputs};
+pub use assemble::{RecordRunIndex, assemble_record_groups, assemble_record_groups_from_inputs};
 pub use assembly_plan::{
     BoundRecordAssemblyPlan, RecordAssemblyBindStats, RecordAssemblyHeaderModel,
     RecordAssemblyMaterializedLayout, RecordAssemblyModelStatus, RecordAssemblyPlan,
