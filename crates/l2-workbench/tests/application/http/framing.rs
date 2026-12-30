@@ -107,6 +107,7 @@ fn chunked_bodies_extensions_trailers_and_partial_tails() -> Result<(), &'static
         trailer_range,
         raw_remainder,
         complete,
+        ..
     } = &m.body
     else {
         return Err("expected chunked");

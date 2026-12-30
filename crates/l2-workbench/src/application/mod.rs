@@ -7,6 +7,7 @@ mod analyze;
 pub mod dns_tcp;
 pub mod ftp;
 pub mod http;
+pub mod smtp;
 
 pub use analyze::{
     ApplicationReport, BudgetOmission, ByteRange, MAX_ENTRIES, MAX_HTTP_HEADER_BYTES,

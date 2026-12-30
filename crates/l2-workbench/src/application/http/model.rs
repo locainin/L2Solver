@@ -72,6 +72,8 @@ pub enum HttpBody {
     },
     Chunked {
         chunks: Vec<ByteRange>,
+        /// The validated zero-size line even when trailer parsing fails
+        terminal_chunk: Option<ByteRange>,
         trailers: Vec<HttpHeader>,
         trailer_range: Option<ByteRange>,
         raw_remainder: Option<ByteRange>,
@@ -107,6 +109,7 @@ pub(super) enum BodyPolicy {
 
 pub(super) struct ChunkScan {
     pub chunks: Vec<ByteRange>,
+    pub terminal_chunk: Option<ByteRange>,
     pub trailers: Vec<HttpHeader>,
     pub trailer_range: Option<ByteRange>,
     pub raw_remainder: Option<ByteRange>,

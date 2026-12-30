@@ -78,3 +78,77 @@ fn truncated_data_after_a_valid_spaced_extension_remains_incomplete() {
         })
     ));
 }
+
+#[test]
+fn many_chunks_leave_header_budget_for_trailers_and_next_message() -> Result<(), &'static str> {
+    let mut wire = HEAD.as_bytes().to_vec();
+    for n in 0..512 {
+        wire.extend_from_slice(b"1\r\n");
+        wire.push(u8::try_from(n % 251).map_err(|_| "byte")?);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\nX-End: yes\r\n\r\nGET /more HTTP/1.1\r\nHost: next.test\r\n\r\n");
+    let report = decode_http(&wire, COMPLETE);
+    assert_eq!(report.status, ParseStatus::Complete);
+    assert_eq!(report.budget_omissions.len(), 0);
+    assert_eq!(report.findings.len(), 2);
+    let HttpBody::Chunked {
+        chunks,
+        trailers,
+        complete: true,
+        ..
+    } = &report.findings.first().ok_or("head")?.body
+    else {
+        return Err("expected a complete chunked body");
+    };
+    assert_eq!(chunks.len(), 512);
+    assert_eq!(trailers.len(), 1);
+    for (n, range) in chunks.iter().enumerate() {
+        assert_eq!(range.offset, HEAD.len() + n * 6 + 3);
+        assert_eq!(
+            range.slice(&wire),
+            Some([u8::try_from(n % 251).map_err(|_| "byte")?].as_slice())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn chunk_limit_admits_terminator_and_spans_messages() -> Result<(), &'static str> {
+    use l2_workbench::application::{ParserBudget, http::MAX_HTTP_CHUNKS};
+    let mut wire = HEAD.as_bytes().to_vec();
+    for _ in 0..MAX_HTTP_CHUNKS {
+        wire.extend_from_slice(b"1\r\na\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    wire.extend_from_slice(HEAD.as_bytes());
+    let tail = wire.len();
+    wire.extend_from_slice(b"1\r\nx\r\n0\r\n\r\n");
+    let report = decode_http(&wire, COMPLETE);
+    let [first, second] = report.findings.as_slice() else {
+        return Err("missing messages");
+    };
+    assert!(matches!(
+        first.body,
+        HttpBody::Chunked {
+            complete: true,
+            terminal_chunk: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        second.body,
+        HttpBody::Chunked {
+            complete: false,
+            terminal_chunk: None,
+            ..
+        }
+    ));
+    let [omission] = report.budget_omissions.as_slice() else {
+        return Err("missing chunk budget");
+    };
+    assert_eq!(omission.budget, ParserBudget::HttpChunks);
+    assert_eq!(omission.range.offset, tail);
+    assert_eq!(omission.range.length, wire.len() - tail);
+    Ok(())
+}

@@ -92,6 +92,7 @@ fn ftp_entries_mark_partial() -> Result<(), Box<dyn Error>> {
         .get("ftp")
         .ok_or("missing FTP parser summary")?;
     assert_eq!(ftp.get("items"), Some(&Value::from(256)));
+    assert_eq!(ftp.get("budget_impact"), Some(&Value::from("incomplete")));
     assert_eq!(
         ftp.pointer("/unparsed/0/offset"),
         Some(&Value::from(256 * 6))

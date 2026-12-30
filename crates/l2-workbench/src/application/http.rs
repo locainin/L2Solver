@@ -15,6 +15,10 @@ use super::{
     empty_report, finish_report, record_omission, record_status, unsupported_input,
 };
 
+/// Per-stream data ranges, independent of message, header and trailer entries
+/// This caps the range table at 1 MiB of logical entries on 64-bit systems
+pub const MAX_HTTP_CHUNKS: usize = 65_536;
+
 /// Frame complete HTTP/1 messages from one contiguous stream candidate
 #[must_use]
 pub fn decode_http(bytes: &[u8], context: ParseContext) -> ParseReport<HttpMessage> {
@@ -38,6 +42,7 @@ pub fn decode_http_with_methods(
     }
     let mut report = empty_report();
     let mut budget = 0;
+    let mut chunks = 0;
     let mut cursor = 0;
     let mut response_method_index = 0;
 
@@ -66,6 +71,7 @@ pub fn decode_http_with_methods(
             head.body_offset,
             policy,
             &mut budget,
+            &mut chunks,
             context.end_observed,
         );
         // The successful CONNECT response ends at its header boundary
@@ -131,6 +137,7 @@ fn parse_body(
     body_start: usize,
     policy: BodyPolicy,
     budget: &mut usize,
+    chunks: &mut usize,
     end_observed: bool,
 ) -> BodyParse {
     match policy {
@@ -144,7 +151,7 @@ fn parse_body(
             stop_after: false,
         },
         BodyPolicy::ContentLength(expected) => parse_content_body(bytes, body_start, expected),
-        BodyPolicy::Chunked => parse_chunk_body(bytes, body_start, budget),
+        BodyPolicy::Chunked => parse_chunk_body(bytes, body_start, budget, chunks),
         BodyPolicy::CloseDelimited => parse_close_body(bytes, body_start, end_observed),
         BodyPolicy::Tunnel(status) => parse_tunnel_body(bytes, body_start, status),
         BodyPolicy::Unsupported => unresolved_body(bytes, body_start, ParseStatus::Unsupported),
@@ -195,12 +202,18 @@ fn parse_content_body(bytes: &[u8], start: usize, expected: usize) -> BodyParse 
     }
 }
 
-fn parse_chunk_body(bytes: &[u8], start: usize, budget: &mut usize) -> BodyParse {
-    let scan = scan_chunked(bytes, start, budget);
+fn parse_chunk_body(
+    bytes: &[u8],
+    start: usize,
+    budget: &mut usize,
+    chunks: &mut usize,
+) -> BodyParse {
+    let scan = scan_chunked(bytes, start, budget, chunks);
     BodyParse {
         framing: HttpFraming::Chunked,
         body: HttpBody::Chunked {
             chunks: scan.chunks,
+            terminal_chunk: scan.terminal_chunk,
             trailers: scan.trailers,
             trailer_range: scan.trailer_range,
             raw_remainder: scan.raw_remainder,

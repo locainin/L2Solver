@@ -9,8 +9,12 @@ use crate::{
         dns_tcp::decode_dns_tcp,
         ftp::{FtpItem, decode_ftp},
         http::{HttpBody, HttpMessage, HttpRequestMethod, decode_http_with_methods},
+        smtp,
     },
-    evidence::{CheckedByteMappingCursor, EvidenceStatus},
+    evidence::{
+        CheckedByteMappingCursor, Edge, EvidenceError, EvidenceStatus, MAX_NODE_DETAILS_BYTES,
+        MAX_TOTAL_SOURCE_RANGES,
+    },
 };
 use serde_json::json;
 use std::{borrow::Cow, error::Error};
@@ -30,23 +34,39 @@ pub(super) fn add(
     let ftp = decode_ftp(bytes, parse_context);
     note_limits(context, "DNS over TCP", &dns.budget_omissions)?;
     note_limits(context, "HTTP", &http.budget_omissions)?;
-    note_limits(context, "FTP", &ftp.budget_omissions)?;
-    // A failed format attempt remains a check result, not a protocol identification
-    let checks = value_node(
-        context,
-        "application_checks",
-        json!({
-            "dns_tcp": {"status": dns.status, "structural_messages": dns.findings.iter().filter(|item| item.message.is_some()).count(),
-                "unparsed": &dns.unparsed, "budget_omissions": &dns.budget_omissions},
-            "http": {"status": http.status, "messages": http.findings.len(),
-                "unparsed": &http.unparsed, "budget_omissions": &http.budget_omissions},
-            "ftp": {"status": ftp.status, "items": ftp.findings.len(),
-                "unparsed": &ftp.unparsed, "budget_omissions": &ftp.budget_omissions},
-            "start_known": parse_context.start_known, "end_observed": parse_context.end_observed,
-            "interpretation": "Independent framing candidates; ports and printable data do not select a protocol",
-        }),
-        &[],
-    )?;
+    // FTP also accepts arbitrary printable lines. Its entry cap can fall
+    // inside a different, fully delimited exchange on the same bytes
+    let smtp_data = smtp::alternative(bytes, parse_context, &ftp.budget_omissions);
+    let mut checks = json!({
+        "dns_tcp": {"status": dns.status, "structural_messages": dns.findings.iter().filter(|item| item.message.is_some()).count(),
+            "unparsed": &dns.unparsed, "budget_omissions": &dns.budget_omissions},
+        "http": {"status": http.status, "messages": http.findings.len(),
+            "unparsed": &http.unparsed, "budget_omissions": &http.budget_omissions},
+        "ftp": {"status": ftp.status, "items": ftp.findings.len(),
+            "unparsed": &ftp.unparsed, "budget_omissions": &ftp.budget_omissions},
+        "start_known": parse_context.start_known, "end_observed": parse_context.end_observed,
+        "interpretation": "Independent framing candidates; ports and printable data do not select a protocol",
+    });
+    // Preserve canonical receipts for unaffected candidates and attach the
+    // distinction only when there is an actual FTP omission to explain
+    if !ftp.budget_omissions.is_empty() {
+        let impact = if let Some(range) = smtp_data {
+            checks
+                .as_object_mut()
+                .ok_or("invalid application receipt")?
+                .insert("smtp_data_candidate".into(), json!(range));
+            "alternative_candidate"
+        } else {
+            note_limits(context, "FTP", &ftp.budget_omissions)?;
+            "incomplete"
+        };
+        checks
+            .get_mut("ftp")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("missing FTP receipt")?
+            .insert("budget_impact".into(), json!(impact));
+    }
+    let checks = value_node(context, "application_checks", checks, &[])?;
     context.edge(
         input_node,
         checks,
@@ -90,6 +110,7 @@ fn note_limits(
         let limit = match omission.budget {
             ParserBudget::InputBytes => "input size",
             ParserBudget::Entries => "entry",
+            ParserBudget::HttpChunks => "HTTP data chunk",
             ParserBudget::LineBytes => "line length",
             ParserBudget::HeaderBytes => "header size",
             ParserBudget::ReplyBytes => "reply size",
@@ -104,6 +125,41 @@ fn note_limits(
     Ok(())
 }
 
+fn message_node(
+    context: &mut Context<'_>,
+    message: &HttpMessage,
+    mappings: &[MappedRange],
+) -> Result<u64, Box<dyn Error>> {
+    // Serialize directly so large chunk lists never become an in-memory JSON tree
+    let bytes = serde_json::to_vec(message)?;
+    let ranges = mappings
+        .iter()
+        .map(|mapping| mapping.range.clone())
+        .collect();
+    let kind = "http_message_candidate";
+    if bytes.len() <= MAX_NODE_DETAILS_BYTES {
+        return Ok(context
+            .case
+            .add_node(kind, None, ranges, serde_json::from_slice(&bytes)?)?);
+    }
+
+    // Framing discovery reads these fields without loading receipt payloads
+    let chunks = match &message.body {
+        HttpBody::Chunked { chunks, .. } => Some(chunks.len()),
+        _ => None,
+    };
+    Ok(context.case.add_bytes_node(
+        kind,
+        &bytes,
+        ranges,
+        json!({
+            "representation": "json_blob", "bytes": bytes.len(),
+            "range": message.range, "status": message.status,
+            "framing": message.framing, "start": message.start, "chunk_count": chunks,
+        }),
+    )?)
+}
+
 fn http_candidates(
     context: &mut Context<'_>,
     input_node: u64,
@@ -113,12 +169,7 @@ fn http_candidates(
 ) -> Result<(), Box<dyn Error>> {
     for message in &http.findings {
         let ranges = clip(mappings, message.range.offset, message.range.length)?;
-        let id = value_node(
-            context,
-            "http_message_candidate",
-            serde_json::to_value(message)?,
-            &ranges,
-        )?;
+        let id = message_node(context, message, &ranges)?;
         context.edge(
             input_node,
             id,
@@ -177,6 +228,13 @@ fn body(
         let mut cursor = CheckedByteMappingCursor::new(mappings)?;
         let mut bytes = Vec::new();
         let mut origins = Vec::new();
+        // Overlapping observations can multiply a large number of chunks.
+        // Stop before materializing more ranges than the graph can retain
+        let available = context
+            .case
+            .source_range_limit()
+            .saturating_sub(context.case.resource_usage().source_ranges)
+            .min(MAX_TOTAL_SOURCE_RANGES);
         for chunk in chunks {
             let data = chunk
                 .slice(input)
@@ -193,6 +251,16 @@ fn body(
                 },
                 None => clip(mappings, chunk.offset, chunk.length)?,
             };
+            if clipped.len() > available.saturating_sub(origins.len()) {
+                return Err(EvidenceError::QuotaExceeded {
+                    field: "source ranges",
+                    maximum: context
+                        .case
+                        .source_range_limit()
+                        .min(MAX_TOTAL_SOURCE_RANGES),
+                }
+                .into());
+            }
             origins.extend(clipped.into_iter().map(|mut mapping| {
                 mapping.offset += start;
                 mapping
@@ -201,21 +269,53 @@ fn body(
         }
         (Cow::Owned(bytes), origins)
     };
-    let id = context.case.add_mapped_bytes_node("http_body", &bytes, &origins, json!({
-        "status": status, "framing_complete": complete, "body_length": bytes.len(), "input_ranges": chunks,
+    publish_body(context, message, &bytes, &origins, chunks, status, complete)
+}
+
+fn publish_body(
+    context: &mut Context<'_>,
+    message: u64,
+    bytes: &[u8],
+    origins: &[MappedRange],
+    chunks: &[ByteRange],
+    status: ParseStatus,
+    complete: bool,
+) -> Result<(), Box<dyn Error>> {
+    // A large chunk list already lives in the message receipt. The independent
+    // byte mapping receipt links the dechunked output back to capture offsets
+    let mut details = json!({
+        "status": status, "framing_complete": complete, "body_length": bytes.len(),
         "interpretation": "Body bytes under this framing candidate; content encoding and authenticity are unresolved",
-    }))?;
-    context.edge(
-        message,
-        id,
-        "derived_from",
-        if status == ParseStatus::Complete && complete {
-            EvidenceStatus::ConstraintSatisfied
-        } else {
-            EvidenceStatus::Unresolved
-        },
-        "HTTP body framing supplies the listed byte ranges; chunk metadata is excluded",
-    )?;
-    artifacts::add(context, id, &bytes, &origins)?;
-    Ok(())
+    });
+    let fields = details.as_object_mut().ok_or("invalid HTTP body details")?;
+    if chunks.len() > 1
+        && context
+            .case
+            .node(message)
+            .is_some_and(|node| node.blob.is_some())
+    {
+        fields.insert("input_ranges_receipt".into(), json!(message));
+        fields.insert("input_ranges_pointer".into(), json!("/body/chunks"));
+        fields.insert("input_range_count".into(), json!(chunks.len()));
+    } else {
+        fields.insert("input_ranges".into(), json!(chunks));
+    }
+    // A retained receipt requires the parent edge, including at quota boundaries
+    let id = context.case.transaction(|case| {
+        let id = case.add_mapped_bytes_node("http_body", bytes, origins, details)?;
+        case.add_edge(Edge {
+            from: message,
+            to: id,
+            relation: "derived_from".into(),
+            status: if status == ParseStatus::Complete && complete {
+                EvidenceStatus::ConstraintSatisfied
+            } else {
+                EvidenceStatus::Unresolved
+            },
+            reason: "HTTP body framing supplies the listed byte ranges; chunk metadata is excluded"
+                .into(),
+        })?;
+        Ok::<_, EvidenceError>(id)
+    })?;
+    artifacts::add(context, id, bytes, origins)
 }

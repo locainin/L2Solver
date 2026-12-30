@@ -1,18 +1,23 @@
 use super::syntax::{ScannedLine, is_token_byte, line_range};
 use super::{
-    consume_entry,
+    MAX_HTTP_CHUNKS, consume_entry,
     headers::parse_header,
     model::{ChunkScan, HttpHeader, HttpLineEnding},
 };
 use crate::application::{ByteRange, MAX_HTTP_HEADER_BYTES, ParseStatus, ParserBudget};
 
-pub(super) fn scan_chunked(bytes: &[u8], start: usize, budget: &mut usize) -> ChunkScan {
+pub(super) fn scan_chunked(
+    bytes: &[u8],
+    start: usize,
+    budget: &mut usize,
+    used: &mut usize,
+) -> ChunkScan {
     let mut cursor = start;
     let mut chunks = Vec::new();
     let trailers = Vec::new();
 
     loop {
-        let (chunk_line, chunk_size) = match next_chunk_line(bytes, cursor, budget) {
+        let (chunk_line, chunk_size) = match next_chunk_line(bytes, cursor) {
             Ok(chunk) => chunk,
             Err(error) => {
                 return incomplete_chunk_scan(
@@ -27,12 +32,27 @@ pub(super) fn scan_chunked(bytes: &[u8], start: usize, budget: &mut usize) -> Ch
         };
         let data_start = chunk_line.next_offset();
 
+        // The zero-size line delimits the body and consumes no data slot.
+        // Check it even when the last payload exhausted the range table
         if chunk_size == 0 {
-            return scan_terminal_chunk(bytes, data_start, chunks, trailers, budget);
+            let mut scan = scan_terminal_chunk(bytes, data_start, chunks, trailers, budget);
+            scan.terminal_chunk = Some(chunk_line.range);
+            return scan;
+        }
+        if *used >= MAX_HTTP_CHUNKS {
+            return incomplete_chunk_scan(
+                chunks,
+                trailers,
+                cursor,
+                bytes.len(),
+                ParseStatus::Unsupported,
+                Some(ParserBudget::HttpChunks),
+            );
         }
         match chunk_data(bytes, data_start, chunk_size) {
             Ok((range, next)) => {
                 chunks.push(range);
+                *used += 1;
                 cursor = next;
             }
             Err(status) => {
@@ -49,19 +69,9 @@ pub(super) fn scan_chunked(bytes: &[u8], start: usize, budget: &mut usize) -> Ch
     }
 }
 
-fn next_chunk_line(
-    bytes: &[u8],
-    cursor: usize,
-    budget: &mut usize,
-) -> Result<(ScannedLine, usize), ChunkLineError> {
+fn next_chunk_line(bytes: &[u8], cursor: usize) -> Result<(ScannedLine, usize), ChunkLineError> {
     if cursor == bytes.len() {
         return Err(ChunkLineError::new(ParseStatus::Incomplete, None));
-    }
-    if !consume_entry(budget) {
-        return Err(ChunkLineError::new(
-            ParseStatus::Unsupported,
-            Some(ParserBudget::Entries),
-        ));
     }
     let line = line_range(bytes, cursor)
         .map_err(|error| ChunkLineError::new(error.status, error.budget))?;
@@ -100,6 +110,7 @@ fn scan_terminal_chunk(
         Ok(()) => ChunkScan {
             chunks,
             trailers,
+            terminal_chunk: None,
             trailer_range: Some(ByteRange::new(trailer_start, cursor - trailer_start)),
             raw_remainder: None,
             next_offset: cursor,
@@ -326,6 +337,7 @@ const fn incomplete_chunk_scan(
     ChunkScan {
         chunks,
         trailers,
+        terminal_chunk: None,
         trailer_range: None,
         raw_remainder: Some(ByteRange::new(remainder_start, input_end - remainder_start)),
         next_offset: input_end,

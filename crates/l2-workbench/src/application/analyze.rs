@@ -58,6 +58,7 @@ pub enum ParserBudget {
     Entries,
     LineBytes,
     HeaderBytes,
+    HttpChunks,
     ReplyBytes,
     DnsMessageBytes,
     DnsEntries,

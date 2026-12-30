@@ -255,25 +255,23 @@ fn input_and_nested_entry_budgets() -> Result<(), &'static str> {
         ByteRange::new(0, hdr_ovf.len()),
     );
 
-    let chunk_pre = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let mut chunk_ovf = chunk_pre.to_vec();
-    for _ in 0..MAX_ENTRIES - 1 {
-        chunk_ovf.extend_from_slice(b"1\r\na\r\n");
-    }
-    let first_unproc = chunk_pre.len() + (MAX_ENTRIES - 2) * 6;
-    assert_entry_budget_omission(
-        &decode_http(&chunk_ovf, COMPLETE),
-        ByteRange::new(first_unproc, chunk_ovf.len() - first_unproc),
-    );
-
     let tr_pre = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
     let mut tr_ovf = tr_pre.to_vec();
-    for _ in 0..MAX_ENTRIES - 2 {
+    for _ in 0..MAX_ENTRIES - 1 {
         tr_ovf.extend_from_slice(b"X: y\r\n");
     }
-    let first_unproc = tr_pre.len() + (MAX_ENTRIES - 3) * 6;
+    let first_unproc = tr_pre.len() + (MAX_ENTRIES - 2) * 6;
+    let trailers = decode_http(&tr_ovf, COMPLETE);
+    assert!(matches!(
+        msg(&trailers, 0)?.body,
+        HttpBody::Chunked {
+            terminal_chunk: Some(_),
+            complete: false,
+            ..
+        }
+    ));
     assert_entry_budget_omission(
-        &decode_http(&tr_ovf, COMPLETE),
+        &trailers,
         ByteRange::new(first_unproc, tr_ovf.len() - first_unproc),
     );
     Ok(())
