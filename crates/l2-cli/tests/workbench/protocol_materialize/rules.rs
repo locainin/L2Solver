@@ -1,5 +1,37 @@
 use super::*;
 
+fn materialize_with_report(
+    reported_size: usize,
+) -> Result<(u64, std::process::Output), Box<dyn Error>> {
+    let mut input_case = tcp_run_case(b"aabb")?;
+    let run_id = tcp_run_id(&input_case)?;
+    let report_bytes = serde_json::to_vec(&json!({
+        "version":1,
+        "case_scope":"current_case",
+        "source_id":"fixture-source",
+        "cohort":{"scope":"fixture"},
+        "bootstrap":{"hypotheses":[{"kind":"fixed_size","bytes":reported_size}]}
+    }))?;
+    let report_id = input_case.add_bytes_node(
+        "recovery_framing_discovery_report",
+        &report_bytes,
+        Vec::new(),
+        json!({"report_schema_version":1}),
+    )?;
+    let output = support::materialize(
+        &input_case,
+        run_id,
+        &[
+            "--fixed-size",
+            "2",
+            "--discovery-report",
+            &report_id.to_string(),
+        ],
+    )?;
+
+    Ok((report_id, output))
+}
+
 #[test]
 fn help_shows_framing_rule_syntax() -> Result<(), Box<dyn Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_l2solver"))
@@ -22,36 +54,7 @@ fn help_shows_framing_rule_syntax() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn discovered_rule_selection_records_report_provenance() -> Result<(), Box<dyn Error>> {
-    let input_case = tcp_run_case(b"aabb")?;
-    let run_id = tcp_run_id(&input_case)?;
-    let report_bytes = serde_json::to_vec(&json!({
-        "version":1,
-        "case_scope":"current_case",
-        "source_id":"fixture-source",
-        "cohort":{"scope":"fixture"},
-        "bootstrap":{"hypotheses":[{"kind":"fixed_size","bytes":2}]}
-    }))?;
-    let mut input_case = input_case;
-    let report_id = input_case.add_bytes_node(
-        "recovery_framing_discovery_report",
-        &report_bytes,
-        Vec::new(),
-        json!({"report_schema_version":1}),
-    )?;
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--fixed-size",
-            "2",
-            "--discovery-report",
-            &report_id.to_string(),
-        ],
-        &input_case.to_json()?,
-    )?;
-
+    let (report_id, output) = materialize_with_report(2)?;
     assert!(
         output.status.success(),
         "{}",
@@ -76,36 +79,7 @@ fn discovered_rule_selection_records_report_provenance() -> Result<(), Box<dyn E
 
 #[test]
 fn discovery_report_must_contain_rule_selected_by_cli() -> Result<(), Box<dyn Error>> {
-    let input_case = tcp_run_case(b"aabb")?;
-    let run_id = tcp_run_id(&input_case)?;
-    let report_bytes = serde_json::to_vec(&json!({
-        "version":1,
-        "case_scope":"current_case",
-        "source_id":"fixture-source",
-        "cohort":{"scope":"fixture"},
-        "bootstrap":{"hypotheses":[{"kind":"fixed_size","bytes":1}]}
-    }))?;
-    let mut input_case = input_case;
-    let report_id = input_case.add_bytes_node(
-        "recovery_framing_discovery_report",
-        &report_bytes,
-        Vec::new(),
-        json!({"report_schema_version":1}),
-    )?;
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--fixed-size",
-            "2",
-            "--discovery-report",
-            &report_id.to_string(),
-        ],
-        &input_case.to_json()?,
-    )?;
-
+    let (_, output) = materialize_with_report(1)?;
     assert!(!output.status.success());
     assert_eq!(output.stdout.len(), 0);
     Ok(())
@@ -120,17 +94,7 @@ fn fixed_size_frames_expand_zip() -> Result<(), Box<dyn Error>> {
     let run_id = tcp_run_id(&input_case)?;
     let frame_size = archive.len().to_string();
 
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--fixed-size",
-            &frame_size,
-        ],
-        &input_case.to_json()?,
-    )?;
+    let output = support::materialize(&input_case, run_id, &["--fixed-size", &frame_size])?;
 
     assert!(
         output.status.success(),
@@ -138,11 +102,7 @@ fn fixed_size_frames_expand_zip() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let materialized_case = Case::from_json(&output.stdout)?;
-    let protocol_frames = materialized_case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "custom_protocol_frame")
-        .collect::<Vec<_>>();
+    let protocol_frames = support::frames(&materialized_case);
     assert_eq!(protocol_frames.len(), 2);
     let archive_frame = protocol_frames
         .iter()
@@ -195,17 +155,7 @@ fn fixed_size_frames_expand_zip() -> Result<(), Box<dyn Error>> {
 fn delimiter_materializes_complete_frames() -> Result<(), Box<dyn Error>> {
     let input_case = tcp_run_case(b"one\ntwo\n")?;
     let run_id = tcp_run_id(&input_case)?;
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--delimiter-byte",
-            "0x0a",
-        ],
-        &input_case.to_json()?,
-    )?;
+    let output = support::materialize(&input_case, run_id, &["--delimiter-byte", "0x0a"])?;
 
     assert!(
         output.status.success(),
@@ -213,11 +163,7 @@ fn delimiter_materializes_complete_frames() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let materialized_case = Case::from_json(&output.stdout)?;
-    let frames = materialized_case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "custom_protocol_frame")
-        .collect::<Vec<_>>();
+    let frames = support::frames(&materialized_case);
     assert_eq!(frames.len(), 2);
     let [first_frame, second_frame] = frames.as_slice() else {
         return Err("expected two materialized protocol frames".into());
@@ -231,16 +177,10 @@ fn delimiter_materializes_complete_frames() -> Result<(), Box<dyn Error>> {
 fn length_prefix_materializes_complete_frames() -> Result<(), Box<dyn Error>> {
     let input_case = tcp_run_case(b"\x04one\x04two")?;
     let run_id = tcp_run_id(&input_case)?;
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--length-prefix",
-            "0:1:big_endian:whole_message",
-        ],
-        &input_case.to_json()?,
+    let output = support::materialize(
+        &input_case,
+        run_id,
+        &["--length-prefix", "0:1:big_endian:whole_message"],
     )?;
 
     assert!(
@@ -249,11 +189,7 @@ fn length_prefix_materializes_complete_frames() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let materialized_case = Case::from_json(&output.stdout)?;
-    let frames = materialized_case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "custom_protocol_frame")
-        .collect::<Vec<_>>();
+    let frames = support::frames(&materialized_case);
     let [first_frame, second_frame] = frames.as_slice() else {
         return Err("expected two length-prefixed frames".into());
     };

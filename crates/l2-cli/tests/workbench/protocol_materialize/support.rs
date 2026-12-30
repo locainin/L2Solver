@@ -104,3 +104,21 @@ pub(super) fn node_bytes_by_kind<'a>(
 pub(super) fn empty_zip() -> Vec<u8> {
     [b"PK\x05\x06".as_slice(), &[0; 18]].concat()
 }
+
+pub(super) fn materialize(
+    case: &Case,
+    run_id: u64,
+    options: &[&str],
+) -> Result<std::process::Output, Box<dyn Error>> {
+    let id = run_id.to_string();
+    let mut args = vec!["materialize-frames", "-", "--node", &id];
+    args.extend_from_slice(options);
+    run(&args, &case.to_json()?)
+}
+
+pub(super) fn frames(case: &Case) -> Vec<&l2_workbench::evidence::Node> {
+    case.nodes()
+        .iter()
+        .filter(|node| node.kind == "custom_protocol_frame")
+        .collect()
+}

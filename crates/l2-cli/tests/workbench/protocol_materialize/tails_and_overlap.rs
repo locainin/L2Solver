@@ -5,16 +5,10 @@ fn incomplete_tail_is_materialized() -> Result<(), Box<dyn Error>> {
     let input_case = tcp_run_case(b"first\nunfinished")?;
     let run_id = tcp_run_id(&input_case)?;
 
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--rule-json",
-            r#"{"kind":"delimiter","byte":10}"#,
-        ],
-        &input_case.to_json()?,
+    let output = support::materialize(
+        &input_case,
+        run_id,
+        &["--rule-json", r#"{"kind":"delimiter","byte":10}"#],
     )?;
 
     assert_eq!(output.status.code(), Some(3));
@@ -47,20 +41,14 @@ fn incomplete_tail_is_materialized() -> Result<(), Box<dyn Error>> {
             range: mapping.range,
         })
         .collect::<Vec<_>>();
-    let tail_node = materialized_case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "custom_protocol_framing_tail")
-        .ok_or("framing tail is missing")?;
-    let tail_mappings =
-        l2_workbench::carrier::discovery::mapped_node(&materialized_case, tail_node.id)?
-            .mappings
-            .into_iter()
-            .map(|mapping| ByteMapping {
-                offset: mapping.offset,
-                range: mapping.range,
-            })
-            .collect::<Vec<_>>();
+    let tail_mappings = l2_workbench::carrier::discovery::mapped_node(&materialized_case, tail.id)?
+        .mappings
+        .into_iter()
+        .map(|mapping| ByteMapping {
+            offset: mapping.offset,
+            range: mapping.range,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         mapping_shapes(&tail_mappings),
         mapping_shapes(&clip_byte_mappings(
@@ -86,16 +74,10 @@ fn invalid_rule_yields_tail() -> Result<(), Box<dyn Error>> {
     let input_case = tcp_run_case(b"invalid rule input")?;
     let run_id = tcp_run_id(&input_case)?;
 
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--rule-json",
-            r#"{"kind":"fixed_size","bytes":0}"#,
-        ],
-        &input_case.to_json()?,
+    let output = support::materialize(
+        &input_case,
+        run_id,
+        &["--rule-json", r#"{"kind":"fixed_size","bytes":0}"#],
     )?;
 
     assert_eq!(output.status.code(), Some(3));
@@ -129,17 +111,7 @@ fn materializes_beyond_report_preview_count() -> Result<(), Box<dyn Error>> {
     let input_case = tcp_run_case(&bytes)?;
     let run_id = tcp_run_id(&input_case)?;
 
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--delimiter-byte",
-            "10",
-        ],
-        &input_case.to_json()?,
-    )?;
+    let output = support::materialize(&input_case, run_id, &["--delimiter-byte", "10"])?;
 
     assert!(
         output.status.success(),
@@ -164,17 +136,7 @@ fn framing_preserves_every_overlapping_retransmission_source() -> Result<(), Box
     let input_case =
         overlapping_run_case(&[(2, 8, 4, 2), (0, 0, 8, 1), (4, 12, 4, 3), (2, 16, 2, 4)])?;
     let run_id = tcp_run_id(&input_case)?;
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--fixed-size",
-            "2",
-        ],
-        &input_case.to_json()?,
-    )?;
+    let output = support::materialize(&input_case, run_id, &["--fixed-size", "2"])?;
 
     assert!(
         output.status.success(),
@@ -182,11 +144,7 @@ fn framing_preserves_every_overlapping_retransmission_source() -> Result<(), Box
         String::from_utf8_lossy(&output.stderr)
     );
     let case = Case::from_json(&output.stdout)?;
-    let frames = case
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == "custom_protocol_frame")
-        .collect::<Vec<_>>();
+    let frames = support::frames(&case);
     assert_eq!(frames.len(), 4);
     for (frame, expected_packets) in
         frames
@@ -242,17 +200,7 @@ fn framing_preserves_every_overlapping_retransmission_source() -> Result<(), Box
 fn framing_rejects_overlapping_mappings_with_a_gap() -> Result<(), Box<dyn Error>> {
     let input_case = overlapping_run_case(&[(0, 0, 3, 1), (1, 1, 2, 2), (4, 4, 4, 3)])?;
     let run_id = tcp_run_id(&input_case)?;
-    let output = run(
-        &[
-            "materialize-frames",
-            "-",
-            "--node",
-            &run_id.to_string(),
-            "--fixed-size",
-            "4",
-        ],
-        &input_case.to_json()?,
-    )?;
+    let output = support::materialize(&input_case, run_id, &["--fixed-size", "4"])?;
 
     assert!(!output.status.success());
     assert_eq!(output.stdout.len(), 0);
