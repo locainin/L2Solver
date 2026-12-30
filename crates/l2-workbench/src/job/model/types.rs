@@ -320,6 +320,16 @@ pub struct JobSnapshot {
 
 impl JobSnapshot {
     pub(super) fn snapshot_copy(&self, cohort_limit: usize, memory_limit: usize) -> Self {
+        self.copy_with_transitions(
+            self.recovery_transitions
+                .snapshot_copy(cohort_limit, memory_limit),
+        )
+    }
+
+    pub(super) fn copy_with_transitions(
+        &self,
+        recovery_transitions: RecoveryTransitionSummary,
+    ) -> Self {
         Self {
             label: self.label.clone(),
             created_at_unix_ms: self.created_at_unix_ms,
@@ -328,9 +338,7 @@ impl JobSnapshot {
             phases: self.phases.clone(),
             counters: self.counters.clone(),
             cache_fallbacks: self.cache_fallbacks.clone(),
-            recovery_transitions: self
-                .recovery_transitions
-                .snapshot_copy(cohort_limit, memory_limit),
+            recovery_transitions,
             memory_admission: self.memory_admission,
             cancel_requested: self.cancel_requested,
         }

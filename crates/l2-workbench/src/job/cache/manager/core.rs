@@ -45,6 +45,7 @@ pub(in crate::job::cache) struct CacheInner {
     pub(in crate::job::cache) staging: HeldDirectory,
     locks: HeldDirectory,
     pub(in crate::job::cache) max_bytes: u64,
+    pub(in crate::job::cache) dedicated_job: bool,
     memory_budget: OnceLock<Option<MemoryBudget>>,
 }
 
@@ -196,6 +197,12 @@ impl CacheInner {
 }
 
 impl Cache {
+    /// Whether this store belongs to a persistent extraction job
+    #[must_use]
+    pub fn is_dedicated_job(&self) -> bool {
+        self.inner.dedicated_job
+    }
+
     /// Own a job checkpoint until the returned guard is dropped
     ///
     /// This lock is separate from stage pins so the owner can still save progress
@@ -253,7 +260,13 @@ impl Cache {
         state_root: impl AsRef<Path>,
         max_bytes: u64,
     ) -> Result<Self> {
-        Self::open_for_recovery(cache_root.as_ref(), state_root.as_ref(), max_bytes, None)
+        Self::open_for_recovery(
+            cache_root.as_ref(),
+            state_root.as_ref(),
+            max_bytes,
+            None,
+            false,
+        )
     }
 
     /// Opens a cache with its shared memory budget installed before startup maintenance
@@ -271,6 +284,24 @@ impl Cache {
             state_root.as_ref(),
             max_bytes,
             Some(budget),
+            false,
+        )
+    }
+
+    /// Open a private extraction job whose committed stages live until the examiner removes it
+    ///
+    /// The caller holds the workspace lock. Startup still reclaims abandoned staging directories
+    /// and retired generations. The signed database accounting limit replaces shared cache eviction
+    ///
+    /// # Errors
+    /// Returns an error if the roots are unsafe, incompatible or cannot support maintenance
+    pub fn open_job(root: &Path, budget: MemoryBudget) -> Result<Self> {
+        Self::open_for_recovery(
+            &root.join("stages"),
+            &root.join("state"),
+            i64::MAX.unsigned_abs(),
+            Some(budget),
+            true,
         )
     }
 
@@ -279,8 +310,9 @@ impl Cache {
         state_root: &Path,
         max_bytes: u64,
         budget: Option<MemoryBudget>,
+        dedicated_job: bool,
     ) -> Result<Self> {
-        let cache = Self::open_paired(cache_root, state_root, max_bytes, budget)?;
+        let cache = Self::open_paired(cache_root, state_root, max_bytes, budget, dedicated_job)?;
         match cache.prune() {
             Ok(_) | Err(CacheError::CacheBusy) => {}
             Err(error) => return Err(error),
@@ -294,6 +326,7 @@ impl Cache {
         state_root: &Path,
         max_bytes: u64,
         budget: Option<MemoryBudget>,
+        dedicated_job: bool,
     ) -> Result<Self> {
         let cache_root = HeldDirectory::open_root(cache_root)?;
         let mut state_root = HeldDirectory::open_root(state_root)?;
@@ -322,6 +355,7 @@ impl Cache {
             staging,
             locks,
             max_bytes,
+            dedicated_job,
             memory_budget,
         });
         inner.check_locations()?;
@@ -364,7 +398,7 @@ impl Cache {
     /// Returns an error if the XDG roots cannot be resolved or the cache cannot be opened safely
     pub fn open_for_maintenance(max_bytes: u64) -> Result<Self> {
         let (cache, state) = environment_roots()?;
-        Self::open_paired(&cache, &state, max_bytes, None)
+        Self::open_paired(&cache, &state, max_bytes, None, false)
     }
 
     /// Attaches the shared live-memory budget before the first cache data operation

@@ -114,6 +114,17 @@ impl Funnel {
         self.omit(reason, count);
     }
 
+    pub(in crate::job::recovery_transition) fn progress_copy(&self) -> Self {
+        // Suppression affects only this observation. Retain the original reasons
+        // separately from the number of rows withheld from the progress stream
+        let mut view = Self::from_checkpoint(Vec::new(), self.omission_reasons);
+        view.omit(
+            FunnelOmissionReason::ProgressView,
+            u64::try_from(self.cohorts().len()).unwrap_or(u64::MAX),
+        );
+        view
+    }
+
     pub(in crate::job::recovery_transition) fn cohorts(&self) -> &[Cohort] {
         self.frozen
             .as_ref()

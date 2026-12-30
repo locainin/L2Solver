@@ -1,6 +1,7 @@
 //! Job snapshot capture, checkpoint projection, restoration, and preview timing
 
 use super::{
+    RecoveryTransitionSummary,
     handle::{Job, State, duration_millis, find_phase_mut, next_phase_value},
     types::{Counter, JobError, JobSnapshot, Phase, PhaseSnapshot, PhaseState},
 };
@@ -16,6 +17,28 @@ impl Job {
     /// Returns an error when job state or the live memory observer is unavailable
     pub fn snapshot(&self) -> Result<JobSnapshot, JobError> {
         self.snapshot_with_result_projection(None)
+    }
+
+    /// Observe counters and bounded transition samples without copying cohort contents
+    ///
+    /// The progress projection counts omitted cohort rows under `progress_view`
+    /// Use [`Self::snapshot`] for a report and [`Self::checkpoint_snapshot`] for restart
+    ///
+    /// # Errors
+    /// Returns an error when job state or the live memory observer is unavailable
+    pub fn progress_snapshot(&self) -> Result<JobSnapshot, JobError> {
+        let state = self.lock_state()?;
+        // Select the projection before copying either base or scoped measurements
+        let mut snapshot = state
+            .snapshot
+            .copy_with_transitions(state.snapshot.recovery_transitions.progress_copy());
+        snapshot.cancel_requested = self.is_cancelled();
+        apply_timing(&state, &mut snapshot, state.elapsed_base_ms);
+        state
+            .work
+            .apply_to(&mut snapshot, RecoveryTransitionSummary::progress_copy)?;
+        drop(state);
+        self.with_memory_observation(snapshot)
     }
 
     /// Returns live progress with bounded recovery details for a result receipt
@@ -38,7 +61,9 @@ impl Job {
             reserve_funnel_snapshot(self.inner.memory.as_ref(), state.funnel_cohort_count());
         let memory_limit = admission.cohort_limit;
         let mut snapshot = timed_snapshot(&state, self.is_cancelled(), memory_limit);
-        state.work.apply_to(&mut snapshot, memory_limit)?;
+        state.work.apply_to(&mut snapshot, |summary| {
+            summary.snapshot_copy(MAX_FUNNEL_COHORTS, memory_limit)
+        })?;
         if let Some(retain_cohorts) = retain_cohorts {
             snapshot.recovery_transitions.project_result(retain_cohorts);
         }

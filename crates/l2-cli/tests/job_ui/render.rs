@@ -153,6 +153,91 @@ fn json_mode_emits_a_parseable_newline_delimited_snapshot() -> Result<(), Box<dy
 }
 
 #[test]
+fn json_progress_counts_cohorts_without_copying_their_members() -> Result<(), Box<dyn Error>> {
+    use l2_workbench::job::{
+        MemoryBudget, RecoveryFunnelAdmission, RecoveryFunnelIdentity, RecoveryFunnelInput,
+        RecoveryFunnelRegistration,
+    };
+
+    let memory = MemoryBudget::new(64 << 20);
+    let job = Job::with_memory_budget("large capture", &memory);
+    let worker = job.work_scope(&"a".repeat(64))?;
+    let inputs: Vec<_> = (1..=128_u64)
+        .map(|index| RecoveryFunnelInput {
+            node_id: index,
+            session_node_id: index,
+        })
+        .collect();
+    let mut small = 0;
+    for id in 1..=65_u8 {
+        // Include both unscoped observations and worker contributions
+        let owner = if id == 1 { &job } else { &worker };
+        owner.register_recovery_cohort(RecoveryFunnelRegistration {
+            identity: RecoveryFunnelIdentity {
+                source_sha256: [1; 32],
+                cohort_sha256: [id; 32],
+            },
+            inputs: &inputs,
+            total_inputs: inputs.len(),
+            admission: RecoveryFunnelAdmission::Unknown,
+        })?;
+        owner.increment(Counter::Cohorts, 1)?;
+        owner.record_recovery_transition(RecoveryTransition {
+            stage: RecoveryTransitionStage::Schema,
+            outcome: RecoveryTransitionOutcome::Hypothesis,
+            sample: None,
+        })?;
+        if !matches!(id, 1 | 64 | 65) {
+            continue;
+        }
+        let before = memory.snapshot()?;
+        let lines = capture_json_lines(&job, LinePolicy::EverySnapshot)?;
+        let [line] = lines.as_slice() else {
+            return Err("missing final progress".into());
+        };
+        if id == 1 {
+            small = line.len();
+        } else {
+            eprintln!(
+                "progress grew from {small} bytes to {} bytes at {id} cohorts",
+                line.len()
+            );
+            assert!(
+                line.len() < small + 512,
+                "progress grew from {small} to {} bytes",
+                line.len()
+            );
+        }
+        let value: serde_json::Value = serde_json::from_str(line)?;
+        for path in ["/counters/cohorts", "/recovery_transitions/records/0/count"] {
+            assert_eq!(value.pointer(path), Some(&serde_json::json!(id)), "{path}");
+        }
+        // The 65th cohort exceeds the diagnostic retention limit in the job
+        // Its omission must stay distinguishable from progress-only suppression
+        let reasons = value
+            .pointer("/recovery_transitions/funnel_omission_reasons")
+            .ok_or("missing progress projection counts")?;
+        assert_eq!(
+            reasons.get("progress_view"),
+            Some(&serde_json::json!(id.min(64)))
+        );
+        assert_eq!(
+            reasons.get("cohort_limit"),
+            Some(&serde_json::json!(id.saturating_sub(64)))
+        );
+        assert!(value.pointer("/recovery_transitions/cohorts").is_none());
+        assert_eq!(memory.snapshot()?.peak_bytes, before.peak_bytes);
+    }
+    // Rendering never removes the evidence held by the job
+    let full = serde_json::to_value(job.snapshot()?)?;
+    assert_eq!(
+        full.pointer("/recovery_transitions/cohorts/63/sessions/127"),
+        Some(&serde_json::json!(128))
+    );
+    Ok(())
+}
+
+#[test]
 fn final_json_snapshot_includes_transition_recorded_before_stop() -> Result<(), Box<dyn Error>> {
     let job = Job::new("publication progress");
     let stop = AtomicBool::new(false);

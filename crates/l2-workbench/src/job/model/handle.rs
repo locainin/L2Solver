@@ -34,7 +34,7 @@ pub struct Job {
 #[derive(Debug)]
 pub(super) struct Inner {
     pub(super) state: Mutex<State>,
-    pub(super) cancel_requested: AtomicBool,
+    pub(super) cancel_requested: Arc<AtomicBool>,
     pub(super) memory: Option<MemoryBudget>,
 }
 
@@ -117,7 +117,7 @@ impl Job {
     /// Creates a job with all pipeline stages pending
     #[must_use]
     pub fn new(label: impl Into<String>) -> Self {
-        Self::from_parts(label.into(), None)
+        Self::from_parts(label.into(), None, Arc::default())
     }
 
     /// Creates a job whose snapshots observe the supplied shared admission budget
@@ -125,7 +125,7 @@ impl Job {
     /// Workers must use this same budget for the observations to describe their allocations
     #[must_use]
     pub fn with_memory_budget(label: impl Into<String>, memory: &MemoryBudget) -> Self {
-        Self::from_parts(label.into(), Some(memory.clone()))
+        Self::from_parts(label.into(), Some(memory.clone()), Arc::default())
     }
 
     /// Returns the live budget shared by this job and its workers, when configured
@@ -134,7 +134,23 @@ impl Job {
         self.inner.memory.as_ref()
     }
 
-    fn from_parts(label: String, memory: Option<MemoryBudget>) -> Self {
+    /// Start an independent phase ledger sharing the parent budget and cancellation
+    ///
+    /// A cancellation requested by any child applies to the whole investigation
+    #[must_use]
+    pub fn child(&self, label: impl Into<String>) -> Self {
+        Self::from_parts(
+            label.into(),
+            self.inner.memory.clone(),
+            Arc::clone(&self.inner.cancel_requested),
+        )
+    }
+
+    fn from_parts(
+        label: String,
+        memory: Option<MemoryBudget>,
+        cancel_requested: Arc<AtomicBool>,
+    ) -> Self {
         let created_at = Instant::now();
         let snapshot = JobSnapshot {
             label,
@@ -162,7 +178,7 @@ impl Job {
                     work: WorkLedger::default(),
                     funnel_memory: None,
                 }),
-                cancel_requested: AtomicBool::new(false),
+                cancel_requested,
                 memory,
             }),
             work: None,

@@ -153,6 +153,12 @@ impl CacheEntry {
 }
 
 impl Lease {
+    /// Whether the owner requested a persistent job rather than a shared cache entry
+    #[must_use]
+    pub fn is_dedicated_job(&self) -> bool {
+        self.cache.is_dedicated_job()
+    }
+
     /// Return the memory budget configured for this lease, if any
     #[must_use]
     pub fn memory_budget(&self) -> Option<&MemoryBudget> {

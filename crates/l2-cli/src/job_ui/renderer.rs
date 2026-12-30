@@ -187,7 +187,7 @@ fn observe_lines_with_wait(
     let mut finishing = is_stopping();
 
     loop {
-        let snapshot = job.snapshot()?;
+        let snapshot = job.progress_snapshot()?;
         let pending_event = if line_policy == LinePolicy::QuietJsonEvents {
             json_events.pending_event(&snapshot)
         } else {
@@ -225,8 +225,7 @@ fn run_terminal(
     let mut finishing = !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
 
     loop {
-        let snapshot = job.snapshot()?;
-        // The bar reads the same snapshot that persistence and JSON output consume
+        let snapshot = job.progress_snapshot()?;
         update_progress_bar(
             &snapshot,
             options.verbosity,

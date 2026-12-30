@@ -330,11 +330,16 @@ fn aggregate_cache_quota_failure_keeps_the_committed_executor() -> Result<(), Bo
         &fixture.initial_snapshot,
         limits(),
         |writer| {
-            writer.write_all(b"new cursor cannot fit")?;
+            // Only one byte remains while the old generation is still pinned
+            writer.write_all(b"xy")?;
             Ok(json!({"cursor":1}))
         },
     );
-    assert!(matches!(result, Err(CacheError::QuotaExceeded { .. })));
+    assert!(matches!(
+        result,
+        Err(CacheError::QuotaExceeded { limit_bytes, required_bytes })
+            if limit_bytes == usage + 1 && required_bytes == usage + 2
+    ));
     fixture.assert_current(
         b"cursor-zero",
         &json!({"cursor":0}),

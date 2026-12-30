@@ -246,7 +246,7 @@ impl WorkLedger {
     pub(super) fn apply_to(
         &self,
         snapshot: &mut JobSnapshot,
-        memory_limit: usize,
+        transitions: impl Fn(&RecoveryTransitionSummary) -> RecoveryTransitionSummary,
     ) -> Result<(), JobError> {
         for counts in self.contributions(None) {
             for (&counter, &amount) in &counts.counters {
@@ -261,11 +261,9 @@ impl WorkLedger {
                     entry.refresh_measurements();
                 }
             }
-            snapshot.recovery_transitions.merge(
-                counts
-                    .recovery_transitions
-                    .snapshot_copy(MAX_FUNNEL_COHORTS, memory_limit),
-            );
+            snapshot
+                .recovery_transitions
+                .merge(transitions(&counts.recovery_transitions));
         }
         Ok(())
     }

@@ -115,6 +115,15 @@ impl RecoveryTransitionSummary {
         self.funnel.cohorts().len()
     }
 
+    pub(in crate::job) fn progress_copy(&self) -> Self {
+        // One sample per stage and outcome is bounded independently of input size
+        Self {
+            records: self.records.clone(),
+            funnel: self.funnel.progress_copy(),
+            checkpoint_omitted_transition_records: self.checkpoint_omitted_transition_records,
+        }
+    }
+
     pub(in crate::job) fn snapshot_copy(&self, cohort_limit: usize, memory_limit: usize) -> Self {
         Self {
             records: self.records.clone(),

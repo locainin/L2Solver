@@ -11,6 +11,44 @@ use serde_json::json;
 use std::fs;
 
 #[test]
+fn streaming_checkpoint_grows_its_reservation_with_demand() -> TestResult {
+    const TOTAL: u64 = 16 << 20;
+    const CHUNK: u64 = 32 << 10;
+    let fixture = ExecFixture::new("streaming-credit", TOTAL)?;
+    let mut lease = fixture.lease()?;
+    let caps = ExecutionCheckpointLimits {
+        max_executor_bytes: 32 * CHUNK + 1,
+        ..limits()
+    };
+    lease.save_active(&Job::new("streaming").snapshot()?, caps, |writer| {
+        let stream = writer.streams().2;
+        stream.write_all(b"x")?;
+        let mut reserved = fixture.cache.stats()?.entry_bytes;
+        assert!((1..=4096).contains(&reserved));
+        // Observe the real reservation rows. Counting their changes is
+        // deterministic even on hosts with very different sync latency
+        let payload = vec![1; 32 << 10];
+        let mut changes = 0;
+        for index in 1..=32 {
+            stream.write_all(&payload)?;
+            let written = index * CHUNK + 1;
+            let next = fixture.cache.stats()?.entry_bytes;
+            assert!((written..=written + TOTAL / 128).contains(&next));
+            changes += u32::from(next != reserved);
+            reserved = next;
+        }
+        assert!(changes <= 12, "observed {changes} reservation updates");
+        Ok(json!({}))
+    })?;
+    // Publishing replaces any unused credit with the actual stored size
+    assert!(
+        fixture.cache.stats()?.entry_bytes <= caps.max_executor_bytes + caps.max_metadata_bytes
+    );
+    assert!(lease.load_active(caps)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn pending_writes_share_the_global_quota() -> TestResult {
     let temp = tempfile::tempdir()?;
     let cache = cache_at(temp.path(), 20_000)?;
@@ -368,5 +406,39 @@ fn terminal_commit_nested_sync_hardlink_rejection_and_ambiguous_publication() ->
         .lookup_complete(&amb.key)?
         .ok_or("prior stage was lost")?;
     assert_eq!(fs::read(prior.directory().join("result.bin"))?, b"previous");
+    Ok(())
+}
+
+#[test]
+fn workspace_reservations_cover_repeated_writes_and_release_unused_credit() -> TestResult {
+    use l2_workbench::job::{MemoryBudget, cache::Cache};
+    let temp = tempfile::tempdir()?;
+    let cache = Cache::open_job(temp.path(), MemoryBudget::new(64 << 20))?;
+    let mut lease = cache.lease(&stage_key("bounded-workspace-credit")?)?;
+    let caps = ExecutionCheckpointLimits {
+        max_encoded_bytes: 256 * 1024,
+        ..limits()
+    };
+    let chunk = [1; 8192];
+    let before = cache.stats()?.entry_bytes;
+    let mut reserved = 0;
+    lease.save_active(&Job::new("graph").snapshot()?, caps, |writer| {
+        let (graph, _, _) = writer.streams();
+        graph.write_all(&chunk)?;
+        reserved = cache.stats()?.entry_bytes;
+        for _ in 1..32 {
+            graph.write_all(&chunk)?;
+        }
+        // Reserving capacity is a durable transaction, so avoid one per I/O buffer
+        assert_eq!(cache.stats()?.entry_bytes, reserved);
+        Ok(json!({}))
+    })?;
+    let used = cache.stats()?.entry_bytes - before;
+    assert!(used >= caps.max_encoded_bytes && used < reserved);
+    let mut active = lease.load_active(caps)?.ok_or("lost checkpoint")?;
+    assert_eq!(
+        std::io::copy(active.streams().0, &mut std::io::sink())?,
+        caps.max_encoded_bytes
+    );
     Ok(())
 }

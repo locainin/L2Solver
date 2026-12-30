@@ -325,3 +325,15 @@ fn cloned_job_handles_share_counter_updates_across_threads() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn child_captures_have_independent_phases_and_shared_cancellation() -> TestResult {
+    let tree = Job::new("tree");
+    let first = tree.child("first");
+    let second = tree.child("second");
+    first.start(Phase::TransformDiscovery, None)?;
+    second.start(Phase::TransformDiscovery, None)?;
+    tree.request_cancel();
+    assert!(first.is_cancelled() && second.is_cancelled() && tree.child("late").is_cancelled());
+    Ok(())
+}

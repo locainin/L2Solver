@@ -108,6 +108,8 @@ pub(in crate::job::recovery_transition) struct FunnelOmissionReasons {
     pub(super) checkpoint_size: u64,
     #[serde(skip_serializing_if = "is_default")]
     receipt_size: u64,
+    #[serde(skip_serializing_if = "is_default")]
+    progress_view: u64,
     unclassified: u64,
 }
 
@@ -123,6 +125,7 @@ pub(in crate::job) enum FunnelOmissionReason {
     AssociationLimit,
     CheckpointSize,
     ReceiptSize,
+    ProgressView,
 }
 
 impl FunnelOmissionReasons {
@@ -135,6 +138,7 @@ impl FunnelOmissionReasons {
             association_limit: 0,
             checkpoint_size: 0,
             receipt_size: 0,
+            progress_view: 0,
         }
     }
 
@@ -145,6 +149,7 @@ impl FunnelOmissionReasons {
             .saturating_add(self.association_limit)
             .saturating_add(self.checkpoint_size)
             .saturating_add(self.receipt_size)
+            .saturating_add(self.progress_view)
             .saturating_add(self.unclassified)
     }
 
@@ -156,6 +161,7 @@ impl FunnelOmissionReasons {
             FunnelOmissionReason::AssociationLimit => &mut self.association_limit,
             FunnelOmissionReason::CheckpointSize => &mut self.checkpoint_size,
             FunnelOmissionReason::ReceiptSize => &mut self.receipt_size,
+            FunnelOmissionReason::ProgressView => &mut self.progress_view,
         };
         *count = count.saturating_add(amount);
     }
@@ -171,6 +177,7 @@ impl FunnelOmissionReasons {
             .saturating_add(other.association_limit);
         self.checkpoint_size = self.checkpoint_size.saturating_add(other.checkpoint_size);
         self.receipt_size = self.receipt_size.saturating_add(other.receipt_size);
+        self.progress_view = self.progress_view.saturating_add(other.progress_view);
         self.unclassified = self.unclassified.saturating_add(other.unclassified);
     }
 }

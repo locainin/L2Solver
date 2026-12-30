@@ -33,6 +33,11 @@ use std::{
     rc::Rc,
 };
 
+// A private job has no competing cache tenants. Reuse a larger reservation
+// across stream writes so the quota ledger does not sync for every copied page
+const JOB_RESERVATION_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SHARED_RESERVATION_BYTES: u64 = 1024 * 1024;
+
 pub(super) struct Budget {
     pub(super) cache: Cache,
     pub(super) key: StageKey,
@@ -45,32 +50,48 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    fn reservation_block(&self) -> u64 {
+        if self.cache.inner.dedicated_job {
+            return JOB_RESERVATION_BYTES;
+        }
+        // A credit extension commits one SQLite transaction. Grow with bytes
+        // already written and cap speculative shared credit at 1/128 of the
+        // quota, retaining the original 4 KiB block for small checkpoints
+        self.encoded_bytes
+            .saturating_add(self.executor_bytes)
+            .min(self.cache.max_bytes() / 128)
+            .clamp(RESERVATION_BLOCK, MAX_SHARED_RESERVATION_BYTES)
+    }
+
     pub(super) fn reserve(&mut self, count: u64) -> Result<()> {
         if count <= self.available {
             return Ok(());
         }
         let needed = count - self.available;
-        let block = needed.max(RESERVATION_BLOCK);
-        let result = self
-            .cache
-            .reserve_execution_spare(&self.key, &self.token, block);
-        match result {
-            Ok(()) => {
-                self.available = self
-                    .available
-                    .checked_add(block)
-                    .ok_or(CacheError::SizeOverflow)?;
+        let small = needed.max(RESERVATION_BLOCK);
+        let mut block = needed.max(self.reservation_block());
+        loop {
+            match self
+                .cache
+                .reserve_execution_spare(&self.key, &self.token, block)
+            {
+                Ok(()) => break,
+                // Preserve small writes near the quota. Only the exact deficit
+                // can trigger eviction when even a small block cannot fit
+                Err(CacheError::QuotaExceeded { .. }) if block > small => block = small,
+                Err(CacheError::QuotaExceeded { .. }) => {
+                    self.cache
+                        .reserve_execution_capacity(&self.key, &self.token, needed)?;
+                    block = needed;
+                    break;
+                }
+                Err(error) => return Err(error),
             }
-            Err(CacheError::QuotaExceeded { .. }) => {
-                self.cache
-                    .reserve_execution_capacity(&self.key, &self.token, needed)?;
-                self.available = self
-                    .available
-                    .checked_add(needed)
-                    .ok_or(CacheError::SizeOverflow)?;
-            }
-            Err(error) => return Err(error),
         }
+        self.available = self
+            .available
+            .checked_add(block)
+            .ok_or(CacheError::SizeOverflow)?;
         Ok(())
     }
 }
