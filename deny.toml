@@ -29,6 +29,12 @@ name = "managed"
 version = "=0.8.0"
 allow = ["0BSD"]
 
+# Pinned Rust bzip2 decoder used by the ZIP reader and the independent member checks
+[[licenses.exceptions]]
+name = "libbz2-rs-sys"
+version = "=0.2.8"
+allow = ["bzip2-1.0.6"]
+
 [licenses.private]
 ignore = true
 

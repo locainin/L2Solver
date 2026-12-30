@@ -170,6 +170,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
+
+[[package]]
 name = "cc"
 version = "1.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -838,7 +847,7 @@ version = "0.1.0"
 
 [[package]]
 name = "l2-cli"
-version = "0.2.0"
+version = "0.3.2"
 dependencies = [
  "clap",
  "clap_complete",
@@ -858,6 +867,7 @@ dependencies = [
  "libc",
  "nix",
  "rayon",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -948,6 +958,7 @@ dependencies = [
  "aes-gcm",
  "augmented-rbtree",
  "base64",
+ "bzip2",
  "crc32fast",
  "der",
  "flate2",
@@ -956,6 +967,7 @@ dependencies = [
  "l2-core",
  "l2-discovery",
  "l2-pcap",
+ "lzma-rust2",
  "memchr",
  "quick-xml",
  "rusqlite",
@@ -996,6 +1008,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1033,6 +1051,15 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7277c9742229dc25243236d578b6471a798c554512c6f6a04365ec2e87c2a3bb"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "managed"
@@ -1885,9 +1912,11 @@ version = "9.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
 dependencies = [
+ "bzip2",
  "crc32fast",
  "flate2",
  "indexmap",
+ "lzma-rust2",
  "memchr",
  "nix",
  "typed-path",
@@ -1895,9 +1924,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.8"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

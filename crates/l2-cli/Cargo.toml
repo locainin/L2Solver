@@ -1,6 +1,6 @@
 [package]
 name = "l2-cli"
-version = "0.2.0"
+version = "0.3.2"
 edition = "2024"
 rust-version.workspace = true
 publish = false
@@ -23,6 +23,7 @@ workbench = [
     "dep:indicatif",
     "dep:nix",
     "dep:rayon",
+    "dep:rusqlite",
     "dep:tikv-jemallocator",
 ]
 # Pixel classification is separate from normal artifact detection and recovery
@@ -35,6 +36,7 @@ dev-tools = ["dep:l2-canary", "dep:l2-helper-protocol"]
 dev-fixtures = ["dev-tools"]
 
 [dependencies]
+rusqlite = { workspace = true, optional = true }
 clap.workspace = true
 clap_complete = "4"
 ctrlc = { workspace = true, optional = true }

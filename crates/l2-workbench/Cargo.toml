@@ -34,8 +34,12 @@ der = { version = "=0.8.2", default-features = false, features = ["oid"] }
 # Keep the duplicate-attribute check on the patched linear-time parser
 quick-xml = "0.41"
 rustix = { workspace = true, features = ["fs"] }
-zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs", "bzip2", "lzma"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.22", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+proptest.workspace = true
 # Ordinary recovery tests also encode small PNG fixtures
 png.workspace = true
