@@ -95,6 +95,20 @@ fn stored_deflated_and_unsafe_paths_retain_exact_bytes() -> TestResult {
 }
 
 #[test]
+fn zip64_footer_precedes_maximum_comment_window() -> TestResult {
+    // The ZIP64 locator is outside the tail window and the stub shifts absolute offsets
+    let mut bytes = vec![0; 109];
+    bytes.extend_from_slice(&zip64_count_archive(0));
+    let field = bytes.len().checked_sub(2).ok_or("no comment length")?;
+    patch_u16(&mut bytes, field, u16::MAX)?;
+    bytes.extend(std::iter::repeat_n(0, usize::from(u16::MAX)));
+    assert!(has_zip_end_record(&bytes));
+    bytes.push(0);
+    assert!(!has_zip_end_record(&bytes));
+    Ok(())
+}
+
+#[test]
 fn competing_end_and_mismatched_counts_rejected() -> TestResult {
     let mut archive = build_zip(&[FixtureEntry::stored(b"visible.bin", b"member bytes")])?;
     let eocd = archive.len().checked_sub(22).ok_or("EOCD missing")?;
@@ -387,5 +401,116 @@ fn truncated_archive_and_member_data_rejected() -> TestResult {
         FixtureEntry::stored(b"truncated-member.bin", b"payload").with_declared_sizes(8, 8)
     ])?;
     assert_invalid_archive(&trunc_member);
+    Ok(())
+}
+
+#[test]
+fn bzip2_and_lzma_members_verify_without_hiding_bad_neighbors() -> TestResult {
+    // Bounded independently encoded streams from Python bz2 and zipfile
+    let plain = b"a verified member";
+    let bz = vec![
+        66, 90, 104, 57, 49, 65, 89, 38, 83, 89, 35, 231, 17, 199, 0, 0, 1, 17, 128, 64, 0, 55, 34,
+        17, 0, 32, 0, 49, 0, 48, 32, 104, 211, 32, 180, 138, 190, 97, 146, 234, 43, 197, 220, 145,
+        78, 20, 36, 8, 249, 196, 113, 192,
+    ];
+    let lz = vec![
+        9, 4, 5, 0, 93, 0, 0, 128, 0, 0, 48, 136, 10, 198, 148, 83, 90, 167, 79, 124, 186, 218, 1,
+        162, 169, 238, 66, 58, 143, 162, 2, 255, 255, 83, 96, 0, 0,
+    ];
+    let archive = build_zip(&[
+        FixtureEntry::deflated(b"first", plain, bz.clone()).with_method(12),
+        FixtureEntry::deflated(b"bad", plain, bz)
+            .with_method(12)
+            .with_crc(1),
+        FixtureEntry::deflated(b"last", plain, lz)
+            .with_method(14)
+            .with_end_marker(),
+    ])?;
+    let report = inspect_zip(&archive)?;
+    assert_eq!(report.extracted_entry_count, 2);
+    assert_eq!(
+        report.entries.first().and_then(|e| e.content.as_deref()),
+        Some(plain.as_slice())
+    );
+    assert_eq!(
+        report.entries.last().and_then(|e| e.content.as_deref()),
+        Some(plain.as_slice())
+    );
+    assert!(matches!(
+        report.entries.get(1).and_then(|e| e.omission),
+        Some(ZipArtifactOmissionReason::EntryDataFailure {
+            failure: ZipEntryDataFailure::CrcMismatch,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn duplicate_names_preserve_ordinals_and_validate_independently() -> TestResult {
+    let archive = build_zip(&[
+        FixtureEntry::stored(b"x", b"alpha"),
+        FixtureEntry::deflated(b"x", b"beta", deflate(b"beta")?)
+            .with_data_descriptor(DescriptorFormat::ClassicSigned),
+        FixtureEntry::stored(b"x", b"gamma").with_crc(1),
+        FixtureEntry::stored(b"x", b"alpha"),
+    ])?;
+    let prefixed = [b"prefix".as_slice(), &archive].concat();
+    let report = inspect_zip(&prefixed)?;
+    assert_eq!(report.prefix_bytes, Some(6));
+    assert_eq!(report.entry_count, 4);
+    for (ordinal, member) in report.entries.iter().enumerate() {
+        assert_eq!(member.metadata.index, ordinal);
+        assert_eq!(member.metadata.raw_name, b"x");
+    }
+    let [first, second, third, last] = report.entries.as_slice() else {
+        return Err("missing member".into());
+    };
+    assert_eq!(first.content.as_deref(), Some(b"alpha".as_slice()));
+    assert_eq!(second.content.as_deref(), Some(b"beta".as_slice()));
+    assert!(matches!(
+        third.omission,
+        Some(ZipArtifactOmissionReason::EntryDataFailure {
+            index: 2,
+            failure: ZipEntryDataFailure::CrcMismatch
+        })
+    ));
+    assert_eq!(last.content, first.content);
+    Ok(())
+}
+
+#[test]
+fn duplicate_names_cannot_hide_header_mismatches_or_aliases() -> TestResult {
+    let mut archive = build_zip(&[
+        FixtureEntry::stored(b"x", b"one"),
+        FixtureEntry::stored(b"x", b"one"),
+        FixtureEntry::stored(b"y", b"two"),
+    ])?;
+    *archive.get_mut(30).ok_or("missing name")? = b'z';
+    let report = inspect_zip(&archive)?;
+    assert_eq!(report.omitted_entry_count, 1);
+    assert!(matches!(
+        report.entries.first().and_then(|e| e.omission),
+        Some(ZipArtifactOmissionReason::EntryDataFailure {
+            index: 0,
+            failure: ZipEntryDataFailure::InvalidEntryHeader
+        })
+    ));
+    *archive.get_mut(30).ok_or("missing name")? = b'x';
+    let earlier = archive
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .ok_or("directory")?;
+    let offset = earlier + 47 + 42;
+    archive
+        .get_mut(offset..offset + 4)
+        .ok_or("missing local header offset")?
+        .fill(0);
+    let report = inspect_zip(&archive)?;
+    assert_eq!(report.omitted_entry_count, 2);
+    assert_eq!(
+        report.entries.last().and_then(|e| e.content.as_deref()),
+        Some(b"two".as_slice())
+    );
     Ok(())
 }

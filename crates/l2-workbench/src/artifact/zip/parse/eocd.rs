@@ -1,9 +1,15 @@
 //! End-of-central-directory (EOCD) and ZIP64 record discovery and parsing
 
 use super::super::view::View;
-use std::io::{Read, Seek};
+use memchr::memmem::Finder;
+use std::{
+    io::{Read, Seek},
+    sync::LazyLock,
+};
 
 const EOCD_SIGNATURE: &[u8; 4] = b"PK\x05\x06";
+// Reuse the searcher's preprocessing across all candidate frames
+static EOCD_FINDER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(EOCD_SIGNATURE));
 const ZIP64_EOCD_SIGNATURE: &[u8; 4] = b"PK\x06\x06";
 const ZIP64_LOCATOR_SIGNATURE: &[u8; 4] = b"PK\x06\x07";
 pub(super) const EOCD_FIXED_SIZE: usize = 22;
@@ -46,19 +52,27 @@ pub(super) struct Zip64Record {
     pub(super) directory_offset: u64,
 }
 
-pub(super) fn find_eocd(bytes: &View<impl Read + Seek>) -> EocdSelection {
-    let Some(max_scan_size) = EOCD_FIXED_SIZE.checked_add(MAX_EOCD_COMMENT_SIZE) else {
-        return EocdSelection::None;
+pub(super) fn find_eocd(bytes: &View<impl Read + Seek>, source: Option<&[u8]>) -> EocdSelection {
+    // Frame screening already holds the entire slice. Only a seekable input
+    // needs to allocate a tail buffer and charge it to the reader's budget
+    let scan_start = bytes
+        .len()
+        .saturating_sub(EOCD_FIXED_SIZE + MAX_EOCD_COMMENT_SIZE);
+    let range = scan_start..bytes.len();
+    let owned;
+    let tail = if let Some(slice) = source {
+        slice.get(range)
+    } else {
+        owned = bytes.get(range);
+        owned.as_deref()
     };
-    let scan_start = bytes.len().saturating_sub(max_scan_size);
-    let Some(scan) = bytes.get(scan_start..bytes.len()) else {
+    let Some(scan) = tail.filter(|tail| tail.len() >= EOCD_FIXED_SIZE) else {
         return EocdSelection::None;
     };
 
-    // Parse candidate EOCD fields directly from the buffered tail scan
     let mut selected = None;
-    for relative_offset in memchr::memmem::find_iter(&scan, EOCD_SIGNATURE) {
-        let Some(parsed) = parse_eocd_from_scan(bytes, &scan, scan_start, relative_offset) else {
+    for relative_offset in EOCD_FINDER.find_iter(scan) {
+        let Some(parsed) = parse_eocd_from_scan(bytes, scan, scan_start, relative_offset) else {
             continue;
         };
         if selected.is_some() {

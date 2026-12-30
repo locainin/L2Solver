@@ -10,10 +10,6 @@ use super::{
 use crate::job::MemoryLease;
 use std::{mem::size_of, ops::Range};
 
-// The flate2 1.1.10 read decoder allocates this input buffer for one active member
-// Recheck this charge when the decoder dependency or enabled backend changes
-const DEFLATE_INPUT_BUFFER_BYTES: u64 = 32 * 1024;
-
 pub(super) struct ZipAdmission<'a> {
     memory: Option<&'a mut MemoryLease>,
     scratch: Option<MemoryLease>,
@@ -58,7 +54,8 @@ impl<'a> ZipAdmission<'a> {
         // These are the parser-owned directory, range, report, omission and patch buffers
         let per_entry = size_of::<ZipArtifactEntryMetadata>()
             + size_of::<Option<ZipEntryDataFailure>>()
-            + size_of::<(Range<u64>, usize, bool)>()
+            + size_of::<(Range<u64>, usize, bool, u64)>()
+            + size_of::<Range<usize>>()
             + size_of::<ZipArtifactEntry>()
             + 2 * size_of::<ZipArtifactOmission>();
         let additional = entries
@@ -74,7 +71,7 @@ impl<'a> ZipAdmission<'a> {
     pub(super) fn reserve_output(
         &mut self,
         bytes: usize,
-        deflate: bool,
+        decoder_scratch: u64,
     ) -> Result<(), ZipReadError> {
         let Some(memory) = &mut self.memory else {
             return Ok(());
@@ -84,10 +81,12 @@ impl<'a> ZipAdmission<'a> {
             .and_then(|bytes| self.before.checked_add(bytes))
             .ok_or_else(allocation_failure)?;
         memory.try_resize(requested).map_err(ZipReadError::Memory)?;
-        if deflate && let Some(scratch) = &mut self.scratch {
+        if decoder_scratch != 0
+            && let Some(scratch) = &mut self.scratch
+        {
             let requested = scratch
                 .bytes()
-                .checked_add(DEFLATE_INPUT_BUFFER_BYTES)
+                .checked_add(decoder_scratch)
                 .ok_or_else(allocation_failure)?;
             scratch
                 .try_resize(requested)

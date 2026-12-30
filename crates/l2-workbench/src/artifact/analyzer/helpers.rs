@@ -57,18 +57,15 @@ pub(super) fn embedded_limits(limits: AnalyzerLimits) -> EmbeddedDiscoveryLimits
 }
 
 pub(super) fn derivation_limits(limits: AnalyzerLimits, max_work_bytes: usize) -> DerivationLimits {
-    let mut derivation_limits = DerivationLimits::default();
-    derivation_limits.max_input_bytes = derivation_limits
-        .max_input_bytes
-        .min(limits.max_transform_input_bytes);
-    derivation_limits.max_output_bytes = derivation_limits
-        .max_output_bytes
-        .min(limits.max_transform_output_bytes);
-    derivation_limits.max_intermediate_bytes = derivation_limits
-        .max_intermediate_bytes
-        .min(limits.max_transform_output_bytes);
-    derivation_limits.max_work_bytes = derivation_limits.max_work_bytes.min(max_work_bytes);
-    derivation_limits
+    // AnalyzerLimits already carries the conservative defaults. Reapplying
+    // them here would silently discard an explicitly larger analysis plan
+    DerivationLimits {
+        max_input_bytes: limits.max_transform_input_bytes,
+        max_output_bytes: limits.max_transform_output_bytes,
+        max_intermediate_bytes: limits.max_transform_output_bytes,
+        max_work_bytes,
+        ..DerivationLimits::default()
+    }
 }
 
 pub(super) fn summarize_validation(outcome: &ArtifactValidationOutcome<'_>) -> ValidationSummary {

@@ -110,23 +110,36 @@ pub(super) struct Reader<'a, R> {
     view: &'a View<R>,
     position: usize,
     patches: Vec<Patch>,
+    length: usize,
 }
 
 impl<'a, R: Read + Seek> Reader<'a, R> {
+    pub(super) fn ending_at(view: &'a View<R>, patch: Patch) -> Option<Self> {
+        let length = patch
+            .offset
+            .checked_add(patch.bytes.len())
+            .filter(|n| *n <= view.len())?;
+        Some(Self {
+            view,
+            position: 0,
+            patches: vec![patch],
+            length,
+        })
+    }
+
     pub(super) const fn new(view: &'a View<R>, patches: Vec<Patch>) -> Self {
         Self {
             view,
             position: 0,
             patches,
+            length: view.len(),
         }
     }
 }
 
 impl<R: Read + Seek> Read for Reader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = buffer
-            .len()
-            .min(self.view.len().saturating_sub(self.position));
+        let count = buffer.len().min(self.length.saturating_sub(self.position));
         let part = buffer
             .get_mut(..count)
             .ok_or_else(|| io::Error::other("ZIP buffer length is invalid"))?;
@@ -164,7 +177,7 @@ impl<R: Read + Seek> Seek for Reader<'_, R> {
                 i128::try_from(self.position).map_err(io::Error::other)? + i128::from(offset)
             }
             SeekFrom::End(offset) => {
-                i128::try_from(self.view.len()).map_err(io::Error::other)? + i128::from(offset)
+                i128::try_from(self.length).map_err(io::Error::other)? + i128::from(offset)
             }
         };
         self.position = usize::try_from(next).map_err(|_| {

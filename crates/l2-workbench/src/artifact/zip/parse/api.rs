@@ -41,7 +41,7 @@ pub fn inspect_zip_with_limits(
 #[must_use]
 pub fn has_zip_end_record(bytes: &[u8]) -> bool {
     let view = View::new(Cursor::new(bytes), bytes.len(), usize::MAX);
-    !matches!(find_eocd(&view), EocdSelection::None)
+    !matches!(find_eocd(&view, Some(bytes)), EocdSelection::None)
 }
 
 pub(in crate::artifact) fn find_zip_eocd_for_slice(
@@ -51,13 +51,13 @@ pub(in crate::artifact) fn find_zip_eocd_for_slice(
     let _scratch = if let Some(lease) = memory {
         let charge = u64::try_from(scan_scratch_bytes(bytes.len()))
             .map_err(|_| MemoryError::ObservationOverflow)?;
-        // The tail and a ZIP64 search buffer can exist at the same time
+        // Preserve the existing read-window allowance even for borrowed tails
         Some(lease.try_sibling(charge)?)
     } else {
         None
     };
     let view = View::new(Cursor::new(bytes), bytes.len(), usize::MAX);
-    Ok(find_eocd(&view))
+    Ok(find_eocd(&view, Some(bytes)))
 }
 
 #[cfg(test)]
@@ -324,7 +324,11 @@ fn inspect_view<R: Read + Seek>(
         }));
     }
     // Parse EOCD and ZIP64 counts once before the ZIP library allocates records
-    let parsed_eocd = match preparsed_eocd.unwrap_or_else(|| find_eocd(bytes)) {
+    let slice = match source_digest {
+        SourceDigest::Known(_) => None,
+        SourceDigest::Compute(slice) => Some(slice),
+    };
+    let parsed_eocd = match preparsed_eocd.unwrap_or_else(|| find_eocd(bytes, slice)) {
         EocdSelection::None => return Err(ZipReadError::Format(ZipArtifactError::InvalidArchive)),
         EocdSelection::Ambiguous => {
             return Err(ZipReadError::Format(ZipArtifactError::AmbiguousEndRecords));
@@ -381,21 +385,23 @@ fn inspect_view<R: Read + Seek>(
     } = prepare_archive(bytes, entry_count, directory).map_err(ZipReadError::Format)?;
     // Reserve eligible output before member extraction consumes operation work
     if admission.is_active() {
-        let (output_bytes, uses_deflate) = planned_member_outputs(
+        let (output_bytes, decoder_scratch) = planned_member_outputs(
             &metadata_entries,
             limits,
             operation_budget_remaining.as_deref().copied(),
         )?;
-        admission.reserve_output(output_bytes, uses_deflate)?;
+        admission.reserve_output(output_bytes, decoder_scratch)?;
     }
     let mut report = empty_report(bytes, source_digest.into_string(), depth, entry_count);
+    // Only a checked directory establishes the prefix, including for self-extracting files
+    report.prefix_bytes = Some(archive.offset());
     report
         .entries
         .try_reserve_exact(entry_count)
         .map_err(|_| ZipReadError::Format(ZipArtifactError::AllocationFailure))?;
     for (index, metadata) in metadata_entries.into_iter().enumerate() {
         inspect_member(
-            &mut archive,
+            archive.select(index).map_err(ZipReadError::Format)?,
             metadata,
             member_failures.get(index).copied().flatten(),
             limits,
@@ -439,6 +445,7 @@ const fn empty_report(
     ZipArtifactReport {
         archive_sha256,
         archive_size: bytes.len(),
+        prefix_bytes: None,
         depth,
         entry_count,
         extracted_entry_count: 0,

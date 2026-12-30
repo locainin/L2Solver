@@ -150,7 +150,7 @@ impl std::error::Error for ZipMemoryError {
 pub enum ZipArtifactOmissionReason {
     /// The entry uses encryption and no decryption key was supplied
     Encrypted,
-    /// The entry uses a compression method other than stored or deflate
+    /// The entry uses an unsupported compression method
     UnsupportedCompression { method: u16 },
     /// The entry's declared expanded size is above its individual ceiling
     EntryExpandedByteLimit,
@@ -223,6 +223,9 @@ pub struct ZipArtifactReport {
     pub archive_sha256: String,
     /// Number of compressed archive bytes supplied to the parser
     pub archive_size: usize,
+    /// Bytes before ZIP-relative offset zero, absent when directory checks were skipped
+    #[serde(skip)]
+    pub prefix_bytes: Option<u64>,
     /// Current nested archive depth, where a top-level archive has depth zero
     pub depth: usize,
     /// Number of entries declared by the central directory
@@ -249,12 +252,14 @@ pub enum ZipEntryDataFailure {
     InvalidEntryHeader,
     /// Reading compressed or expanded bytes failed
     ReadFailure,
-    /// Deflate data could not be decoded
+    /// Compressed data could not be decoded
     DecompressionFailure,
     /// Expanded length, compressed length, or stream boundary disagreed with metadata
     SizeMismatch,
     /// A data descriptor did not uniquely match the central-directory CRC and sizes
     DataDescriptorMismatch,
+    /// Local header or payload overlaps another entry
+    OverlappingEntry,
     /// A data descriptor overlapped another member's local header or compressed bytes
     DataDescriptorOverlap,
     /// Expanded bytes did not match the central-directory CRC-32

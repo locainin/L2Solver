@@ -496,6 +496,7 @@ fn synthetic_zip_report(
         .map(Vec::len)
         .sum();
     Ok(ZipArtifactReport {
+        prefix_bytes: Some(0),
         archive_sha256: String::new(),
         archive_size: 0,
         depth: 0,

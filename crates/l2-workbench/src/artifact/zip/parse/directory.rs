@@ -1,11 +1,13 @@
 //! Central directory validation, reader patching, and archive preparation
 
+mod ordinal;
 use super::super::model::{ZipArtifactEntryMetadata, ZipArtifactError, ZipEntryDataFailure};
 use super::super::view::{Patch, Reader, View};
 use super::eocd::{
     EocdFields, ParsedEocd, find_zip64_eocd_record, read_u16, read_u32, slice_u16_le, slice_u32_le,
 };
-use super::members::{archive_entry_metadata, flag_descriptor_overlaps, member_layout};
+use super::members::{archive_entry_metadata, flag_overlaps, member_layout};
+use ordinal::Directory;
 use std::io::{Read, Seek};
 use zip::ZipArchive;
 use zip::read::{ArchiveOffset, Config};
@@ -16,7 +18,7 @@ const CENTRAL_ARCHIVE_EXTRA_SIGNATURE: u32 = 0x0806_4b50;
 const CENTRAL_FILE_HEADER_SIZE: usize = 46;
 
 pub(super) struct PreparedArchive<'a, R> {
-    pub(super) archive: ZipArchive<Reader<'a, R>>,
+    pub(super) archive: Directory<'a, R>,
     pub(super) metadata_entries: Vec<ZipArtifactEntryMetadata>,
     pub(super) member_failures: Vec<Option<ZipEntryDataFailure>>,
 }
@@ -47,23 +49,27 @@ pub(super) fn prepare_archive<R: Read + Seek>(
     };
     let mut archive = ZipArchive::with_config(config, Reader::new(bytes, patches))
         .map_err(|_| ZipArtifactError::InvalidArchive)?;
-    if archive.len() != entry_count {
-        return Err(ZipArtifactError::InvalidArchive);
-    }
-    // Overlapping entries make otherwise valid members depend on conflicting byte ranges
-    if archive
-        .has_overlapping_entries()
-        .map_err(|_| ZipArtifactError::InvalidArchive)?
+    // On the name-indexed path use the library's structural check up front
+    // An ordinal view instead checks all member ranges together below
+    if archive.len() == entry_count
+        && archive
+            .has_overlapping_entries()
+            .map_err(|_| ZipArtifactError::InvalidArchive)?
     {
         return Err(ZipArtifactError::InvalidArchive);
     }
+    let mut archive = Directory::new(bytes, archive, directory, entry_count)?;
     let directory_start = directory.start;
     let mut metadata_entries = Vec::new();
     metadata_entries
         .try_reserve_exact(entry_count)
         .map_err(|_| ZipArtifactError::AllocationFailure)?;
     for index in 0..entry_count {
-        metadata_entries.push(archive_entry_metadata(&mut archive, index)?);
+        let mut metadata = archive_entry_metadata(archive.select(index)?, index)?;
+        if let Some(name) = archive.original_name(index)? {
+            metadata.raw_name = name;
+        }
+        metadata_entries.push(metadata);
     }
     let mut member_failures = Vec::new();
     member_failures
@@ -76,6 +82,10 @@ pub(super) fn prepare_archive<R: Read + Seek>(
         .map_err(|_| ZipArtifactError::AllocationFailure)?;
     for (index, metadata) in metadata_entries.iter().enumerate() {
         let Some(layout) = member_layout(bytes, metadata, directory_start) else {
+            *member_failures
+                .get_mut(index)
+                .ok_or(ZipArtifactError::InvalidArchive)? =
+                Some(ZipEntryDataFailure::InvalidEntryHeader);
             continue;
         };
         if let Some(failure) = layout.failure {
@@ -84,9 +94,9 @@ pub(super) fn prepare_archive<R: Read + Seek>(
                 .ok_or(ZipArtifactError::InvalidArchive)?;
             *slot = Some(failure);
         }
-        member_ranges.push((layout.range, index, layout.has_descriptor));
+        member_ranges.push((layout.range, index, layout.has_descriptor, layout.data_end));
     }
-    flag_descriptor_overlaps(&mut member_ranges, &mut member_failures);
+    flag_overlaps(&mut member_ranges, &mut member_failures);
     Ok(PreparedArchive {
         archive,
         metadata_entries,

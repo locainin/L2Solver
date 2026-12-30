@@ -77,6 +77,11 @@ impl<'a> FixtureEntry<'a> {
         self
     }
 
+    pub(super) const fn with_end_marker(mut self) -> Self {
+        self.flags |= 2;
+        self
+    }
+
     pub(super) const fn encrypted(mut self) -> Self {
         self.flags |= 1;
         self

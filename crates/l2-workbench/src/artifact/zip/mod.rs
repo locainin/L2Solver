@@ -1,4 +1,4 @@
-//! Bounded extraction of stored and deflated ZIP members
+//! Bounded extraction of stored, DEFLATE, BZIP2 and LZMA ZIP members
 
 mod admission;
 mod model;

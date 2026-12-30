@@ -14,20 +14,34 @@ use zip::{ZipArchive, ZipReadOptions};
 
 const STORED_METHOD: u16 = 0;
 const DEFLATE_METHOD: u16 = 8;
+const BZIP2_METHOD: u16 = 12;
+const LZMA_METHOD: u16 = 14;
+
+// Only one decoder is active. Charge its peak scratch separately from output
+// LZMA needs at most the expanded length in history and 6 MiB of probabilities
+const fn decoder_workspace(method: u16, expanded: u64) -> u64 {
+    match method {
+        DEFLATE_METHOD => 32 * 1024,
+        BZIP2_METHOD => 5 << 20,
+        LZMA_METHOD => expanded.saturating_add(7 << 20),
+        _ => 0,
+    }
+}
 
 pub(super) struct MemberLayout {
     pub(super) range: std::ops::Range<u64>,
     pub(super) failure: Option<ZipEntryDataFailure>,
     pub(super) has_descriptor: bool,
+    pub(super) data_end: u64,
 }
 
 pub(super) fn planned_member_outputs(
     entries: &[ZipArtifactEntryMetadata],
     limits: ZipArtifactLimits,
     mut remaining: Option<usize>,
-) -> Result<(usize, bool), ZipReadError> {
+) -> Result<(usize, u64), ZipReadError> {
     let mut total = 0_usize;
-    let mut uses_deflate = false;
+    let mut scratch = 0;
     for metadata in entries {
         if omission_reason(metadata, limits, total, remaining).is_some() {
             continue;
@@ -35,16 +49,19 @@ pub(super) fn planned_member_outputs(
         let bytes = usize::try_from(metadata.expanded_size)
             .map_err(|_| ZipReadError::Format(ZipArtifactError::InvalidArchive))?;
         total += bytes;
-        uses_deflate |= metadata.compression_method == DEFLATE_METHOD;
+        scratch = scratch.max(decoder_workspace(
+            metadata.compression_method,
+            metadata.expanded_size,
+        ));
         if let Some(remaining) = &mut remaining {
             *remaining -= bytes;
         }
     }
-    Ok((total, uses_deflate))
+    Ok((total, scratch))
 }
 
 pub(super) fn inspect_member(
-    archive: &mut ZipArchive<impl Read + Seek>,
+    selected: (&mut ZipArchive<impl Read + Seek>, usize),
     metadata: ZipArtifactEntryMetadata,
     structural_failure: Option<ZipEntryDataFailure>,
     limits: ZipArtifactLimits,
@@ -74,7 +91,7 @@ pub(super) fn inspect_member(
     if let Some(remaining) = operation_budget_remaining.as_deref_mut() {
         *remaining -= work_bytes;
     }
-    let (content, omission) = match extract_entry(archive, &metadata, structural_failure) {
+    let (content, omission) = match extract_entry(selected, &metadata, structural_failure) {
         Ok(expanded) => {
             report.expanded_byte_count += expanded.len();
             report.extracted_entry_count += 1;
@@ -118,6 +135,10 @@ pub(super) fn member_layout(
     let extra_start = header_end.checked_add(name_length)?;
     let data_start = extra_start.checked_add(extra_length)?;
     let data_end = data_start.checked_add(usize::try_from(metadata.compressed_size).ok()?)?;
+    let data_end_u64 = u64::try_from(data_end).ok()?;
+    if data_end_u64 > directory_start {
+        return None;
+    }
     let has_descriptor = flags & (1 << 3) != 0;
     let mut end = data_end;
     let mut failure = None;
@@ -142,6 +163,7 @@ pub(super) fn member_layout(
         range: u64::try_from(header_start).ok()?..u64::try_from(end).ok()?,
         failure,
         has_descriptor,
+        data_end: data_end_u64,
     })
 }
 
@@ -245,20 +267,31 @@ fn descriptor_matches(
     offset.checked_add(length)
 }
 
-pub(super) fn flag_descriptor_overlaps(
-    ranges: &mut [(std::ops::Range<u64>, usize, bool)],
+pub(super) fn flag_overlaps(
+    ranges: &mut [(std::ops::Range<u64>, usize, bool, u64)],
     failures: &mut [Option<ZipEntryDataFailure>],
 ) {
-    ranges.sort_unstable_by_key(|(range, _, _)| (range.start, range.end));
+    ranges.sort_unstable_by_key(|(range, _, _, _)| (range.start, range.end));
     for left_index in 0..ranges.len() {
-        let Some((left_range, left_entry, left_has_descriptor)) = ranges.get(left_index) else {
+        let Some((left_range, left_entry, left_has_descriptor, left_data_end)) =
+            ranges.get(left_index)
+        else {
             continue;
         };
-        for (right_range, right_entry, right_has_descriptor) in ranges
+        for (right_range, right_entry, right_has_descriptor, _) in ranges
             .iter()
             .skip(left_index.saturating_add(1))
-            .take_while(|(range, _, _)| range.start < left_range.end)
+            .take_while(|(range, _, _, _)| range.start < left_range.end)
         {
+            // Check across ordinal views, including aliasing empty file headers
+            if right_range.start < *left_data_end {
+                for ordinal in [*left_entry, *right_entry] {
+                    if let Some(slot) = failures.get_mut(ordinal) {
+                        slot.get_or_insert(ZipEntryDataFailure::OverlappingEntry);
+                    }
+                }
+                continue;
+            }
             let descriptor_involved = *left_has_descriptor || *right_has_descriptor;
             let left_starts_before_right_ends = left_range.start < right_range.end;
             let right_starts_before_left_ends = right_range.start < left_range.end;
@@ -276,11 +309,12 @@ pub(super) fn flag_descriptor_overlaps(
 }
 
 pub(super) fn archive_entry_metadata(
-    archive: &mut ZipArchive<impl Read + Seek>,
+    selected: (&mut ZipArchive<impl Read + Seek>, usize),
     index: usize,
 ) -> Result<ZipArtifactEntryMetadata, ZipArtifactError> {
+    let (archive, slot) = selected;
     let file = archive
-        .by_index_raw(index)
+        .by_index_data(slot)
         .map_err(|_| ZipArtifactError::InvalidArchive)?;
     // Keep the path as raw metadata and never use it to create a filesystem location
     let mut raw_name = Vec::new();
@@ -303,7 +337,10 @@ pub(super) fn archive_entry_metadata(
 }
 
 const fn is_supported_method(method: u16) -> bool {
-    matches!(method, STORED_METHOD | DEFLATE_METHOD)
+    matches!(
+        method,
+        STORED_METHOD | DEFLATE_METHOD | BZIP2_METHOD | LZMA_METHOD
+    )
 }
 
 fn omission_reason(
@@ -337,11 +374,11 @@ fn omission_reason(
 }
 
 fn extract_entry(
-    archive: &mut ZipArchive<impl Read + Seek>,
+    selected: (&mut ZipArchive<impl Read + Seek>, usize),
     metadata: &ZipArtifactEntryMetadata,
     structural_failure: Option<ZipEntryDataFailure>,
 ) -> Result<Vec<u8>, ZipEntryDataFailure> {
-    let index = metadata.index;
+    let (archive, index) = selected;
     let expanded_size =
         usize::try_from(metadata.expanded_size).map_err(|_| ZipEntryDataFailure::SizeMismatch)?;
 
@@ -374,19 +411,31 @@ fn extract_entry(
             let mut decoder = DeflateDecoder::new(file);
             // Decoder read errors identify a malformed compressed stream
             let expanded =
-                read_exact_expanded(&mut decoder, expanded_size).map_err(
-                    |failure| match failure {
-                        ZipEntryDataFailure::ReadFailure => {
-                            ZipEntryDataFailure::DecompressionFailure
-                        }
-                        other => other,
-                    },
-                )?;
+                read_exact_expanded(&mut decoder, expanded_size).map_err(compressed_failure)?;
             // A valid deflate stream must consume the complete compressed member
             if decoder.total_in() != metadata.compressed_size {
                 return Err(ZipEntryDataFailure::SizeMismatch);
             }
             expanded
+        }
+        BZIP2_METHOD => {
+            let file = archive
+                .by_index_raw(index)
+                .map_err(|_| ZipEntryDataFailure::InvalidEntryHeader)?;
+            let mut decoder = bzip2::read::BzDecoder::new(file);
+            let expanded =
+                read_exact_expanded(&mut decoder, expanded_size).map_err(compressed_failure)?;
+            if decoder.total_in() != metadata.compressed_size {
+                return Err(ZipEntryDataFailure::SizeMismatch);
+            }
+            expanded
+        }
+        LZMA_METHOD => {
+            let file = archive
+                .by_index_raw(index)
+                .map_err(|_| ZipEntryDataFailure::InvalidEntryHeader)?;
+            let end_marker = file.flags().as_u16() & 2 != 0;
+            read_lzma(file, expanded_size, end_marker)?
         }
         _ => return Err(ZipEntryDataFailure::InvalidEntryHeader),
     };
@@ -395,6 +444,45 @@ fn extract_entry(
         return Err(ZipEntryDataFailure::CrcMismatch);
     }
     Ok(bytes)
+}
+
+const fn compressed_failure(error: ZipEntryDataFailure) -> ZipEntryDataFailure {
+    match error {
+        ZipEntryDataFailure::ReadFailure => ZipEntryDataFailure::DecompressionFailure,
+        other => other,
+    }
+}
+
+fn read_lzma(
+    mut file: impl Read,
+    size: usize,
+    end_marker: bool,
+) -> Result<Vec<u8>, ZipEntryDataFailure> {
+    use ZipEntryDataFailure::{DecompressionFailure, SizeMismatch};
+    // ZIP method 14 stores version, properties length, coder byte and dictionary
+    // The member has no preset history so a larger dictionary cannot be used
+    let mut header = [0; 9];
+    file.read_exact(&mut header)
+        .map_err(|_| DecompressionFailure)?;
+    let [_, _, 5, 0, props, a, b, c, d] = header else {
+        return Err(DecompressionFailure);
+    };
+    let dict = u32::from_le_bytes([a, b, c, d]).min(u32::try_from(size).map_err(|_| SizeMismatch)?);
+    // With bit 1 set the decoder must observe the explicit end marker, even
+    // for empty members. The output reader always enforces the declared size
+    let limit = if end_marker {
+        u64::MAX
+    } else {
+        u64::try_from(size).map_err(|_| SizeMismatch)?
+    };
+    let mut decoder = lzma_rust2::LzmaReader::new_with_props(file, limit, props, dict, None)
+        .map_err(|_| DecompressionFailure)?;
+    let expanded = read_exact_expanded(&mut decoder, size).map_err(compressed_failure)?;
+    let (mut file, buffered) = decoder.into_parts();
+    if !buffered.is_empty() || file.read(&mut [0]).map_err(|_| DecompressionFailure)? != 0 {
+        return Err(SizeMismatch);
+    }
+    Ok(expanded)
 }
 
 fn read_exact_expanded<R: Read>(
