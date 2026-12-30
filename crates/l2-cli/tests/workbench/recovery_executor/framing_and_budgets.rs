@@ -1,3 +1,6 @@
+use super::record_batches::{
+    execute_framed_records, record_batch_input_nodes, single_record_schema,
+};
 use super::*;
 
 #[test]
@@ -6,29 +9,9 @@ fn framing_sessions_keep_record_batches_separate() -> Result<(), Box<dyn Error>>
     let mut case = Case::new();
     mapped_tcp_run(&mut case, bytes, b"first capture session")?;
     mapped_tcp_run(&mut case, bytes, b"second capture session")?;
-    let schema: l2_workbench::protocol::RecordSchema = serde_json::from_value(json!({
-        "records_offset":0,
-        "count":{"kind":"until_end"},
-        "identifier":{"offset":0,"width":1},
-        "sequence":{"offset":1,"width":1,"byte_order":"big_endian"},
-        "length":{"offset":2,"width":1,"byte_order":"big_endian"},
-        "data_offset":3,
-        "length_meaning":"payload_bytes",
-        "sequence_base":0,
-        "terminal_sequence":1
-    }))?;
-    let plan = RecoveryPlan {
-        recipes: vec![hex_recipe()],
-        framings: vec![FramingKind::FixedSize { bytes: 8 }],
-        record_schemas: vec![schema.clone()],
-        discover_transforms: false,
-        discover_framing: false,
-        discover_records: false,
-    };
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-
-    let outcome = execute(&mut case, &plan, &execution_policy)?;
+    let mut schema = candidate_record_schema()?;
+    schema.terminal_sequence = Some(1);
+    let outcome = execute_framed_records(&mut case, 8, &schema, vec![hex_recipe()])?;
 
     let batches = outcome
         .candidates
@@ -67,28 +50,8 @@ fn assert_distinct_framing_sessions(
     assert_eq!(batches.len(), 2);
     let first_batch = batches.first().ok_or("first record batch is missing")?;
     let second_batch = batches.get(1).ok_or("second record batch is missing")?;
-    let first_batch_inputs = first_batch
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .origin_node_ids()
-                .first()
-                .copied()
-                .ok_or("first batch input origin is missing")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let second_batch_inputs = second_batch
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .origin_node_ids()
-                .first()
-                .copied()
-                .ok_or("second batch input origin is missing")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let first_batch_inputs = record_batch_input_nodes(first_batch)?;
+    let second_batch_inputs = record_batch_input_nodes(second_batch)?;
     assert_ne!(first_batch_inputs, second_batch_inputs);
     assert!(batches.iter().all(|batch| {
         batch
@@ -143,32 +106,9 @@ fn shared_transform_keeps_unframed_record_path() -> Result<(), Box<dyn Error>> {
         intermediate.as_bytes(),
         b"capture with same bytes as derived source",
     )?;
-    let recipe = hex_recipe();
-    let schema: l2_workbench::protocol::RecordSchema = serde_json::from_value(json!({
-        "records_offset":0,
-        "count":{"kind":"until_end"},
-        "identifier":{"offset":1,"width":1},
-        "sequence":{"offset":1,"width":1,"byte_order":"big_endian"},
-        "length":{"offset":0,"width":1,"byte_order":"big_endian"},
-        "data_offset":3,
-        "length_meaning":"payload_bytes",
-        "sequence_base":0,
-        "terminal_sequence":0
-    }))?;
-    let plan = RecoveryPlan {
-        recipes: vec![recipe],
-        framings: vec![FramingKind::FixedSize {
-            bytes: intermediate.len(),
-        }],
-        record_schemas: vec![schema.clone()],
-        discover_transforms: false,
-        discover_framing: false,
-        discover_records: false,
-    };
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-
-    let outcome = execute(&mut case, &plan, &execution_policy)?;
+    let schema = single_record_schema()?;
+    let outcome =
+        execute_framed_records(&mut case, intermediate.len(), &schema, vec![hex_recipe()])?;
 
     assert_shared_transform_paths(&case, &outcome.candidates, &schema);
     Ok(())

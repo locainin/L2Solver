@@ -388,6 +388,6 @@ fn framed_transform_keeps_successful_sibling() -> Result<(), Box<dyn Error>> {
     assert_bad_frame_excluded(&outcome.omissions, &recipe, bad_frame.id);
     assert_transformed_record_batch(&outcome.candidates, &schema, decoded)?;
     assert_record_object_bytes(&case, b"x")?;
-    assert_transform_has_no_sibling_frame_link(&case, evidence_node_id, good_frame.id);
+    assert_transform_has_no_sibling_frame_link(&case, evidence_node_id, good_frame.id)?;
     Ok(())
 }

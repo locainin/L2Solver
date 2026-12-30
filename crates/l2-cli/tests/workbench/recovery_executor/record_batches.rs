@@ -1,20 +1,48 @@
 use super::*;
+use l2_workbench::protocol::{RecordLengthMeaning, RecordSchema};
+
+pub(super) fn single_record_schema() -> Result<RecordSchema, Box<dyn Error>> {
+    // The one-byte length comes first and the identifier aliases the sequence
+    let mut schema = candidate_record_schema()?;
+    schema.identifier.offset = 1;
+    schema.length.offset = 0;
+    schema.terminal_sequence = Some(0);
+    Ok(schema)
+}
+
+pub(super) fn execute_framed_records(
+    case: &mut Case,
+    bytes: usize,
+    schema: &RecordSchema,
+    recipes: Vec<Recipe>,
+) -> Result<super::super::RecoveryExecutionOutcome, RecoveryExecutionError> {
+    let plan = RecoveryPlan {
+        recipes,
+        framings: vec![FramingKind::FixedSize { bytes }],
+        record_schemas: vec![schema.clone()],
+        ..RecoveryPlan::default()
+    };
+    let mut execution_policy = policy();
+    execution_policy.resources.max_inputs_per_candidate = 2;
+    execute(case, &plan, &execution_policy)
+}
+
+fn whole_record_schema() -> Result<RecordSchema, Box<dyn Error>> {
+    let mut schema = candidate_record_schema()?;
+    schema.length_meaning = RecordLengthMeaning::WholeRecord;
+    schema.sequence_base = 1;
+    Ok(schema)
+}
 
 #[test]
 fn record_report_work_is_bounded() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
     source(&mut case, "imported_source", &vec![1; 4096])?;
-    let schema: l2_workbench::protocol::RecordSchema = serde_json::from_value(json!({
-        "records_offset":0,
-        "count":{"kind":"until_end"},
-        "identifier":{"offset":0,"width":1},
-        "sequence":{"offset":0,"width":1,"byte_order":"big_endian"},
-        "length":{"offset":0,"width":1,"byte_order":"big_endian"},
-        "data_offset":1,
-        "length_meaning":"whole_record",
-        "sequence_base":1,
-        "terminal_sequence":null
-    }))?;
+    // The repeated byte encodes the identifier, sequence and whole record length
+    let mut schema = whole_record_schema()?;
+    schema.sequence.offset = 0;
+    schema.length.offset = 0;
+    schema.data_offset = 1;
     let plan = RecoveryPlan {
         record_schemas: vec![schema.clone()],
         ..RecoveryPlan::default()
@@ -52,17 +80,7 @@ fn record_report_work_is_bounded() -> Result<(), Box<dyn Error>> {
 fn record_output_budget_precedes_commit() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
     source(&mut case, "imported_source", &[1, 1, 4, 7])?;
-    let schema: l2_workbench::protocol::RecordSchema = serde_json::from_value(json!({
-        "records_offset":0,
-        "count":{"kind":"until_end"},
-        "identifier":{"offset":0,"width":1},
-        "sequence":{"offset":1,"width":1,"byte_order":"big_endian"},
-        "length":{"offset":2,"width":1,"byte_order":"big_endian"},
-        "data_offset":3,
-        "length_meaning":"whole_record",
-        "sequence_base":1,
-        "terminal_sequence":null
-    }))?;
+    let schema = whole_record_schema()?;
     let plan = RecoveryPlan {
         record_schemas: vec![schema.clone()],
         ..RecoveryPlan::default()
@@ -117,27 +135,18 @@ fn explicit_record_keeps_transforms() -> Result<(), Box<dyn Error>> {
                 && node.details.get("record_count").and_then(Value::as_u64) == Some(1)
         })
         .ok_or("single-record candidate is missing")?;
-    assert!(outcome.candidates.iter().any(|recovery| {
-        recovery.task() == &RecoveryTask::TransformDiscovery
-            && recovery
-                .inputs()
-                .first()
-                .is_some_and(|input| input.origin_node_ids().contains(&candidate.id))
-    }));
-    assert!(!outcome.candidates.iter().any(|recovery| {
-        recovery.task() == &RecoveryTask::RecursiveExpansion
-            && recovery
-                .inputs()
-                .first()
-                .is_some_and(|input| input.origin_node_ids().contains(&candidate.id))
-    }));
-    assert!(outcome.candidates.iter().any(|recovery| {
-        recovery.task() == &RecoveryTask::StructuralValidation
-            && recovery
-                .inputs()
-                .first()
-                .is_some_and(|input| input.origin_node_ids().contains(&candidate.id))
-    }));
+    let scheduled = |task: &RecoveryTask| {
+        outcome.candidates.iter().any(|recovery| {
+            recovery.task() == task
+                && recovery
+                    .inputs()
+                    .first()
+                    .is_some_and(|input| input.origin_node_ids().contains(&candidate.id))
+        })
+    };
+    assert!(scheduled(&RecoveryTask::TransformDiscovery));
+    assert!(!scheduled(&RecoveryTask::RecursiveExpansion));
+    assert!(scheduled(&RecoveryTask::StructuralValidation));
     assert!(case.blobs().iter().any(|blob| blob.bytes == [0xde, 0xad]));
     Ok(())
 }
@@ -174,32 +183,8 @@ fn records_group_framed_messages() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
     mapped_tcp_run(&mut case, &bytes, b"framed record inputs")?;
     let schema = framed_record_schema()?;
-    let plan = RecoveryPlan {
-        framings: vec![FramingKind::FixedSize { bytes: 8 }],
-        record_schemas: vec![schema],
-        ..RecoveryPlan::default()
-    };
-
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-    execute(&mut case, &plan, &execution_policy)?;
-
-    let object = case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "record_object")
-        .ok_or("records split across sibling frames were not assembled")?;
-    let object_blob = object
-        .blob
-        .as_deref()
-        .ok_or("record object bytes are missing")?;
-    let object_bytes = case
-        .blobs()
-        .iter()
-        .find(|blob| blob.id == object_blob)
-        .map(|blob| blob.bytes.as_slice())
-        .ok_or("record object blob is missing")?;
-    assert_eq!(object_bytes, b"xy");
+    execute_framed_records(&mut case, 8, &schema, Vec::new())?;
+    assert_record_object_bytes(&case, b"xy")?;
     Ok(())
 }
 
@@ -209,29 +194,12 @@ fn framed_transform_lineage_batches_second_stage_outputs() -> Result<(), Box<dyn
     let mut case = Case::new();
     mapped_tcp_run(&mut case, &bytes, b"multi-stage framed record inputs")?;
     let schema = framed_record_schema()?;
-    let base64_recipe = Recipe {
-        steps: vec![Operation::Base64Decode {
-            alphabet: Base64Alphabet::Standard,
-            padding: Base64Padding::Required,
-        }],
-        constraints: Vec::new(),
-    };
-    let hex_recipe = Recipe {
-        steps: vec![Operation::HexDecode {}],
-        constraints: Vec::new(),
-    };
-    let plan = RecoveryPlan {
-        recipes: vec![base64_recipe, hex_recipe],
-        framings: vec![FramingKind::FixedSize { bytes: 24 }],
-        record_schemas: vec![schema.clone()],
-        discover_transforms: false,
-        discover_framing: false,
-        discover_records: false,
-    };
-
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-    let outcome = execute(&mut case, &plan, &execution_policy)?;
+    let outcome = execute_framed_records(
+        &mut case,
+        24,
+        &schema,
+        vec![base64_decode_recipe(), hex_recipe()],
+    )?;
 
     let batch = successful_record_batch(&outcome.candidates, &schema, 2)?;
     let input_nodes = record_batch_input_nodes(batch)?;
@@ -268,18 +236,7 @@ fn framed_transform_lineage_batches_second_stage_outputs() -> Result<(), Box<dyn
         )?;
     }
     assert_record_receipt_positions(&case, batch, &input_nodes)?;
-    let object = case
-        .nodes()
-        .iter()
-        .find(|node| node.kind == "record_object")
-        .ok_or("assembled record object is missing")?;
-    let object_bytes = case
-        .blobs()
-        .iter()
-        .find(|blob| object.blob.as_deref() == Some(blob.id.as_str()))
-        .map(|blob| blob.bytes.as_slice())
-        .ok_or("assembled record bytes are missing")?;
-    assert_eq!(object_bytes, b"xy");
+    assert_record_object_bytes(&case, b"xy")?;
     Ok(())
 }
 
@@ -303,18 +260,12 @@ fn equivalent_recipes_share_frame_batch() -> Result<(), Box<dyn Error>> {
         constraints: Vec::new(),
     };
     let schema = framed_record_schema()?;
-    let plan = RecoveryPlan {
-        recipes: vec![first_recipe.clone(), equivalent_recipe.clone()],
-        framings: vec![FramingKind::FixedSize { bytes: 8 }],
-        record_schemas: vec![schema.clone()],
-        discover_transforms: false,
-        discover_framing: false,
-        discover_records: false,
-    };
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-
-    let outcome = execute(&mut case, &plan, &execution_policy)?;
+    let outcome = execute_framed_records(
+        &mut case,
+        8,
+        &schema,
+        vec![first_recipe.clone(), equivalent_recipe.clone()],
+    )?;
 
     let transform_count = shared_frame_transform_count(
         &case,
@@ -329,7 +280,7 @@ fn equivalent_recipes_share_frame_batch() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn successful_record_batch<'a>(
+pub(super) fn successful_record_batch<'a>(
     candidates: &'a [RecoveryCandidate],
     schema: &l2_workbench::protocol::RecordSchema,
     input_count: usize,
@@ -350,7 +301,9 @@ fn successful_record_batch<'a>(
         .ok_or_else(|| "ordered record batch is missing".into())
 }
 
-fn record_batch_input_nodes(batch: &RecoveryCandidate) -> Result<Vec<u64>, Box<dyn Error>> {
+pub(super) fn record_batch_input_nodes(
+    batch: &RecoveryCandidate,
+) -> Result<Vec<u64>, Box<dyn Error>> {
     batch
         .inputs()
         .iter()

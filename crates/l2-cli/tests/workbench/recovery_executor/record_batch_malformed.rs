@@ -1,3 +1,6 @@
+use super::record_batches::{
+    execute_framed_records, single_record_schema, successful_record_batch,
+};
 use super::*;
 
 pub(super) fn successful_frame_transform(
@@ -23,23 +26,15 @@ pub(super) fn successful_frame_transform(
     else {
         return Err("valid frame transform did not succeed".into());
     };
-    let decoded = case
-        .edges()
-        .expect("read fixture relationships")
+    let edges = case.edges()?;
+    let decoded = edges
         .iter()
         .find(|edge| edge.from == *evidence_node_id && edge.relation == "produced")
         .map(|edge| edge.to)
         .ok_or("valid frame transform output is missing")?;
-    assert!(
-        case.edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == decoded
-                    && edge.to == *evidence_node_id
-                    && edge.relation == "derived_from"
-            })
-    );
+    assert!(edges.iter().any(|edge| {
+        edge.from == decoded && edge.to == *evidence_node_id && edge.relation == "derived_from"
+    }));
     Ok((*evidence_node_id, decoded))
 }
 
@@ -122,21 +117,14 @@ pub(super) fn assert_transform_has_no_sibling_frame_link(
     case: &Case,
     receipt_id: u64,
     frame_id: u64,
-) {
-    assert!(
-        !case
-            .edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == receipt_id
-                    && case.nodes().iter().any(|node| {
-                        node.id == edge.to
-                            && node.kind == "custom_protocol_frame"
-                            && node.id != frame_id
-                    })
+) -> Result<(), Box<dyn Error>> {
+    assert!(!case.edges()?.iter().any(|edge| {
+        edge.from == receipt_id
+            && case.nodes().iter().any(|node| {
+                node.id == edge.to && node.kind == "custom_protocol_frame" && node.id != frame_id
             })
-    );
+    }));
+    Ok(())
 }
 
 #[test]
@@ -148,29 +136,8 @@ fn record_batch_excludes_malformed_sibling() -> Result<(), Box<dyn Error>> {
         b"capture with malformed record sibling",
     )?;
     let recipe = hex_recipe();
-    let schema: l2_workbench::protocol::RecordSchema = serde_json::from_value(json!({
-        "records_offset":0,
-        "count":{"kind":"until_end"},
-        "identifier":{"offset":1,"width":1},
-        "sequence":{"offset":1,"width":1,"byte_order":"big_endian"},
-        "length":{"offset":0,"width":1,"byte_order":"big_endian"},
-        "data_offset":3,
-        "length_meaning":"payload_bytes",
-        "sequence_base":0,
-        "terminal_sequence":0
-    }))?;
-    let plan = RecoveryPlan {
-        recipes: vec![recipe.clone()],
-        framings: vec![FramingKind::FixedSize { bytes: 8 }],
-        record_schemas: vec![schema.clone()],
-        discover_transforms: false,
-        discover_framing: false,
-        discover_records: false,
-    };
-    let mut execution_policy = policy();
-    execution_policy.resources.max_inputs_per_candidate = 2;
-
-    let outcome = execute(&mut case, &plan, &execution_policy)?;
+    let schema = single_record_schema()?;
+    let outcome = execute_framed_records(&mut case, 8, &schema, vec![recipe.clone()])?;
 
     let bad_output = malformed_frame_output(&case, &outcome.candidates, &recipe)?;
     assert_malformed_record_batch(
@@ -214,8 +181,7 @@ fn malformed_frame_output(
     else {
         return Err("malformed record frame did not transform successfully".into());
     };
-    case.edges()
-        .expect("read fixture relationships")
+    case.edges()?
         .iter()
         .find(|edge| edge.from == *evidence_node_id && edge.relation == "produced")
         .map(|edge| edge.to)
@@ -334,27 +300,17 @@ fn assert_partial_record_candidate(
         .and_then(|input| input.origin_node_ids().first())
         .copied()
         .ok_or("valid sibling input node is missing")?;
-    assert!(
-        case.edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == good_output
-                    && edge.to == record_candidate.id
-                    && edge.relation == "candidate_from"
-            })
-    );
-    assert!(
-        !case
-            .edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == bad_output
-                    && edge.to == record_candidate.id
-                    && edge.relation == "candidate_from"
-            })
-    );
+    let edges = case.edges()?;
+    assert!(edges.iter().any(|edge| {
+        edge.from == good_output
+            && edge.to == record_candidate.id
+            && edge.relation == "candidate_from"
+    }));
+    assert!(!edges.iter().any(|edge| {
+        edge.from == bad_output
+            && edge.to == record_candidate.id
+            && edge.relation == "candidate_from"
+    }));
     let candidate_blob = record_candidate
         .blob
         .as_deref()
@@ -377,54 +333,12 @@ fn partial_receipt_maps_original_input_slots() -> Result<(), Box<dyn Error>> {
     ] {
         let mut case = Case::new();
         mapped_tcp_run(&mut case, source_bytes, b"ordered record receipt mapping")?;
-        let recipe = hex_recipe();
-        let schema: l2_workbench::protocol::RecordSchema = serde_json::from_value(json!({
-            "records_offset":0,
-            "count":{"kind":"until_end"},
-            "identifier":{"offset":1,"width":1},
-            "sequence":{"offset":1,"width":1,"byte_order":"big_endian"},
-            "length":{"offset":0,"width":1,"byte_order":"big_endian"},
-            "data_offset":3,
-            "length_meaning":"payload_bytes",
-            "sequence_base":0,
-            "terminal_sequence":0
-        }))?;
-        let plan = RecoveryPlan {
-            recipes: vec![recipe],
-            framings: vec![FramingKind::FixedSize { bytes: 8 }],
-            record_schemas: vec![schema.clone()],
-            discover_transforms: false,
-            discover_framing: false,
-            discover_records: false,
-        };
-        let mut execution_policy = policy();
-        execution_policy.resources.max_inputs_per_candidate = 2;
-        let outcome = execute(&mut case, &plan, &execution_policy)?;
-        let batch = outcome
-            .candidates
-            .iter()
-            .find(|candidate| {
-                candidate.task() == &RecoveryTask::AssembleRecords(schema.clone())
-                    && candidate.inputs().len() == 2
-                    && matches!(
-                        candidate.state(),
-                        RecoveryCandidateState::Finished {
-                            result: RecoveryResult::Derived { .. },
-                            ..
-                        }
-                    )
-            })
-            .ok_or("partial record batch is missing")?;
-        let RecoveryCandidateState::Finished {
-            result: RecoveryResult::Derived { evidence_node_id },
-            ..
-        } = batch.state()
-        else {
-            return Err("partial record batch has no derivation receipt".into());
-        };
+        let schema = single_record_schema()?;
+        let outcome = execute_framed_records(&mut case, 8, &schema, vec![hex_recipe()])?;
+        let batch = successful_record_batch(&outcome.candidates, &schema, 2)?;
         assert_receipt_input_map(
             &case,
-            *evidence_node_id,
+            record_batch_receipt(batch)?,
             rejected_index,
             assembly_input_index,
         )?;
@@ -469,7 +383,7 @@ fn assert_receipt_input_map(
         .and_then(serde_json::Value::as_u64)
         .ok_or("rejected input node is missing")?;
     assert!(rejected.get("parse_error").is_some());
-    assert_receipt_input_edges(case, receipt_node_id, mapped_node, rejected_node);
+    assert_receipt_input_edges(case, receipt_node_id, mapped_node, rejected_node)?;
     Ok(())
 }
 
@@ -478,64 +392,45 @@ fn assert_receipt_input_edges(
     receipt_node_id: u64,
     mapped_node: u64,
     rejected_node: u64,
-) {
-    assert!(
-        case.edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == mapped_node
-                    && edge.to == receipt_node_id
-                    && edge.relation == "parsed_by"
-                    && edge.status == EvidenceStatus::Observed
+) -> Result<(), Box<dyn Error>> {
+    let edges = case.edges()?;
+    assert!(edges.iter().any(|edge| {
+        edge.from == mapped_node
+            && edge.to == receipt_node_id
+            && edge.relation == "parsed_by"
+            && edge.status == EvidenceStatus::Observed
+    }));
+    assert!(edges.iter().any(|edge| {
+        edge.from == rejected_node
+            && edge.to == receipt_node_id
+            && edge.relation == "record_parse_rejected"
+            && edge.status == EvidenceStatus::ConstraintFailed
+    }));
+    assert!(edges.iter().any(|edge| {
+        edge.from == mapped_node
+            && edge.relation == "candidate_from"
+            && case.nodes().iter().any(|node| {
+                node.id == edge.to
+                    && node.kind == "record_candidate"
+                    && node
+                        .details
+                        .get("receipt_node")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(receipt_node_id)
             })
-    );
-    assert!(
-        case.edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == rejected_node
-                    && edge.to == receipt_node_id
-                    && edge.relation == "record_parse_rejected"
-                    && edge.status == EvidenceStatus::ConstraintFailed
+    }));
+    assert!(!edges.iter().any(|edge| {
+        edge.from == rejected_node
+            && edge.relation == "candidate_from"
+            && case.nodes().iter().any(|node| {
+                node.id == edge.to
+                    && node.kind == "record_candidate"
+                    && node
+                        .details
+                        .get("receipt_node")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(receipt_node_id)
             })
-    );
-    assert!(
-        case.edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == mapped_node
-                    && edge.relation == "candidate_from"
-                    && case.nodes().iter().any(|node| {
-                        node.id == edge.to
-                            && node.kind == "record_candidate"
-                            && node
-                                .details
-                                .get("receipt_node")
-                                .and_then(serde_json::Value::as_u64)
-                                == Some(receipt_node_id)
-                    })
-            })
-    );
-    assert!(
-        !case
-            .edges()
-            .expect("read fixture relationships")
-            .iter()
-            .any(|edge| {
-                edge.from == rejected_node
-                    && edge.relation == "candidate_from"
-                    && case.nodes().iter().any(|node| {
-                        node.id == edge.to
-                            && node.kind == "record_candidate"
-                            && node
-                                .details
-                                .get("receipt_node")
-                                .and_then(serde_json::Value::as_u64)
-                                == Some(receipt_node_id)
-                    })
-            })
-    );
+    }));
+    Ok(())
 }
