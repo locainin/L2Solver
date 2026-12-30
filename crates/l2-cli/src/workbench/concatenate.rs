@@ -2,9 +2,11 @@
 
 use super::{file_signatures, load, selected};
 use crate::arguments::ConcatenateArgs;
-use l2_workbench::evidence::{Case, Edge, EvidenceStatus, MAX_EDGES};
+use l2_workbench::evidence::{
+    Case, Edge, EvidenceStatus, MAX_EDGES, MAX_NODE_DETAILS_BYTES, MAX_TOTAL_DETAILS_BYTES,
+};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{error::Error, io::Write};
 
 const DETAILS_PART_PREVIEW: usize = 16;
@@ -33,23 +35,23 @@ pub(super) fn run(args: &ConcatenateArgs, output: &mut impl Write) -> Result<boo
     let mut case = load(&args.case)?;
     if args.nodes.len()
         > MAX_EDGES
-            .saturating_sub(case.edge_count())
+            .saturating_sub(case.edge_slots())
             .saturating_sub(1)
     {
         return Err("concatenation parts exceed the remaining evidence relationship budget".into());
     }
     let (bytes, parts) = collect(&case, &args.nodes, args.max_output_bytes.get())?;
     let output_sha256 = l2_workbench::sha256(&bytes);
-    let receipt = serde_json::to_vec(&ConcatenationReceipt {
+    let receipt = ConcatenationReceipt {
         schema_version: 1,
         parts: &parts,
         output_length: bytes.len(),
         output_sha256: &output_sha256,
         interpretation: "caller_selected_byte_node_order",
-    })?;
+    };
     let receipt_node = case.add_bytes_node(
         "concatenation_receipt",
-        &receipt,
+        &serde_json::to_vec(&receipt)?,
         Vec::new(),
         json!({
             "part_count":parts.len(),
@@ -58,20 +60,8 @@ pub(super) fn run(args: &ConcatenateArgs, output: &mut impl Write) -> Result<boo
             "representation":"json_blob"
         }),
     )?;
-    let preview = parts.iter().take(DETAILS_PART_PREVIEW).collect::<Vec<_>>();
-    let object = case.add_bytes_node(
-        "concatenated_object",
-        &bytes,
-        Vec::new(),
-        json!({
-            "receipt_node":receipt_node,
-            "part_count":parts.len(),
-            "parts":preview,
-            "omitted_part_previews":parts.len().saturating_sub(preview.len()),
-            "output_length":bytes.len(),
-            "output_sha256":output_sha256
-        }),
-    )?;
+    let details = object_details(&case, receipt_node, &receipt)?;
+    let object = case.add_bytes_node("concatenated_object", &bytes, Vec::new(), details)?;
     case.add_edge(Edge {
         from: receipt_node,
         to: object,
@@ -99,6 +89,37 @@ pub(super) fn run(args: &ConcatenateArgs, output: &mut impl Write) -> Result<boo
     )?;
     case.write_json(output)?;
     Ok(case.collection_complete())
+}
+
+fn object_details(
+    case: &Case,
+    receipt_node: u64,
+    receipt: &ConcatenationReceipt<'_>,
+) -> serde_json::Result<Value> {
+    // Only the inline prefix is optional. The retained receipt covers every occurrence
+    let budget = MAX_NODE_DETAILS_BYTES
+        .min(MAX_TOTAL_DETAILS_BYTES.saturating_sub(case.resource_usage().details_bytes));
+    let parts = receipt.parts;
+    let mut preview = parts.get(..DETAILS_PART_PREVIEW).unwrap_or(parts);
+    loop {
+        // Offset widths and the omitted count both affect the encoded size
+        let details = json!({
+            "receipt_node":receipt_node,
+            "part_count":parts.len(),
+            "parts":preview,
+            "omitted_part_previews":parts.len() - preview.len(),
+            "output_length":receipt.output_length,
+            "output_sha256":receipt.output_sha256
+        });
+        // Leave mandatory metadata admission and its error to the Case
+        let Some((_, shorter)) = preview.split_last() else {
+            return Ok(details);
+        };
+        if serde_json::to_vec(&details)?.len() <= budget {
+            return Ok(details);
+        }
+        preview = shorter;
+    }
 }
 
 fn collect(
