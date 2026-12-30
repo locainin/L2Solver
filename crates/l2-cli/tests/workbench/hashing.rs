@@ -1,4 +1,4 @@
-use super::HashingReader;
+use crate::input::HashingReader;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 

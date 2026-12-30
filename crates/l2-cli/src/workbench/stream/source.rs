@@ -1,7 +1,7 @@
 use super::model::Source;
 use crate::{
-    input,
-    workbench::{capture::HashingReader, label},
+    input::{self, HashingReader},
+    workbench::label,
 };
 use l2_pcap::{CaptureLimits, CaptureSource};
 use sha2::{Digest, Sha256};

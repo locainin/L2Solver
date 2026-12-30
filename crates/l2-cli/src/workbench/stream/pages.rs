@@ -1,5 +1,5 @@
 use super::model::{Manifest, Page};
-use crate::workbench::{bundle_budget::charge_document, capture::HashingReader};
+use crate::{input::HashingReader, workbench::bundle_budget::charge_document};
 use l2_pcap::{CaptureLimits, CaptureSource};
 use l2_workbench::{
     investigation::{BuildInput, Record, RecordWindow, build_window},

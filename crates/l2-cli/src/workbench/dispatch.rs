@@ -13,7 +13,6 @@ use crate::{
 };
 use l2_workbench::evidence::{Case, MAX_CASE_JSON_BYTES};
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -241,43 +240,12 @@ pub(super) fn load_with_limit(path: &Path, maximum: Option<usize>) -> Result<Cas
     let bytes = if path == Path::new("-") {
         match maximum {
             Some(maximum) => read_bounded(input::capture(path)?, maximum)?,
-            None => read_to_end_fallible(input::capture(path)?)?,
+            None => read_to_end_fallible(input::capture(path)?, usize::MAX)?,
         }
     } else {
-        read_regular_exact(input::regular(path)?, maximum, "case file")?
+        input::read_regular_exact(input::regular(path)?, maximum, "case file")?
     };
     Ok(Case::from_json(&bytes)?)
-}
-
-/// Read an entire regular file with fallible pre-reservation and growth detection
-pub(super) fn read_regular_exact(
-    mut file: input::InputFile,
-    maximum: Option<usize>,
-    label: &str,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let initial_length = file.metadata()?.len();
-    let length = usize::try_from(initial_length)
-        .map_err(|_| format!("{label} length does not fit this platform"))?;
-    if let Some(ceiling) = maximum
-        && length > ceiling
-    {
-        return Err(format!(
-            "{label} has {length} bytes; exceeds the input byte ceiling {ceiling}"
-        )
-        .into());
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| format!("could not allocate memory for {label}"))?;
-    let sentinel = u64::try_from(length)?
-        .checked_add(1)
-        .ok_or_else(|| format!("{label} length exceeds the supported range"))?;
-    (&mut file).take(sentinel).read_to_end(&mut bytes)?;
-    if bytes.len() != length || file.metadata()?.len() != initial_length {
-        return Err(format!("{label} length changed while it was being read").into());
-    }
-    Ok(bytes)
 }
 
 /// Deserialize JSON from a bounded reader without allocating past its byte limit
@@ -303,64 +271,6 @@ pub(super) fn try_admit_json_bytes<T: Serialize>(
     }
 }
 
-/// Hash a bounded reader with SHA-256 while checking optional cancellation or deadlines
-pub(super) fn hash_reader(
-    reader: &mut impl Read,
-    maximum: u64,
-    on_limit: impl Fn() -> io::Error,
-    mut check: impl FnMut() -> io::Result<()>,
-) -> io::Result<(u64, String)> {
-    check()?;
-    let mut hasher = Sha256::new();
-    let mut length = 0_u64;
-    let mut buffer = input::io_buffer()?;
-    loop {
-        check()?;
-        let count = reader.read(&mut buffer)?;
-        check()?;
-        if count == 0 {
-            break;
-        }
-        length = length
-            .checked_add(u64::try_from(count).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("source length overflow"))?;
-        if length > maximum {
-            return Err(on_limit());
-        }
-        hasher.update(
-            buffer
-                .get(..count)
-                .ok_or_else(|| io::Error::other("source read exceeded its fixed buffer"))?,
-        );
-    }
-    check()?;
-    Ok((length, l2_core::hex::encode_hex(&hasher.finalize())))
-}
-
-fn read_to_end_fallible(mut reader: impl Read) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut bytes = Vec::new();
-    let mut chunk = input::io_buffer()?;
-    loop {
-        let count = match reader.read(&mut chunk) {
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if count == 0 {
-            break;
-        }
-        let received = chunk
-            .get(..count)
-            .ok_or("input read exceeded its I/O buffer")?;
-        // Reserve before copying so allocation failure becomes a normal command error
-        bytes
-            .try_reserve(count)
-            .map_err(|_| "could not allocate the case file input buffer")?;
-        bytes.extend_from_slice(received);
-    }
-    Ok(bytes)
-}
-
 fn inspect_saved(
     path: &Path,
     format: OutputFormat,
@@ -375,18 +285,19 @@ fn inspect_saved(
     Ok(case.collection_complete())
 }
 
-pub(super) fn read_bounded(
-    mut reader: impl Read,
-    maximum: usize,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(super) fn read_bounded(reader: impl Read, maximum: usize) -> Result<Vec<u8>, Box<dyn Error>> {
     let sentinel = u64::try_from(maximum)?
         .checked_add(1)
         .ok_or("input byte budget exceeds the supported range")?;
+    read_to_end_fallible(reader.take(sentinel), maximum)
+}
+
+// Reserve before copying so allocation failure becomes a regular command error
+fn read_to_end_fallible(mut reader: impl Read, maximum: usize) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut bytes = Vec::new();
     let mut chunk = input::io_buffer()?;
-    let mut limited = (&mut reader).take(sentinel);
     loop {
-        let count = match limited.read(&mut chunk) {
+        let count = match reader.read(&mut chunk) {
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),

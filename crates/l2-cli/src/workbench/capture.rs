@@ -7,7 +7,7 @@ use l2_workbench::{
 use sha2::{Digest, Sha256};
 use std::{
     error::Error,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
 };
 
@@ -34,7 +34,7 @@ pub(super) fn read_capture_prefix(
     let mut retained_bytes = 0;
     let mut frozen = false;
     let collection_summary = {
-        let reader = HashingReader {
+        let reader = input::HashingReader {
             inner: input::capture(path)?,
             hash: &mut hash,
             length: &mut length,
@@ -148,25 +148,4 @@ fn incomplete_diagnostics(result: &investigation::BuildResult) -> Result<(), Box
         "Use workbench index CAPTURE --directory NEW_DIRECTORY to preserve all original packets, or workbench stream CAPTURE --directory NEW_DIRECTORY to analyze every record in bounded windows"
     );
     Ok(())
-}
-
-pub(super) struct HashingReader<'a, R> {
-    pub inner: R,
-    pub hash: &'a mut Sha256,
-    pub length: &'a mut u64,
-}
-impl<R: Read> Read for HashingReader<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        // CaptureSource owns the input budget; this wrapper only records bytes read
-        let count = self.inner.read(buffer)?;
-        let bytes = buffer
-            .get(..count)
-            .ok_or_else(|| io::Error::other("reader returned an invalid byte count"))?;
-        self.hash.update(bytes);
-        *self.length = self
-            .length
-            .checked_add(u64::try_from(count).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("capture source length overflow"))?;
-        Ok(count)
-    }
 }

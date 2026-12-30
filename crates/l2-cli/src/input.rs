@@ -7,6 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "workbench")]
+use sha2::{Digest, Sha256};
+
 pub type CaptureReader = BufReader<Box<dyn Read>>;
 
 /// Add source context to capture-format errors while preserving path-aware I/O errors
@@ -246,4 +249,91 @@ pub fn streaming_capture(
 ) -> Result<l2_pcap::CaptureSource<CaptureReader>, Box<dyn Error>> {
     l2_pcap::CaptureSource::with_limits(capture(path)?, l2_pcap::CaptureLimits::STREAMING)
         .map_err(|error| capture_error(path, error))
+}
+
+/// Read an entire regular file with fallible pre-reservation and growth detection
+#[cfg(feature = "workbench")]
+pub fn read_regular_exact(
+    mut file: InputFile,
+    maximum: Option<usize>,
+    label: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let initial_length = file.metadata()?.len();
+    let length = usize::try_from(initial_length)
+        .map_err(|_| format!("{label} length does not fit this platform"))?;
+    if let Some(ceiling) = maximum
+        && length > ceiling
+    {
+        return Err(format!(
+            "{label} has {length} bytes; exceeds the input byte ceiling {ceiling}"
+        )
+        .into());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| format!("could not allocate memory for {label}"))?;
+    let sentinel = u64::try_from(length)?
+        .checked_add(1)
+        .ok_or_else(|| format!("{label} length exceeds the supported range"))?;
+    (&mut file).take(sentinel).read_to_end(&mut bytes)?;
+    if bytes.len() != length || file.metadata()?.len() != initial_length {
+        return Err(format!("{label} length changed while it was being read").into());
+    }
+    Ok(bytes)
+}
+
+/// Hash a bounded reader with SHA-256 while checking optional cancellation or deadlines
+#[cfg(feature = "workbench")]
+pub fn hash_reader(
+    reader: &mut impl Read,
+    maximum: u64,
+    on_limit: impl Fn() -> io::Error,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<(u64, String)> {
+    check()?;
+    let mut hasher = Sha256::new();
+    let mut length = 0_u64;
+    let mut buffer = io_buffer()?;
+    let mut source = HashingReader {
+        inner: reader,
+        hash: &mut hasher,
+        length: &mut length,
+    };
+    loop {
+        check()?;
+        let count = source.read(&mut buffer)?;
+        check()?;
+        if count == 0 {
+            break;
+        }
+        if *source.length > maximum {
+            return Err(on_limit());
+        }
+    }
+    check()?;
+    Ok((length, l2_core::hex::encode_hex(&hasher.finalize())))
+}
+
+// Record exactly what downstream readers consumed, including partial reads
+#[cfg(feature = "workbench")]
+pub struct HashingReader<'a, R> {
+    pub inner: R,
+    pub hash: &'a mut Sha256,
+    pub length: &'a mut u64,
+}
+#[cfg(feature = "workbench")]
+impl<R: Read> Read for HashingReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        let bytes = buffer
+            .get(..count)
+            .ok_or_else(|| io::Error::other("reader returned an invalid byte count"))?;
+        self.hash.update(bytes);
+        *self.length = self
+            .length
+            .checked_add(u64::try_from(count).map_err(io::Error::other)?)
+            .ok_or_else(|| io::Error::other("source length overflow"))?;
+        Ok(count)
+    }
 }

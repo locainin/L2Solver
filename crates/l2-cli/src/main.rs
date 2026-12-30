@@ -75,6 +75,8 @@ mod survey;
 mod survey_report;
 #[cfg(feature = "live")]
 mod survey_stats;
+#[cfg(feature = "workbench")]
+mod tar;
 mod wifi;
 mod wifi_report;
 #[cfg(feature = "workbench")]

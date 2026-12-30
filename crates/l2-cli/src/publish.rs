@@ -282,6 +282,21 @@ fn same_directory_view(left: &OwnedFd, right: &OwnedFd) -> io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 fn recheck_output_parent(parent: &OwnedFd) -> io::Result<trust_policy::TrustPolicy> {
+    checked_output_parent(parent).map(|(trust, _)| trust)
+}
+
+// SQLite rejects symlinks anywhere in a database path, including descriptor
+// aliases. Supply its caller with the same verified physical path used by the
+// publication boundary while the caller keeps the original directory open
+#[cfg(all(target_os = "linux", feature = "workbench"))]
+pub fn checked_directory_path(parent: &OwnedFd) -> io::Result<std::path::PathBuf> {
+    checked_output_parent(parent).map(|(_, path)| path)
+}
+
+#[cfg(target_os = "linux")]
+fn checked_output_parent(
+    parent: &OwnedFd,
+) -> io::Result<(trust_policy::TrustPolicy, std::path::PathBuf)> {
     let proc_fd = open_proc_fd_directory()?;
     let name = parent.as_raw_fd().to_string();
     verify_proc_fd_entry(&proc_fd, parent, &name)?;
@@ -295,7 +310,7 @@ fn recheck_output_parent(parent: &OwnedFd) -> io::Result<trust_policy::TrustPoli
             "output parent changed while checking its current location",
         ));
     }
-    Ok(trust)
+    Ok((trust, path.to_owned()))
 }
 
 #[cfg(target_os = "linux")]
@@ -487,6 +502,14 @@ fn is_unsupported_sync_error(error: &io::Error) -> bool {
             error.raw_os_error(),
             Some(code) if code == libc::EINVAL || code == libc::EOPNOTSUPP || code == libc::ENOSYS
         )
+}
+
+/// Quote a printable path for a recovery command, escaping control characters for display
+#[cfg(feature = "workbench")]
+pub fn quote_path(path: &Path) -> String {
+    let clean = path.to_str().filter(|s| !s.chars().any(char::is_control));
+    let display = clean.map_or_else(|| escape_retained_path(path), str::to_owned);
+    format!("'{}'", display.replace('\'', "'\\''"))
 }
 
 #[cfg(feature = "workbench")]

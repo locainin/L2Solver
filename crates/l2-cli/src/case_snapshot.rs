@@ -1,5 +1,7 @@
 //! Shared descriptor-based storage for exact cached Case snapshots
 
+pub mod database;
+
 use crate::input;
 #[cfg(target_os = "linux")]
 use l2_workbench::job::MemorySnapshot;

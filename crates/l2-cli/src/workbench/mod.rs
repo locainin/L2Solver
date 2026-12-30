@@ -40,11 +40,11 @@ mod stream;
 mod tshark;
 mod visit;
 
-use crate::input;
+use crate::input::{self, hash_reader, read_regular_exact};
 pub use dispatch::run;
 use dispatch::{
-    hash_reader, label, load, load_with_limit, read_bounded, read_json, read_regular_exact,
-    try_admit_json_bytes, validate_directory_format,
+    label, load, load_with_limit, read_bounded, read_json, try_admit_json_bytes,
+    validate_directory_format,
 };
 #[cfg(test)]
 pub use recovery_executor::record_discovery_tests::build_session_relative_fixture_named;

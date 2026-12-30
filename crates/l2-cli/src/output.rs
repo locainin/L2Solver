@@ -17,6 +17,14 @@ pub struct BoundedWriter<W> {
 
 pub use l2_io::BrokenPipeWriter;
 
+/// Count a report entry without building a temporary copy of its text
+#[cfg(feature = "workbench")]
+pub fn display_bytes(value: &impl std::fmt::Display) -> io::Result<usize> {
+    let mut writer = BoundedWriter::named(io::sink(), usize::MAX, "report entry");
+    write!(writer, "{value}")?;
+    Ok(writer.written())
+}
+
 impl<W> BoundedWriter<W> {
     #[must_use]
     pub(crate) const fn written(&self) -> usize {
