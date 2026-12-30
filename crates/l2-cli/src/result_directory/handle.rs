@@ -36,6 +36,8 @@ pub struct ResultIdentity {
 pub struct ReusedResult {
     /// Whether the stored run completed every requested component
     pub complete: bool,
+    /// Recovery work blocked on memory remains eligible for workspace retry
+    pub(crate) memory_limited: bool,
     /// Number of declared artifacts whose receipts were verified
     pub artifact_count: usize,
 }
@@ -104,6 +106,17 @@ impl ResultDirectory {
         job: &l2_workbench::job::Job,
         writer: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
     ) -> Result<(T, Option<std::path::PathBuf>), Box<dyn Error>> {
-        publish::publish(self, identity, job, writer)
+        self.publish_with_receipt(identity, job, writer, |_, _| Ok(()))
+    }
+
+    // Run the job's durability hook after sealing the manifest but before installation
+    pub(crate) fn publish_with_receipt<T>(
+        self,
+        identity: &ResultIdentity,
+        job: &l2_workbench::job::Job,
+        writer: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
+        sealed: impl FnOnce(&Path, &T) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(T, Option<std::path::PathBuf>), Box<dyn Error>> {
+        publish::publish(self, identity, job, writer, sealed)
     }
 }

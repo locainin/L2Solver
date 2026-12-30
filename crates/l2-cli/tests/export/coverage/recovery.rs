@@ -300,3 +300,109 @@ fn coverage_merge_overflow_keeps_existing_aggregate_unchanged() -> Result<(), Bo
     assert_eq!(serde_json::to_value(first)?, before);
     Ok(())
 }
+
+#[test]
+fn unresolved_application_counts_cases_independently_of_search() -> Result<(), Box<dyn Error>> {
+    let mut summary = recovery_run_summary(
+        ALL_DISCOVERY_STATUS_COMPLETE,
+        1,
+        0,
+        0,
+        &flow_resource_totals(),
+    )?;
+    for (node, complete) in [
+        (1, Some(false)),
+        (2, Some(false)),
+        (3, Some(true)),
+        (4, None),
+    ] {
+        let entry = serde_json::json!({"RelationalTransformAnalysis":{
+            "source_id":"fixture","sessions_available":2,"omitted_sessions":0,"omitted_samples":0,
+            "omitted_rules":0,"candidate_limit_remaining":0,"locator_candidate_limit_remaining":0,
+            "work_bytes_remaining":0,"input_coverage_complete":true,
+            "search_exhaustive_within_plan":true,"report_details_complete":true,
+            "report_node_id":node,"application_coverage_complete":complete,
+            "reason":"application_pending_evidence"
+        }});
+        summary
+            .test_omissions_mut()
+            .push(serde_json::from_value(entry)?);
+    }
+    let mut flow = RecoveryCoverage::default();
+    flow.record(&summary, RecoveryCaseKind::Flow)?;
+    let mut total = RecoveryCoverage::default();
+    total.record(&summary, RecoveryCaseKind::Cohort)?;
+    total.merge(&flow)?;
+    let serialized = serde_json::to_value(total)?;
+    assert_json_u64(&serialized, "flow_cases_with_incomplete_application", 1);
+    assert_json_u64(&serialized, "cohort_cases_with_incomplete_application", 1);
+    assert_eq!(total.flow_cases_with_non_exhaustive_search, 0);
+    assert_eq!(total.cohort_cases_with_non_exhaustive_search, 0);
+    assert!(!total.is_complete());
+    Ok(())
+}
+
+#[test]
+fn omitted_cases_cannot_create_unspent_budget() -> Result<(), Box<dyn Error>> {
+    let mut case = l2_workbench::evidence::Case::new();
+    let summary = crate::workbench::recover_case(&mut case)?;
+    let mut coverage = RecoveryCoverage::default();
+    for kind in [RecoveryCaseKind::Flow, RecoveryCaseKind::Cohort] {
+        coverage.record(&summary, kind)?;
+    }
+    assert!(coverage.matches_total(2));
+
+    // An omitted sidecar can hide individual ceilings but cannot change the
+    // total when the declared minimum and maximum are equal
+    let mut bad = coverage;
+    bad.resources.work_bytes_remaining_total += 1;
+    assert!(!bad.matches_total(2));
+    let mut bad = coverage;
+    bad.resources.lineage_work_charged_total = u64::MAX;
+    assert!(!bad.matches_total(2));
+
+    // Both extrema must have occurred. With two Cases they fix the exact sum
+    let mut bad = coverage;
+    bad.resources.depth_limit_per_case.maximum = None;
+    assert!(!bad.matches_total(2));
+    let mut bad = coverage;
+    let maximum = bad
+        .resources
+        .work_bytes_per_case
+        .maximum
+        .as_mut()
+        .ok_or("missing ceiling")?;
+    *maximum += 1;
+    assert!(!bad.matches_total(2));
+    bad.resources.work_bytes_remaining_total += 1;
+    assert!(bad.matches_total(2));
+    Ok(())
+}
+
+#[test]
+fn omitted_cases_must_explain_new_extrema() -> Result<(), Box<dyn Error>> {
+    let mut case = l2_workbench::evidence::Case::new();
+    let summary = crate::workbench::recover_case(&mut case)?;
+    let mut retained = RecoveryCoverage::default();
+    for _ in 0..2 {
+        retained.record(&summary, RecoveryCaseKind::Flow)?;
+    }
+    let mut total = retained;
+    total.record(&summary, RecoveryCaseKind::Cohort)?;
+    let maximum = total
+        .resources
+        .work_bytes_per_case
+        .maximum
+        .as_mut()
+        .ok_or("missing ceiling")?;
+    *maximum += 2;
+    total.resources.work_bytes_remaining_total += 2;
+    assert!(total.accounts_for_omitted(&retained));
+
+    // The global total is possible for three unknown Cases. The only omitted
+    // Case cannot add three when the maximum increased by two
+    total.resources.work_bytes_remaining_total += 1;
+    assert!(total.matches_total(3));
+    assert!(!total.accounts_for_omitted(&retained));
+    Ok(())
+}

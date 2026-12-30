@@ -61,6 +61,27 @@ impl RecoveryCache {
         }
     }
 
+    // A workspace owns its generation store. It never opens or prunes a user's shared cache
+    pub(crate) fn open_for_export(
+        identity: &ResultIdentity,
+        options: &crate::arguments::ExportOptions,
+        job: &Job,
+        memory: &MemoryBudget,
+    ) -> Result<Self, Box<dyn Error>> {
+        let Some(root) = &options.workspace else {
+            return Self::open(
+                identity,
+                &options.recovery,
+                CacheStage::CaptureIndex,
+                job,
+                Some(memory),
+            );
+        };
+        job.check_cancelled()?;
+        let store = Cache::open_job(root, memory.clone())?;
+        Self::from_cache(store, identity, &options.recovery, job)
+    }
+
     fn from_cache(
         cache: Cache,
         identity: &ResultIdentity,

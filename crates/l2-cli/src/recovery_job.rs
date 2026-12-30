@@ -82,33 +82,75 @@ pub fn run(
         "cancellation registration",
     );
     if operation_cancelled && !cleanup_failed {
-        if options.progress == ProgressMode::Json {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{}",
-                serde_json::json!({
-                    "type": "interrupted", "exit_status": 130,
-                    "message": "Committed cache work remains available"
-                })
-            );
-        } else {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Interrupted (exit status 130); committed cache work remains available"
-            );
-        }
         return Ok(RunOutcome::Interrupted);
     }
     let complete = result?;
     if !options.quiet && options.progress != ProgressMode::Json {
         // A failed diagnostic write cannot change the operation's result
-        let _ = write_cache_fallback_summary(&mut io::stderr().lock(), &job.snapshot()?, options);
+        let _ = write_cache_fallback_summary(
+            &mut io::stderr().lock(),
+            &job.progress_snapshot()?,
+            options,
+        );
     }
     Ok(if complete {
         RunOutcome::Completed
     } else {
         RunOutcome::Incomplete
     })
+}
+
+// Report after the operation has finished while the caller still holds the workspace lock
+pub fn write_interruption(
+    output: &mut impl Write,
+    options: &RecoveryOptions,
+    cache_eligible: bool,
+    workspace: Option<&crate::export::Workspace>,
+) -> io::Result<()> {
+    let ready = workspace.and_then(crate::export::Workspace::resume_path);
+    let (storage, message) = match ready {
+        Some(path) => {
+            // Do not emit shell commands containing terminal controls
+            let message = path
+                .to_str()
+                .filter(|s| !s.chars().any(char::is_control))
+                .map_or_else(
+                    || {
+                        format!(
+                            "Use l2solver extract --resume with the original workspace {}",
+                            crate::publish::escape_retained_path(path)
+                        )
+                    },
+                    |_| {
+                        format!(
+                            "Resume with l2solver extract --resume {}",
+                            crate::publish::quote_path(path)
+                        )
+                    },
+                );
+            ("workspace", message)
+        }
+        // Cache use is optional and cancellation can precede the first commit
+        None if workspace.is_none() && cache_eligible && !options.no_cache => (
+            "shared_cache",
+            "Rerun the command. Eligible work may be reused from the shared cache.".to_owned(),
+        ),
+        None => (
+            "disposable",
+            "No resumable checkpoint is available. Rerun the command with the original input."
+                .to_owned(),
+        ),
+    };
+    if options.progress == ProgressMode::Json {
+        let line = serde_json::json!({
+            "type": "interrupted", "exit_status": 130, "message": message,
+            "storage": storage, "resumable": ready.is_some(),
+            "workspace": ready.and_then(std::path::Path::to_str)
+        });
+        writeln!(output, "{line}")
+    } else {
+        writeln!(output, "Interrupted (exit status 130). {message}")
+    }
 }
 
 pub fn is_cancellation(error: &(dyn Error + 'static)) -> bool {
@@ -132,7 +174,7 @@ pub fn is_cancellation(error: &(dyn Error + 'static)) -> bool {
     .unwrap_or(false)
 }
 
-fn retain_cleanup_error<T>(
+pub fn retain_cleanup_error<T>(
     result: Result<T, Box<dyn Error>>,
     cleanup: Result<(), Box<dyn Error>>,
     stage: &'static str,

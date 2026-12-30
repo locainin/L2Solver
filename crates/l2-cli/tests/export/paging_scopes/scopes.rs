@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::fs;
 
 #[test]
-fn multi_flow_limitations_dedup_and_cohort_origin_dedup() -> TestResult {
+fn multi_flow_limitations_keep_individual_observations() -> TestResult {
     // Shared case limitations deduplicated across flows and cohorts
     let run = Run::tshark(
         "shared.pcap",
@@ -19,8 +19,23 @@ fn multi_flow_limitations_dedup_and_cohort_origin_dedup() -> TestResult {
     )?;
     run.assert_code(0);
     let lim = run.limitations()?;
-    assert_eq!(lim.matches("Capture order and header addresses do not establish ownership, delivery, causality, or malicious intent").count(), 1);
-    assert!(lim.contains("Case limitation applies to 2 flow Cases and 1 cohort Cases"));
+    let reason = "Capture order and header addresses do not establish ownership, delivery, causality, or malicious intent";
+    assert_eq!(lim.matches(reason).count(), 1);
+    assert!(
+        lim.lines()
+            .nth(1)
+            .is_some_and(|line| line.starts_with("Recovery omission entries:"))
+    );
+    // Grouping affects the human report only. Every Case keeps its own observation
+    let (_, _, evidence) = super::super::artifacts::decode_evidence_sidecar(&run.dest)?;
+    assert_eq!(
+        std::str::from_utf8(&evidence)?
+            .lines()
+            .filter(|line| line.contains(reason))
+            .count(),
+        3
+    );
+    assert!(lim.contains("Case ordinals: 1-3 (2 flow, 1 cohort)"));
     assert_manifest_u64s(
         &run.manifest()?,
         &[
@@ -33,7 +48,11 @@ fn multi_flow_limitations_dedup_and_cohort_origin_dedup() -> TestResult {
     )?;
     assert!(run.summary()?.contains("Cohort reconstruction omissions: 0 TCP records, 0 fragments, 0 ranges, 0 TCP byte positions affected by omitted observations, span limits, or rejected ranges, 0 TCP observations, 0 fragment byte positions affected by omitted observations, span limits, or rejected ranges, 0 fragment observations, 0 state observations, 0 unmeasured ranges (in 0 of 1 Case)"));
 
-    // Duplicate flows merge provenance
+    Ok(())
+}
+
+#[test]
+fn duplicate_flows_merge_provenance() -> TestResult {
     let dup = Run::tshark(
         "dup.pcap",
         &capture_with_http_flows(&[(40_000, BODY), (40_001, BODY)])?,
@@ -75,7 +94,11 @@ fn multi_flow_limitations_dedup_and_cohort_origin_dedup() -> TestResult {
     );
     assert!(f0.is_some() && f1.is_some() && f0 != f1);
 
-    // Cohort origin dedup suppresses duplicate native HTTP origin
+    Ok(())
+}
+
+#[test]
+fn cohort_suppresses_duplicate_native_http_origin() -> TestResult {
     let coh = Run::tshark("cohort.pcap", &capture_with_http_and_peer(BODY)?, "", &[])?;
     coh.assert_code(0);
     assert_eq!(coh.artifacts()?.len(), 1);
@@ -267,7 +290,7 @@ fn packet_block_drop_count_makes_export_partial() -> TestResult {
         &d.limitations()?,
         &[
             "Obsolete Packet Blocks report 7 packets dropped between captured packets",
-            &format!("Case limitation applies to 1 flow Cases and 0 cohort Cases: {quality}"),
+            &format!("- Flow 1: {quality}"),
             &format!(
                 "- Flow 1: Source {src_id} reports 7 packets dropped between packets in obsolete Packet Blocks; analysis is scoped to the packets present"
             ),

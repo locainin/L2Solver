@@ -50,6 +50,162 @@ fn spilling_releases_the_case_charge_and_restores_exact_evidence_and_coverage() 
     Ok(())
 }
 
+fn oversized_result(
+    memory: &MemoryBudget,
+) -> Result<(BuildResult, l2_workbench::evidence::Edge), Box<dyn Error>> {
+    use l2_workbench::evidence::{Edge, EvidenceStatus, MAX_EDGES};
+
+    let mut result = retained_result(memory)?;
+    result.case.enable_paged_relationships();
+    let witness = result
+        .case
+        .add_node("witness", None, Vec::new(), json!({}))?;
+    let edge = Edge {
+        from: witness,
+        to: 1,
+        relation: "supports".to_owned(),
+        status: EvidenceStatus::Observed,
+        reason: "repeated observation".to_owned(),
+    };
+    // Equal endpoints consume distinct slots in the legacy representation
+    for _ in 0..=MAX_EDGES {
+        result.case.add_edge(edge.clone())?;
+    }
+    Ok((result, edge))
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn enabling_paged_relationships_keeps_small_handoffs_compact() -> TestResult {
+    use l2_workbench::evidence::MAX_PAGED_EDGES;
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let directory = tempfile::tempdir()?;
+    let memory = MemoryBudget::new(16 << 20);
+    let mut result = retained_result(&memory)?;
+    result.case.enable_paged_relationships();
+    let expected = result.case.to_json()?;
+    let limits = CaseSnapshotLimits::new(4 << 20, 4 << 20);
+    let buffered = BufferedResult::spill(result, directory.path(), limits, Some(&memory), None)?;
+    assert!(matches!(buffered, BufferedResult::Snapshot { .. }));
+    let restored = buffered.restore(&pool, Some(&memory), None)?;
+    assert_eq!(restored.case.relationship_limit(), MAX_PAGED_EDGES);
+    assert_eq!(restored.case.to_json()?, expected);
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn workspace_spill_restores_details_beyond_the_stream_limit() -> TestResult {
+    use l2_workbench::evidence::{MAX_NODE_DETAILS_BYTES, MAX_TOTAL_DETAILS_BYTES};
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let directory = tempfile::tempdir()?;
+    let memory = MemoryBudget::new(64 << 20);
+    let mut result = retained_result(&memory)?;
+    result.case.enable_paged_relationships();
+    let details = json!("d".repeat(MAX_NODE_DETAILS_BYTES - 2));
+    for _ in 0..MAX_TOTAL_DETAILS_BYTES / MAX_NODE_DETAILS_BYTES {
+        result
+            .case
+            .add_node("sample", None, vec![], details.clone())?;
+    }
+    let usage = result.case.resource_usage();
+    assert!(usage.details_bytes > MAX_TOTAL_DETAILS_BYTES);
+    let prefix = result.case.checkpoint_prefix()?;
+    let limits = oversized_limits(&result.case)?;
+    let buffered = BufferedResult::spill(result, directory.path(), limits, Some(&memory), None)?;
+    assert!(matches!(buffered, BufferedResult::Workspace { .. }));
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    let restored = buffered.restore(&pool, Some(&memory), None)?;
+    assert!(!restored.complete);
+    assert!(prefix.matches(&restored.case)?);
+    assert_eq!(restored.case.resource_usage(), usage);
+    drop(restored);
+    assert_eq!(directory.path().read_dir()?.count(), 0);
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn workspace_spill_restores_more_than_legacy_relationship_slots() -> TestResult {
+    use l2_workbench::evidence::{Edge, MAX_EDGES, MAX_PAGED_EDGES};
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let directory = tempfile::tempdir()?;
+    let memory = MemoryBudget::new(32 << 20);
+    let (result, edge) = oversized_result(&memory)?;
+    let limits = oversized_limits(&result.case)?;
+    let buffered = BufferedResult::spill(result, directory.path(), limits, Some(&memory), None)?;
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    assert_eq!(directory.path().read_dir()?.count(), 0);
+    let restored = buffered.restore(&pool, Some(&memory), None)?;
+    assert!(!restored.complete);
+    assert_eq!(restored.case.relationship_limit(), MAX_PAGED_EDGES);
+    assert_eq!(restored.case.edge_count(), MAX_EDGES + 1);
+    let tail = restored
+        .case
+        .edge_pages(MAX_EDGES, None)
+        .next()
+        .ok_or("missing tail")??;
+    assert_eq!(tail.first().map(Edge::from), Some(edge));
+    // The live Case pins its verified relationship pages until publication
+    assert_eq!(directory.path().read_dir()?.count(), 1);
+    drop(tail);
+    drop(restored);
+    assert_eq!(directory.path().read_dir()?.count(), 0);
+    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+fn oversized_limits(case: &Case) -> Result<CaseSnapshotLimits, Box<dyn Error>> {
+    use super::super::{RecoveryContext, handoff_limits};
+    use crate::arguments::RecoveryOptions;
+    use l2_workbench::job::cache::Cache;
+
+    // A tiny optional cache must never block a disposable handoff
+    let options = RecoveryOptions {
+        memory_limit: 128 << 20,
+        cache_max_bytes: 1,
+        no_cache: true,
+        ..RecoveryOptions::default()
+    };
+    let mut context = RecoveryContext {
+        cache: None,
+        job: None,
+        memory: None,
+        options: &options,
+    };
+    let limits = handoff_limits(case, &context, 32 << 20);
+    assert_eq!(limits.maximum_storage_bytes(), 128 << 20);
+    assert_eq!(limits.maximum_decoded_bytes(), 32 << 20);
+    let directory = tempfile::tempdir()?;
+    let shared = Cache::open_at(
+        directory.path().join("shared"),
+        directory.path().join("state"),
+        1 << 20,
+    )?;
+    let enabled = RecoveryOptions {
+        no_cache: false,
+        ..options
+    };
+    context.options = &enabled;
+    context.cache = Some(&shared);
+    assert_eq!(
+        handoff_limits(case, &context, 256 << 20).maximum_storage_bytes(),
+        256 << 20
+    );
+    let job = Cache::open_job(&directory.path().join("job"), MemoryBudget::new(64 << 20))?;
+    context.cache = Some(&job);
+    assert_eq!(
+        handoff_limits(case, &context, 256 << 20).maximum_storage_bytes(),
+        1
+    );
+    Ok(limits)
+}
+
 #[test]
 fn snapshot_write_limit_failure_releases_the_original_case() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -87,21 +243,30 @@ fn snapshot_restore_admission_failure_is_typed_and_drops_private_files() -> Test
 fn damaged_handoff_snapshot_is_rejected_before_collection() -> TestResult {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     let directory = tempfile::tempdir()?;
-    let memory = MemoryBudget::new(16 * 1024 * 1024);
-    let limits = CaseSnapshotLimits::new(4 * 1024 * 1024, 4 * 1024 * 1024);
-    let mut buffered = BufferedResult::spill(
-        retained_result(&memory)?,
-        directory.path(),
-        limits,
-        Some(&memory),
-        None,
-    )?;
-    let BufferedResult::Snapshot { graph, .. } = &mut buffered else {
-        return Err("result was not spilled".into());
-    };
-    graph.set_len(0)?;
-    assert!(buffered.restore(&pool, Some(&memory), None).is_err());
-    assert_eq!(memory.snapshot()?.used_bytes, 0);
+    let memory = MemoryBudget::new(32 << 20);
+    let limits = CaseSnapshotLimits::new(128 << 20, 32 << 20);
+    for workspace in [
+        false,
+        #[cfg(target_pointer_width = "64")]
+        true,
+    ] {
+        let result = if workspace {
+            oversized_result(&memory)?.0
+        } else {
+            retained_result(&memory)?
+        };
+        let mut buffered =
+            BufferedResult::spill(result, directory.path(), limits, Some(&memory), None)?;
+        let ((BufferedResult::Snapshot { graph, .. }, false)
+        | (BufferedResult::Workspace { graph, .. }, true)) = (&mut buffered, workspace)
+        else {
+            return Err("unexpected spill format".into());
+        };
+        graph.set_len(0)?;
+        assert!(buffered.restore(&pool, Some(&memory), None).is_err());
+        assert_eq!(memory.snapshot()?.used_bytes, 0);
+        assert_eq!(directory.path().read_dir()?.count(), 0);
+    }
     Ok(())
 }
 

@@ -50,8 +50,14 @@ const CACHE_INVALID_FALLBACK_MESSAGE: &str =
 const CACHE_QUOTA_FALLBACK_MESSAGE: &str =
     "Cache quota reached; continuing with the available capture index";
 
-// Rebuild cached application checks that skipped large, fully retained TCP runs
-pub const NATIVE_CASE_VERSION: u32 = 7;
+// Earlier native Cases capped complete chunked messages at the header budget
+const LEGACY_NATIVE_CASE_VERSION: u32 = 10;
+// Extraction must never reuse results truncated by the older aggregate graph limits
+pub const NATIVE_CASE_VERSION: u32 = if cfg!(target_pointer_width = "64") {
+    11
+} else {
+    LEGACY_NATIVE_CASE_VERSION
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 

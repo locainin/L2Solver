@@ -29,6 +29,7 @@ use std::{
     name = "l2solver",
     version,
     about = ABOUT,
+    defer = help::grouped,
     long_about = None,
     after_help = root_help(),
     arg_required_else_help = true
@@ -64,6 +65,9 @@ impl AssessmentCommand {
 
 #[derive(Debug, Subcommand)]
 enum TopCommand {
+    #[cfg(feature = "workbench")]
+    #[command(flatten)]
+    Investigation(super::InvestigationCommand),
     #[command(flatten)]
     Operations(super::Operations),
     /// Run a bounded active network operation
@@ -95,10 +99,16 @@ enum TopCommand {
         arg_required_else_help = true,
         alias = "export",
         display_order = 0,
-        long_about = "Recover complete native HTTP bodies and FTP transfer candidates. Recursively validated archive members are published with their parent archives. TShark on PATH adds objects with safe generated names. TShark objects do not include packet provenance; native provenance is retained in the export reports.",
+        long_about = "Recover complete native HTTP bodies, FTP transfer candidates and files. For nested captures use investigate. Recursively validated archive members are published with their parent archives. TShark on PATH adds objects with safe generated names. TShark objects do not include packet provenance; native provenance is retained in the export reports.",
         after_help = EXTRACT_HELP
     )]
     Extract(ExportOptions),
+    #[cfg(feature = "workbench")]
+    /// Verify an extraction directory, its artifacts and published Case evidence offline
+    #[command(
+        after_help = "Checks internal consistency. Use --manifest-sha256 with an independently recorded digest to detect changes to the manifest itself. Exit 3 indicates a partial extraction or incomplete output hashes. Invalid packages exit 1."
+    )]
+    VerifyExtract(super::VerifyExtractOptions),
     #[cfg(feature = "workbench")]
     /// Refine an ordinary file or export directory without requiring a capture
     #[command(
@@ -132,6 +142,7 @@ enum TopCommand {
     },
     #[cfg(feature = "workbench")]
     /// Reconstruct traffic, recover artifacts, and test explicit byte hypotheses
+    #[command(defer = help::grouped)]
     Workbench {
         #[command(subcommand)]
         command: crate::arguments::WorkbenchCommand,
@@ -367,6 +378,18 @@ where
     {
         return AssessmentCommand::try_parse_from(arguments)?.finish();
     }
+    // Preserve export as an extract alias unless a digest is explicitly selected
+    #[cfg(feature = "workbench")]
+    if arguments.get(1).is_some_and(|v| v == "export")
+        && arguments
+            .iter()
+            .skip(2)
+            .take_while(|v| *v != "--")
+            .any(|v| v == "--artifact" || v.to_string_lossy().starts_with("--artifact="))
+        && let Some(command) = arguments.get_mut(1)
+    {
+        *command = "export-artifact".into();
+    }
     normalize_legacy_wifi(&mut arguments);
     Cli::try_parse_from(arguments)?.command.finish()
 }
@@ -405,7 +428,11 @@ impl TopCommand {
             #[cfg(all(target_os = "linux", feature = "daemon"))]
             Self::Daemon(options) => Ok(Command::Daemon(options)),
             #[cfg(feature = "workbench")]
+            Self::Investigation(command) => Ok(Command::Investigation(command)),
+            #[cfg(feature = "workbench")]
             Self::Extract(options) => Ok(Command::Export(options)),
+            #[cfg(feature = "workbench")]
+            Self::VerifyExtract(options) => Ok(Command::VerifyExtract(options)),
             #[cfg(feature = "workbench")]
             Self::Refine(arguments) => {
                 let mut recovery = arguments.recovery;

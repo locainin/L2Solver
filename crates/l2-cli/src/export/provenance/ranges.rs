@@ -1,7 +1,7 @@
 //! Resolve exact capture source ranges for validated artifact bytes
 
 use super::super::collection::CaseArtifactIndex;
-use crate::workbench;
+
 use l2_workbench::{
     evidence::{
         Blob, ByteMapping, Node, SourceRange, clip_byte_mappings, clip_byte_mappings_with_memory,
@@ -31,14 +31,15 @@ pub(in crate::export) struct ArtifactSelection {
 }
 
 pub(in crate::export) fn selected_artifact_source_ranges(
-    selected_origin: &workbench::artifact_export::ArtifactProvenance,
+    (selected_id, validation_node): (u64, Option<u64>),
     index: &CaseArtifactIndex<'_>,
     budget: Option<&MemoryBudget>,
 ) -> Result<SelectedSourceRanges, Box<dyn Error>> {
     let mut memory = budget
         .map(|budget| budget.try_reserve(MemoryClass::Publication, 0))
         .transpose()?;
-    let ranges = selected_source_ranges(selected_origin, index, budget, &mut memory)?;
+    let ranges =
+        selected_source_ranges((selected_id, validation_node), index, budget, &mut memory)?;
     Ok(SelectedSourceRanges {
         ranges,
         _memory: memory,
@@ -46,17 +47,17 @@ pub(in crate::export) fn selected_artifact_source_ranges(
 }
 
 fn selected_source_ranges(
-    selected_origin: &workbench::artifact_export::ArtifactProvenance,
+    (selected_id, validation_node): (u64, Option<u64>),
     index: &CaseArtifactIndex<'_>,
     budget: Option<&MemoryBudget>,
     memory: &mut Option<MemoryLease>,
 ) -> Result<Vec<SourceRange>, Box<dyn Error>> {
-    let Some(input) = validated_artifact_input(selected_origin, index)? else {
+    let Some(input) = validated_artifact_input(validation_node, index)? else {
         return Ok(Vec::new());
     };
     let selected_node = index
         .case
-        .node(selected_origin.id)
+        .node(selected_id)
         .ok_or("selected artifact source node is missing")?;
     let Some(selected_blob_id) = selected_node.blob.as_deref() else {
         return Ok(Vec::new());
@@ -115,10 +116,10 @@ fn project_ranges(
 }
 
 fn validated_artifact_input<'a>(
-    selected_origin: &workbench::artifact_export::ArtifactProvenance,
+    validation_node: Option<u64>,
     index: &'a CaseArtifactIndex<'a>,
 ) -> Result<Option<ArtifactInput<'a>>, Box<dyn Error>> {
-    let Some(validation_node_id) = selected_origin.validation_evidence_node() else {
+    let Some(validation_node_id) = validation_node else {
         return Ok(None);
     };
     let validation_node = index

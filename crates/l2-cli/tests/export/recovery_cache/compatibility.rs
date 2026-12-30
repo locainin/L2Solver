@@ -1,6 +1,7 @@
+use super::support::recover_flow;
 use super::{
-    CacheReadPolicy, Counter, Job, RecoveryCaseKind, RecoveryContext, RecoveryOptions,
-    case_and_scope, open_cache, previous_recovery_key, recover, recovery_key,
+    CacheReadPolicy, Counter, Job, RecoveryCaseKind, RecoveryOptions, case_and_scope, open_cache,
+    previous_recovery_key, recovery_key,
 };
 use crate::workbench::{RecoveryResume, recover_case_with_job};
 use l2_workbench::{
@@ -62,32 +63,12 @@ fn version_30_active_recovery_checkpoint_is_not_resumed_by_the_current_algorithm
 
     let mut expected = initial.try_clone()?;
     let expected_job = Job::new("uncached recovery");
-    recover(
-        &mut expected,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: None,
-            job: Some(&expected_job),
-            options: &options,
-        },
-    )?;
+    recover_flow(&mut expected, &scope, &options, None, Some(&expected_job))?;
     assert_eq!(control.to_json()?, expected.to_json()?);
 
     let mut current = initial;
     let job = Job::new("current recovery after old active checkpoint");
-    recover(
-        &mut current,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: Some(&job),
-            options: &options,
-        },
-    )?;
+    recover_flow(&mut current, &scope, &options, Some(&cache), Some(&job))?;
     let counters = job.snapshot()?.counters;
     assert_eq!(counters.get(&Counter::CacheHits), Some(&0));
     assert_eq!(counters.get(&Counter::CacheMisses), Some(&1));
@@ -160,31 +141,17 @@ fn assert_older_recovery_is_not_replayed(version: u32) -> Result<(), Box<dyn Err
         &identity,
         &[],
     )?;
-    let result = recover(
-        &mut old_case,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: None,
-            job: None,
-            options: &options,
-        },
-    )?;
+    let result = recover_flow(&mut old_case, &scope, &options, None, None)?;
     super::super::store_result(cache.lease(&old_key)?, &old_case, &result, &options, None)?;
 
     let job = Job::new("changed recovery algorithm");
     let (mut current_case, _) = case_and_scope(b"4142", 19)?;
-    recover(
+    recover_flow(
         &mut current_case,
-        RecoveryCaseKind::Flow,
         &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: Some(&job),
-            options: &options,
-        },
+        &options,
+        Some(&cache),
+        Some(&job),
     )?;
     let counters = job.snapshot()?.counters;
     assert_eq!(counters.get(&Counter::CacheHits).copied().unwrap_or(0), 0);

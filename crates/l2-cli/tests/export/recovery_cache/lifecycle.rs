@@ -82,7 +82,7 @@ fn an_unfinished_stage_is_not_replayed_as_a_terminal_partial_result() -> Result<
     fs::write(lease.directory().join("case.json"), case.to_json()?)?;
     drop(lease.commit(
         StageStatus::Partial,
-        json!({"coverage":result.coverage,"omissions":result.omissions}),
+        json!({"coverage":result.coverage,"omissions":result.omissions, "task_dispositions":result.task_dispositions}),
     )?);
 
     let (mut fresh, _) = case_and_scope(b"4142", 119)?;

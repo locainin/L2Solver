@@ -22,6 +22,12 @@ use std::{
 
 pub fn run(command: &WorkbenchCommand, output: &mut impl Write) -> Result<bool, Box<dyn Error>> {
     match command {
+        WorkbenchCommand::RecoverCollections(args) => crate::investigation::collect(args, output),
+        WorkbenchCommand::SearchCollections {
+            directory,
+            query,
+            unresolved,
+        } => crate::investigation::search(directory, query.as_deref(), *unresolved, output),
         WorkbenchCommand::Review(args) => review::run(args, output),
         WorkbenchCommand::Correlate(args) => correlation::run(args, output),
         WorkbenchCommand::CarrierResults(args) => carrier_results::run(args, output),

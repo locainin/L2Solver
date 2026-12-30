@@ -1,7 +1,8 @@
 use super::{
-    CarrierResultsArgs, CodeLinksArgs, ConcatenateArgs, CorrelationArgs, DecodeArgs, ExpandArgs,
-    IndexedCommand, JournalArgs, MaterializeFramesArgs, OutputFormat, PatternReportLimits,
-    ProtocolAnalysisArgs, ReconstructionArgs, RecordsArgs, ReviewArgs, TsharkOptions, value,
+    CarrierResultsArgs, CodeLinksArgs, CollectionArgs, ConcatenateArgs, CorrelationArgs,
+    DecodeArgs, ExpandArgs, IndexedCommand, JournalArgs, MaterializeFramesArgs, OutputFormat,
+    PatternReportLimits, ProtocolAnalysisArgs, ReconstructionArgs, RecordsArgs, ReviewArgs,
+    TsharkOptions, value,
 };
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,21 @@ use std::path::{Path, PathBuf};
 /// Offline operations retain evidence and publish new results without replacing inputs
 #[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
 pub enum WorkbenchCommand {
+    /// Recover ZIPs across HTTP ranges, mail, transfers and SQLite snapshots
+    ///
+    /// Identifies bounded ZIP downloads by content and hints. Check the report for
+    /// skipped HTTP bodies and blocked branches. Use extract for general carving
+    /// and native bodies. Exit 3 means partial coverage, even after successful replay.
+    RecoverCollections(CollectionArgs),
+    /// Search collection receipts, names and member content across an investigation
+    SearchCollections {
+        directory: PathBuf,
+        /// Optional literal text to match
+        query: Option<String>,
+        /// Show only unresolved evidence and coverage limitations
+        #[arg(long)]
+        unresolved: bool,
+    },
     /// Review hypotheses, tool evidence, carrier results and identity mappings together
     Review(ReviewArgs),
     /// Inspect identity and clock mappings against retained source events
@@ -314,7 +330,11 @@ impl WorkbenchCommand {
             Self::Correlate(options) => options.output.as_deref(),
             Self::Review(options) => options.output.as_deref(),
             Self::CarrierResults(options) => options.output(),
-            Self::Stream { .. } | Self::Index { .. } | Self::ExtractAll { .. } => None,
+            Self::RecoverCollections(_)
+            | Self::SearchCollections { .. }
+            | Self::Stream { .. }
+            | Self::Index { .. }
+            | Self::ExtractAll { .. } => None,
             Self::CodeLinks { output, .. }
             | Self::CarrierPlan { output, .. }
             | Self::CarrierDiscover { output, .. }

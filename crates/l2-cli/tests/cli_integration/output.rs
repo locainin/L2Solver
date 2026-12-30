@@ -303,3 +303,15 @@ fn staged_assessment_checks_flush_and_short_writes() -> Result<(), Box<dyn Error
     assert_eq!(error.to_string(), "flush failed");
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "workbench")]
+fn report_sizes_count_encoded_bytes_across_format_fields() -> io::Result<()> {
+    let input = "vérifié";
+    let message = format_args!("packet {} is {input}", 17);
+    assert_eq!(
+        output::display_bytes(&message)?,
+        "packet 17 is vérifié".len()
+    );
+    Ok(())
+}

@@ -38,6 +38,7 @@ fn receipt_validation_matches_one_thousand_and_maximum_artifacts_in_any_order()
         stamps.push(stamp("summary.txt".to_owned()));
         let manifest = OwnedManifest {
             complete: true,
+            memory_limited: false,
             artifacts,
             evidence_file: None,
             source_sha256s: Vec::new(),

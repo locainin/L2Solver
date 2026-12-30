@@ -4,6 +4,7 @@ mod carrier_discovery;
 mod carriers;
 mod case_integrity;
 mod code_links;
+mod collections;
 mod concatenate;
 mod correlation;
 mod decode;

@@ -467,6 +467,33 @@ fn batch_case(
     memory: &l2_workbench::job::MemoryBudget,
     payload_bytes: usize,
 ) -> Result<crate::export::processing::PendingCase, Box<dyn Error>> {
+    batch_case_with_kind(memory, payload_bytes, "opaque")
+}
+
+#[test]
+fn large_tcp_frame_search_drains_low_memory_batches() -> TestResult {
+    use l2_workbench::job::MemoryBudget;
+    let memory = MemoryBudget::new(512 * 1024 * 1024);
+    for (kind, bytes, drain) in [
+        ("tcp_byte_run", 48 * 1024, true),
+        ("tcp_byte_run", 1024, false),
+        ("opaque", 48 * 1024, false),
+    ] {
+        let mut batch = [batch_case_with_kind(&memory, bytes, kind)?];
+        assert_eq!(
+            super::super::processing::batch_ready(&mut batch, 4, Some(&memory))?,
+            drain,
+            "{kind} with {bytes} bytes"
+        );
+    }
+    Ok(())
+}
+
+fn batch_case_with_kind(
+    memory: &l2_workbench::job::MemoryBudget,
+    payload_bytes: usize,
+    kind: &str,
+) -> Result<crate::export::processing::PendingCase, Box<dyn Error>> {
     use crate::{
         export::processing::PendingCase,
         workbench::full_source::{
@@ -478,7 +505,7 @@ fn batch_case(
     let mut case = Case::with_memory_budget(memory)?;
     if payload_bytes != 0 {
         case.add_bytes_node(
-            "opaque",
+            kind,
             &vec![1; payload_bytes],
             Vec::new(),
             serde_json::json!({}),

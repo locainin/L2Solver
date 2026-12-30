@@ -1,7 +1,10 @@
 //! Cache exact per-scope default recovery results
 
+mod blocked;
 mod metadata_memory;
 mod omissions;
+
+pub use blocked::BlockedFrame;
 
 use super::coverage::{RecoveryCaseKind, RecoveryCoverage};
 use crate::{
@@ -9,7 +12,10 @@ use crate::{
     input, workbench,
 };
 use l2_workbench::{
-    evidence::{Case, CaseSnapshotLimits, CaseSnapshotUsage, EvidenceError, MAX_CASE_JSON_BYTES},
+    evidence::{
+        Case, CaseSnapshotLimits, CaseSnapshotUsage, DiskGraph, EvidenceError, GraphRead,
+        MAX_CASE_JSON_BYTES,
+    },
     job::{
         CacheFallbackKind, CacheStage, Counter, Job, MemoryBudget, MemoryLease, PhaseState,
         cache::{
@@ -32,10 +38,12 @@ use std::{
 // Work accounting changes belong here when they alter which searches can finish
 // Terminal-result policy changes must not replay earlier resumable entries
 // Capture indexing and native reconstruction keep their separate upstream versions
-pub(super) const RECOVERY_STAGE_VERSION: u32 = 35;
+// Version 52 distinguishes the fast fallback after an HTTP chunk budget stop
+pub(super) const RECOVERY_STAGE_VERSION: u32 = 52;
 const RECOVERY_STAGE: &str = "default_case_recovery";
 const RECOVERY_ALGORITHM: &str = "l2-default-case-recovery";
 const CASE_FILE: &str = "case.json";
+const DISK_GRAPH_FORMAT: u32 = 2;
 const CASE_SNAPSHOT_FORMAT: u32 = crate::case_snapshot::STORAGE_FORMAT;
 
 #[cfg(test)]
@@ -54,8 +62,14 @@ pub(super) struct RecoveryContext<'a> {
 
 /// Cached or freshly computed coverage and user-visible recovery omissions
 pub(super) struct CachedRecovery {
+    // Native analysis completeness predates recovery and may differ from it
+    native_complete: Option<bool>,
+    // Hold the same read snapshot from the committed generation through publication
+    pub(super) graph: Option<DiskGraph>,
     pub(super) coverage: RecoveryCoverage,
     pub(super) omissions: Vec<String>,
+    pub(super) task_dispositions: String,
+    pub(super) blocked_frames: Vec<BlockedFrame>,
     // The retained strings are dropped before their allocation charge
     _omissions_memory: Option<MemoryLease>,
 }
@@ -63,9 +77,14 @@ pub(super) struct CachedRecovery {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryMetadata {
+    #[serde(default)]
+    native_complete: Option<bool>,
     coverage: RecoveryCoverage,
+    task_dispositions: String,
     #[serde(rename = "omissions")]
     _omissions: serde::de::IgnoredAny,
+    #[serde(default, rename = "blocked_frames")]
+    _blocked_frames: serde::de::IgnoredAny,
     #[serde(default, deserialize_with = "deserialize_metadata_field")]
     case_storage_format: MetadataField<u32>,
     #[serde(default, deserialize_with = "deserialize_metadata_field")]
@@ -94,18 +113,61 @@ where
 
 #[derive(Serialize)]
 struct RecoveryMetadataRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_complete: Option<bool>,
     coverage: &'a RecoveryCoverage,
+    task_dispositions: &'a str,
     omissions: &'a [String],
+    #[serde(skip_serializing_if = "<[BlockedFrame]>::is_empty")]
+    blocked_frames: &'a [BlockedFrame],
     case_storage_format: u32,
-    case_snapshot_usage: &'a CaseSnapshotUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    case_snapshot_usage: Option<&'a CaseSnapshotUsage>,
+}
+
+/// Consult the sealed generation before reading or constructing a native Case
+pub(super) fn replay_selection(
+    selection: workbench::full_source::IndexedSelection<'_>,
+    context: &RecoveryContext<'_>,
+) -> Result<Option<workbench::full_source::SelectionReplay<(Value, CachedRecovery)>>> {
+    let Some(cache) = context.cache.filter(|_| !context.options.no_cache) else {
+        return Ok(None);
+    };
+    if let Some(job) = context.job {
+        job.check_cancelled()?;
+    }
+    let (kind, scope) = super::processing::selection_scope(selection)?;
+    let key = recovery_key(kind, &scope, context.options)?;
+    let Some((case, recovery)) = lookup_result(cache, &key, source_id(&scope)?, kind, context)?
+    else {
+        return Ok(None);
+    };
+    // Older entries may need native analysis to recover the original completion flag
+    let (Some(graph), Some(complete)) = (&recovery.graph, recovery.native_complete) else {
+        return Ok(None);
+    };
+    let coverage = workbench::full_source::sealed_selection_coverage(
+        selection.selected_records(),
+        graph,
+        complete,
+        context.job,
+    )?;
+    count_cache_hit(context.job)?;
+    Ok(Some(workbench::full_source::SelectionReplay {
+        result: l2_workbench::investigation::BuildResult { case, complete },
+        coverage,
+        recovered: (scope, recovery),
+    }))
 }
 
 /// Recover one flow or cohort Case, reusing only an exact matching stage result
 pub(super) fn recover(
     case: &mut Case,
     kind: RecoveryCaseKind,
+    native_complete: Option<bool>,
     scope: &Value,
     context: &RecoveryContext<'_>,
+    temporary_parent: &std::path::Path,
 ) -> Result<CachedRecovery> {
     let source_id = source_id(scope)?;
     require_case_source(case, source_id)?;
@@ -121,6 +183,11 @@ pub(super) fn recover(
         count_cache_miss(context.job, kind)?;
     }
 
+    // A cache miss or unavailable lease must never shrink the analysis plan
+    // The paged policy uses a 64-bit work ledger even in disposable runs
+    if cfg!(target_pointer_width = "64") {
+        case.enable_paged_relationships();
+    }
     let mut lease = recovery_lease(cache, &key, context)?;
     let recovery_job = context
         .job
@@ -136,34 +203,24 @@ pub(super) fn recover(
         recovery_job.as_ref(),
         context.memory,
         resume.as_mut(),
-        &std::env::temp_dir(),
+        temporary_parent,
     )?;
     drop(resume);
-    let mut coverage = RecoveryCoverage::default();
-    coverage.record(&summary, kind)?;
-    if summary.memory_limited
-        && let Some(job) = context.job
-    {
-        set_current_for(
-            job,
-            "Memory pressure skipped recovery work. This Case will not be cached",
-        )?;
-    }
-    let (omissions, omissions_memory) = omissions::collect(
-        summary.omissions().iter().map(Ok::<_, Box<dyn Error>>),
-        context.memory,
-    )?;
-    // Copied omissions keep their own charge before the checkpoint admission is released
-    drop(summary);
-    let result = CachedRecovery {
-        coverage,
-        omissions,
-        _omissions_memory: omissions_memory,
-    };
+    let mut result = completed_result(summary, kind, native_complete, context)?;
 
-    if let Some(lease) = lease
-        && let Err(error) = store_result(lease, case, &result, context.options, context.memory)
-    {
+    if let Some(lease) = lease {
+        let error = match store_result(lease, case, &result, context.options, context.memory) {
+            Ok(graph) => {
+                if graph.is_some() {
+                    // The committed snapshot owns all later reads, including
+                    // ordered publication while another worker is recovering
+                    *case = Case::new();
+                }
+                result.graph = graph;
+                return Ok(result);
+            }
+            Err(error) => error,
+        };
         if context.options.strict_cache || crate::memory_error::find(error.as_ref()).is_some() {
             return Err(error);
         }
@@ -175,6 +232,43 @@ pub(super) fn recover(
         )?;
     }
     Ok(result)
+}
+
+fn completed_result(
+    mut summary: workbench::RecoveryRunSummary,
+    kind: RecoveryCaseKind,
+    native_complete: Option<bool>,
+    context: &RecoveryContext<'_>,
+) -> Result<CachedRecovery> {
+    let mut coverage = RecoveryCoverage::default();
+    coverage.record(&summary, kind)?;
+    if summary.memory_limited
+        && let Some(job) = context.job
+    {
+        set_current_for(
+            job,
+            "Memory pressure skipped recovery work. This Case will not be cached",
+        )?;
+    }
+    let (omissions, mut omissions_memory) = omissions::collect(
+        summary.omissions().iter().map(Ok::<_, Box<dyn Error>>),
+        context.memory,
+    )?;
+    let mut blocked_frames = blocked::capture(summary.omissions(), &mut omissions_memory)?;
+    blocked::check(&mut blocked_frames, coverage.unexamined_frame_occurrences)?;
+    // Copied omissions keep their own charge before the checkpoint admission is released
+    let task_dispositions = std::mem::take(&mut summary.task_dispositions);
+    drop(summary);
+    charge_dispositions(&mut omissions_memory, &task_dispositions)?;
+    Ok(CachedRecovery {
+        native_complete,
+        graph: None,
+        task_dispositions,
+        coverage,
+        omissions,
+        blocked_frames,
+        _omissions_memory: omissions_memory,
+    })
 }
 
 fn recovery_lease(
@@ -325,6 +419,17 @@ fn recovery_key(
     )?)
 }
 
+fn charge_dispositions(memory: &mut Option<MemoryLease>, text: &String) -> Result<()> {
+    if let Some(memory) = memory {
+        let bytes = memory
+            .bytes()
+            .checked_add(u64::try_from(text.capacity())?)
+            .ok_or("task disposition memory overflow")?;
+        memory.try_resize(bytes)?;
+    }
+    Ok(())
+}
+
 fn cached_result(
     entry: &CacheEntry,
     expected_source_id: &str,
@@ -341,7 +446,7 @@ fn cached_result(
         .get("omissions")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid_cache("cached recovery omissions are not an array"))?;
-    let (omissions, omissions_memory) = omissions::collect(
+    let (omissions, mut omissions_memory) = omissions::collect(
         values.iter().map(|value| {
             value
                 .as_str()
@@ -349,20 +454,37 @@ fn cached_result(
         }),
         memory,
     )?;
-    let result = CachedRecovery {
+    let blocked_frames = blocked::restore(entry.metadata(), &mut omissions_memory)?;
+    if !metadata
+        .coverage
+        .matches_dispositions(&metadata.task_dispositions)
+    {
+        return Err(invalid_cache("invalid cached recovery ledger dispositions"));
+    }
+    charge_dispositions(&mut omissions_memory, &metadata.task_dispositions)?;
+    let mut result = CachedRecovery {
+        native_complete: metadata.native_complete,
+        graph: None,
+        task_dispositions: metadata.task_dispositions,
         coverage: metadata.coverage,
         omissions,
+        blocked_frames,
         _omissions_memory: omissions_memory,
     };
+    blocked::check(
+        &mut result.blocked_frames,
+        result.coverage.unexamined_frame_occurrences,
+    )?;
     validate_cached_coverage(&result, kind)?;
-    let case = read_cached_case(
+    let (case, graph) = read_cached_case(
         entry,
         case_storage_format,
         case_snapshot_usage,
         snapshot_limits(options),
         memory,
     )?;
-    require_case_source(&case, expected_source_id)?;
+    let complete = checked_collection_flag(graph.as_ref(), &case, expected_source_id)?;
+    result.graph = graph;
     let incomplete_case_count = match kind {
         RecoveryCaseKind::Flow => {
             result
@@ -375,12 +497,43 @@ fn cached_result(
                 .cohort_cases_with_incomplete_case_evidence_collection
         }
     };
-    if incomplete_case_count != u64::from(!case.collection_complete()) {
+    if incomplete_case_count != u64::from(!complete) {
         return Err(invalid_cache(
             "cached recovery coverage disagrees with the Case collection flag",
         ));
     }
     Ok((case, result))
+}
+
+fn checked_collection_flag(
+    graph: Option<&DiskGraph>,
+    case: &Case,
+    expected_source_id: &str,
+) -> Result<bool> {
+    if let Some(graph) = graph {
+        let mut after = 0;
+        loop {
+            let sources = graph.source_page(after, 8)?;
+            if sources
+                .iter()
+                .any(|(_, source)| source.id == expected_source_id)
+            {
+                break;
+            }
+            after = sources
+                .last()
+                .ok_or_else(|| {
+                    invalid_cache(
+                        "recovery graph does not contain the scoped strong source identity",
+                    )
+                })?
+                .0;
+        }
+        Ok(graph.metadata()?.collection_complete)
+    } else {
+        require_case_source(case, expected_source_id)?;
+        Ok(case.collection_complete())
+    }
 }
 
 fn validate_cached_coverage(result: &CachedRecovery, kind: RecoveryCaseKind) -> Result<()> {
@@ -392,8 +545,7 @@ fn validate_cached_coverage(result: &CachedRecovery, kind: RecoveryCaseKind) -> 
     if coverage.memory_limited_cases != 0
         || coverage.flow_cases != flow_cases
         || coverage.cohort_cases != cohort_cases
-        || coverage.resources.recovery_cases != 1
-        || !coverage.resources.has_single_case_ranges()
+        || !coverage.matches_total(1)
         || u64::try_from(result.omissions.len())? != coverage.omissions
     {
         return Err(invalid_cache(
@@ -409,13 +561,21 @@ fn read_cached_case(
     usage: MetadataField<CaseSnapshotUsage>,
     limits: CaseSnapshotLimits,
     memory: Option<&MemoryBudget>,
-) -> Result<Case> {
+) -> Result<(Case, Option<DiskGraph>)> {
     match (storage_format, usage) {
         (MetadataField::Missing, MetadataField::Missing) if memory.is_none() => {
-            read_legacy_case(entry, limits)
+            Ok((read_legacy_case(entry, limits)?, None))
         }
-        (MetadataField::Value(CASE_SNAPSHOT_FORMAT), MetadataField::Value(usage)) => {
-            crate::case_snapshot::read(entry, usage, limits, memory)
+        (MetadataField::Value(CASE_SNAPSHOT_FORMAT), MetadataField::Value(usage)) => Ok((
+            crate::case_snapshot::read(entry, usage, limits, memory)?,
+            None,
+        )),
+        (MetadataField::Value(DISK_GRAPH_FORMAT), MetadataField::Missing) => {
+            let graph = crate::case_snapshot::database::open(entry.directory())?;
+            // Verify the pinned database in pages. A completed recovery has
+            // no mutable executor to restore, even on a resumed extraction
+            graph.verify()?;
+            Ok((Case::new(), Some(graph)))
         }
         _ => Err(invalid_cache("recovery Case storage metadata is invalid")),
     }
@@ -453,17 +613,30 @@ fn store_result(
     result: &CachedRecovery,
     options: &RecoveryOptions,
     memory: Option<&MemoryBudget>,
-) -> Result<()> {
+) -> Result<Option<DiskGraph>> {
     // Search ceilings are repeatable. A denial caused by competing workers is not
     if result.coverage.memory_limited_cases != 0 {
-        return Ok(());
+        return Ok(None);
     }
-    let usage = crate::case_snapshot::write(&lease, case, snapshot_limits(options), memory)?;
+    // The lease publishes the graph and its coverage together. Drop the writer
+    // before hashing the generation so no transient journal can enter the manifest
+    let (format, usage) = if lease.is_dedicated_job() || case.requires_disk_graph() {
+        crate::case_snapshot::database::save(lease.directory(), case, memory)?;
+        (DISK_GRAPH_FORMAT, None)
+    } else {
+        let usage = crate::case_snapshot::write(&lease, case, snapshot_limits(options), memory)?;
+        (CASE_SNAPSHOT_FORMAT, Some(usage))
+    };
     let metadata = RecoveryMetadataRef {
+        native_complete: result
+            .native_complete
+            .filter(|_| format == DISK_GRAPH_FORMAT),
         coverage: &result.coverage,
+        task_dispositions: &result.task_dispositions,
         omissions: &result.omissions,
-        case_storage_format: CASE_SNAPSHOT_FORMAT,
-        case_snapshot_usage: &usage,
+        blocked_frames: &result.blocked_frames,
+        case_storage_format: format,
+        case_snapshot_usage: usage.as_ref(),
     };
     // The JSON value owns its own copy before the cache takes over its accounting
     let (metadata, metadata_memory) = metadata_memory::encode(&metadata, memory)?;
@@ -474,8 +647,9 @@ fn store_result(
     } else {
         lease.commit(StageStatus::Complete, metadata)?
     };
-    drop(entry);
-    Ok(())
+    (format == DISK_GRAPH_FORMAT)
+        .then(|| crate::case_snapshot::database::open(entry.directory()))
+        .transpose()
 }
 
 const fn snapshot_limits(options: &RecoveryOptions) -> CaseSnapshotLimits {
@@ -500,7 +674,7 @@ fn count_cache_miss(job: Option<&Job>, kind: RecoveryCaseKind) -> Result<()> {
 }
 
 fn set_current_for(job: &Job, message: &str) -> Result<()> {
-    let snapshot = job.snapshot()?;
+    let snapshot = job.progress_snapshot()?;
     let Some(phase) = snapshot.current_phase else {
         return Ok(());
     };

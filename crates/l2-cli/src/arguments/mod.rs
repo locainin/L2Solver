@@ -32,6 +32,12 @@ mod image_reachability;
 #[cfg(feature = "workbench")]
 mod indexed;
 #[cfg(feature = "workbench")]
+mod investigation;
+#[cfg(feature = "workbench")]
+pub use investigation::{
+    CollectionArgs, InvestigationCommand, StorageCommand, TreeLimits, WorkspaceCommand,
+};
+#[cfg(feature = "workbench")]
 mod journal;
 #[cfg(feature = "workbench")]
 mod messages;
@@ -78,7 +84,7 @@ pub use self::{
     messages::MessagesArgs,
     model::{
         CacheCommand, CaptureTcpOptions, ExportOptions, ProgressMode, RecoveryOptions,
-        RecoveryProfile, RefineOptions,
+        RecoveryProfile, RefineOptions, VerifyExtractOptions,
     },
     patterns::PatternReportLimits,
     protocol::ProtocolAnalysisArgs,

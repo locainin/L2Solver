@@ -2,9 +2,8 @@
 
 mod recovery;
 
-pub(super) use recovery::{
-    PerCaseBudgetRange, RecoveryCaseKind, RecoveryCoverage, RecoveryResourceCoverage,
-};
+pub use recovery::RecoveryCoverage;
+pub(super) use recovery::{PerCaseBudgetRange, RecoveryCaseKind, RecoveryResourceCoverage};
 
 use super::{
     artifact_collection::{ArtifactCoverage, ArtifactLimits},
@@ -108,21 +107,23 @@ fn component_omissions(
         incomplete_if(cohorts, "cohort_analysis", || cohort_analysis_reason(coverage)),
         incomplete_if(recovery.memory_limited_cases == 0, "recovery_memory", || {
             format!(
-                "Memory pressure interrupted recovery in {} {}. Retry with --refresh --jobs 1 or increase --memory-limit if capacity allows",
+                "Memory pressure interrupted recovery in {} {}. Retry a workspace with --resume and --jobs 1 or a larger --execution-memory-limit. For a disposable run, use --refresh --jobs 1",
                 recovery.memory_limited_cases,
                 if recovery.memory_limited_cases == 1 { "case" } else { "cases" }
             )
         }),
         incomplete_if(recovery_ok, "recovery", || {
             format!(
-                "{} flow Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} cohort Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, and {} with incomplete report details; {} framing input runs and {} record input frames omitted, {} total recovery omissions",
+                "{} flow Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, {} with incomplete rule application, and {} with incomplete report details; {} cohort Cases with incomplete Case evidence collection, {} with incomplete discovery input coverage, {} with non-exhaustive search, {} with incomplete rule application, and {} with incomplete report details; {} framing input runs and {} record input frames omitted, {} total recovery omissions",
                 recovery.flow_cases_with_incomplete_case_evidence_collection,
                 recovery.flow_cases_with_incomplete_discovery_input_coverage,
                 recovery.flow_cases_with_non_exhaustive_search,
+                recovery.flow_cases_with_incomplete_application,
                 recovery.flow_cases_with_incomplete_report_details,
                 recovery.cohort_cases_with_incomplete_case_evidence_collection,
                 recovery.cohort_cases_with_incomplete_discovery_input_coverage,
                 recovery.cohort_cases_with_non_exhaustive_search,
+                recovery.cohort_cases_with_incomplete_application,
                 recovery.cohort_cases_with_incomplete_report_details,
                 recovery.omitted_framing_input_runs,
                 recovery.omitted_record_input_frames,

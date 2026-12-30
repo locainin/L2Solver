@@ -10,7 +10,7 @@ use std::{
     io::{self, Write},
 };
 
-// One normal export keeps these aggregate bounds; callers pass the resolved policy explicitly
+// Unidentified standard input retains the aggregate sidecar bound
 const MAXIMUM_ARTIFACTS: u64 = 16_384;
 const MAXIMUM_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 const MAXIMUM_PROVENANCE_ENTRIES: u64 = 65_536;
@@ -35,6 +35,15 @@ impl Default for ArtifactLimits {
             provenance_entries: MAXIMUM_PROVENANCE_ENTRIES,
             provenance_bytes: MAXIMUM_PROVENANCE_BYTES,
             evidence_bytes: MAXIMUM_EVIDENCE_BYTES,
+        }
+    }
+}
+
+impl ArtifactLimits {
+    pub(in crate::export) fn file_extraction() -> Self {
+        Self {
+            evidence_bytes: crate::export::evidence::STREAM_ALL_CASES,
+            ..Self::default()
         }
     }
 }

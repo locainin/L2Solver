@@ -2,8 +2,9 @@
 
 use super::invalid;
 use l2_workbench::{
-    evidence::{Case, Node},
+    evidence::{Case, DiskGraph, GraphRead, Node},
     investigation::BuildResult,
+    job::Job,
     reconstruction::RecordRetentionLimit,
     store::{Flow, FlowCohortCoverage, FlowPageCoverage, IngestReceipt},
 };
@@ -200,17 +201,68 @@ pub(super) fn per_flow_coverage(
     result: &BuildResult,
 ) -> Result<PerFlowCoverage, Box<dyn Error>> {
     let capture_summary = capture_summary(&result.case)?;
-    let reconstruction_retained_records = capture_summary
-        .details
-        .get("retained_frames")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| invalid("flow analysis is missing its retained record count"))?;
     let selection = result
         .case
         .nodes()
         .iter()
         .find(|node| node.kind == "index_flow_selection")
         .ok_or_else(|| invalid("flow analysis is missing its selection receipt"))?;
+    flow_coverage_from_receipts(flow.packets, result.complete, capture_summary, selection)
+}
+
+/// Recompute coverage from the two authoritative native receipts in a sealed graph
+pub fn sealed_selection_coverage(
+    expected_records: u64,
+    graph: &DiskGraph,
+    complete: bool,
+    job: Option<&Job>,
+) -> Result<PerFlowCoverage, Box<dyn Error>> {
+    let mut after = 0;
+    let mut capture = None;
+    let mut selection = None;
+    loop {
+        if let Some(job) = job {
+            job.check_cancelled()?;
+        }
+        let page = graph.node_page(after, 64)?;
+        if page.is_empty() {
+            return Err(invalid("sealed flow lacks its native coverage receipts"));
+        }
+        for node in page {
+            after = node.id;
+            match node.kind.as_str() {
+                "capture_summary" if capture.is_none() => capture = Some(node),
+                "index_flow_selection" if selection.is_none() => selection = Some(node),
+                _ => continue,
+            }
+            if let (Some(capture), Some(selection)) = (&capture, &selection) {
+                if selection
+                    .details
+                    .get("selected_records")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(expected_records)
+                {
+                    return Err(invalid(
+                        "sealed selection disagrees with the indexed record count",
+                    ));
+                }
+                return flow_coverage_from_receipts(expected_records, complete, capture, selection);
+            }
+        }
+    }
+}
+
+fn flow_coverage_from_receipts(
+    selected_records: u64,
+    complete: bool,
+    capture_summary: &Node,
+    selection: &Node,
+) -> Result<PerFlowCoverage, Box<dyn Error>> {
+    let reconstruction_retained_records = capture_summary
+        .details
+        .get("retained_frames")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| invalid("flow analysis is missing its retained record count"))?;
     let retained_records = selection
         .details
         .get("retained_input_records")
@@ -221,8 +273,7 @@ pub(super) fn per_flow_coverage(
             "flow input retention and reconstruction prefix counts disagree",
         ));
     }
-    let omitted_records = flow
-        .packets
+    let omitted_records = selected_records
         .checked_sub(retained_records)
         .ok_or_else(|| invalid("flow analysis retained more records than were selected"))?;
     let retention_limits: Vec<RecordRetentionLimit> = serde_json::from_value(
@@ -248,12 +299,12 @@ pub(super) fn per_flow_coverage(
     }
     let reconstruction_omissions = capture_summary_omissions(capture_summary)?;
     Ok(PerFlowCoverage {
-        selected_records: flow.packets,
+        selected_records,
         retained_records,
         omitted_records,
         retention_limits,
         reconstruction_omissions,
-        complete: result.complete,
+        complete,
     })
 }
 

@@ -339,7 +339,11 @@ fn kibibytes(rest: &str) -> io::Result<u64> {
     amount.checked_mul(1024).ok_or_else(invalid)
 }
 
-pub(crate) fn automatic_limit(proc_root: &Path) -> io::Result<u64> {
+/// Determine a conservative working budget from Linux and cgroup availability
+///
+/// # Errors
+/// Returns an error when the host counters cannot be read or admit no budget
+pub fn automatic_limit(proc_root: &Path) -> io::Result<u64> {
     let info = text(&proc_root.join("meminfo"), MAX_PROC_BYTES)?;
     let mut fields = info
         .lines()

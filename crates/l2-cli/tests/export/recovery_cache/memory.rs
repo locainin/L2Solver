@@ -113,7 +113,9 @@ fn shared_cache_and_worker_can_commit_metadata_once_within_the_aggregate_limit()
     let options = RecoveryOptions::default();
     let (case, scope, recovery) = recovery_with_omissions(&fixture_cache, &options, 1, 40 * 1024)?;
     let destination = tempfile::tempdir()?;
-    let budget = MemoryBudget::new(5_950_000);
+    // Includes the eleven task rows and the disposition string. One admission fits with less
+    // than 100 KiB left, far below a second copy of this entry
+    let budget = MemoryBudget::new(6_100_000 + 8 * 1024);
     let cache = Cache::open_at_with_memory_budget(
         destination.path().join("cache"),
         destination.path().join("state"),

@@ -55,9 +55,14 @@ fn reserve(
     // Omission payloads are sized separately so long text is not multiplied by the node factor
     let mut encoded = crate::io_writers::BoundedCounter::new(usize::MAX, "recovery metadata");
     serde_json::to_writer(&mut encoded, &without_omissions(metadata))?;
+    // Count the exact two-byte ASCII entries once, separately from JSON structure
+    let payload = u64::try_from(metadata.task_dispositions.len())?;
     let mut bytes = u64::try_from(encoded.written())?
+        .checked_sub(payload)
+        .ok_or("invalid task disposition length")?
         .checked_mul(JSON_STRUCTURE_FACTOR)
         .and_then(|bytes| bytes.checked_add(FIXED_BYTES))
+        .and_then(|bytes| bytes.checked_add(payload))
         .ok_or("recovery metadata size overflow")?;
     let array_bytes = metadata
         .omissions
@@ -78,8 +83,11 @@ fn reserve(
 
 const fn without_omissions<'a>(metadata: &RecoveryMetadataRef<'a>) -> RecoveryMetadataRef<'a> {
     RecoveryMetadataRef {
+        native_complete: metadata.native_complete,
         coverage: metadata.coverage,
+        task_dispositions: metadata.task_dispositions,
         omissions: &[],
+        blocked_frames: metadata.blocked_frames,
         case_storage_format: metadata.case_storage_format,
         case_snapshot_usage: metadata.case_snapshot_usage,
     }

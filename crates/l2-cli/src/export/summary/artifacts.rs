@@ -154,18 +154,19 @@ pub(super) fn write_tshark_status(
     Ok(())
 }
 
-pub(super) fn write_artifact_contents(
-    output: &mut impl Write,
-    collection: &mut ArtifactCollection,
-) -> Result<(), Box<dyn Error>> {
-    if collection.coverage().native_http_body_references_retained == 0 {
-        writeln!(output, "\nNo complete HTTP bodies were recovered")?;
-    }
+pub(super) struct Inventory {
+    pub(super) zip_groups: super::zip::Groups,
+    artifact_files_by_node: HashMap<String, HashMap<u64, String>>,
+}
+
+pub(super) fn inventory(collection: &mut ArtifactCollection) -> Result<Inventory, Box<dyn Error>> {
     // A carved document may share the archive's input node. Only the validated
     // archive itself can supply the parent filename for its members
+    let mut zip_groups = super::zip::Groups::default();
     let mut artifact_files_by_node = HashMap::<String, HashMap<u64, String>>::new();
     if collection.coverage().recovered_artifact_references_retained != 0 {
         collection.visit_artifact_origins(|file_name, _, provenance| {
+            zip_groups.observe(file_name, provenance)?;
             if let (Some(case_id), Some(node)) = (&provenance.case_id, &provenance.node)
                 && provenance
                     .selection
@@ -183,6 +184,25 @@ pub(super) fn write_artifact_contents(
             Ok(())
         })?;
     }
+    Ok(Inventory {
+        zip_groups,
+        artifact_files_by_node,
+    })
+}
+
+pub(super) fn write_artifact_contents(
+    output: &mut impl Write,
+    collection: &mut ArtifactCollection,
+    inventory: Inventory,
+) -> Result<(), Box<dyn Error>> {
+    if collection.coverage().native_http_body_references_retained == 0 {
+        writeln!(output, "\nNo complete HTTP bodies were recovered")?;
+    }
+    let Inventory {
+        zip_groups,
+        artifact_files_by_node,
+    } = inventory;
+    zip_groups.write(output)?;
     let mut last_file = None::<String>;
     collection.visit_artifact_origins(|file_name, byte_length, provenance| {
         if provenance.category == "tshark_object" {
@@ -206,7 +226,19 @@ pub(super) fn write_artifact_contents(
                 .as_ref()
                 .and_then(|selection| selection.get("validated_as"))
                 .and_then(Value::as_str);
-            if let Some(validation) = validation {
+            if validation == Some("zip_structure") {
+                let member_status = if provenance
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.get("zip_integrity"))
+                    .is_some()
+                {
+                    "see ZIP payload groups for member integrity"
+                } else {
+                    "member integrity unavailable"
+                };
+                writeln!(output, "    ZIP container recognized, {member_status}")?;
+            } else if let Some(validation) = validation {
                 writeln!(
                     output,
                     "    Structural validation: validated as {}",

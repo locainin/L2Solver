@@ -1,11 +1,11 @@
 //! Bounded manifest file I/O, identity checks, and atomic receipt appending
 
-use super::super::stamp;
+use super::super::{bounded, stamp};
 use super::{
     MANIFEST_BUFFER_BYTES, MANIFEST_FILE, MAX_MANIFEST_BYTES, ResultReceipt, invalid_result,
 };
 use crate::publish;
-use l2_workbench::job::{Job, MemoryClass};
+use l2_workbench::job::{Job, JobSnapshot, MemoryClass};
 use serde::de::DeserializeOwned;
 use std::{
     error::Error,
@@ -188,7 +188,7 @@ impl ManifestFileIdentity {
 /// Atomically add the result receipt to a generated manifest without loading it all into memory
 pub(in crate::result_directory) fn append_receipt(
     manifest_path: &Path,
-    receipt: &ResultReceipt,
+    mut receipt: ResultReceipt,
     job: &Job,
 ) -> Result<(), Box<dyn Error>> {
     let mut source = stamp::open_regular_path(manifest_path)?;
@@ -223,8 +223,17 @@ pub(in crate::result_directory) fn append_receipt(
                 invalid_result("generated result manifest changed while it was copied").into(),
             );
         }
+        if !bounded::job_snapshot_fits(&receipt.job, job.memory_budget())? {
+            // Stream the retained report once outside the bounded ownership receipt
+            // Release its cohort allocation before requesting the smaller projection
+            output.write_all(b",\"recovery_diagnostics\":")?;
+            let diagnostics = std::mem::take(&mut receipt.job.recovery_transitions);
+            serde_json::to_writer(&mut output, &diagnostics)?;
+            drop(diagnostics);
+            receipt.job = projected_snapshot(job)?;
+        }
         output.write_all(b",\"l2solver_result\":")?;
-        serde_json::to_writer(&mut output, receipt)?;
+        serde_json::to_writer(&mut output, &receipt)?;
         output.write_all(b"}\n")?;
         output.flush()?;
         Ok(())
@@ -234,6 +243,17 @@ pub(in crate::result_directory) fn append_receipt(
     job.check_cancelled()?;
     fs::rename(&temporary_path, manifest_path)?;
     Ok(())
+}
+
+fn projected_snapshot(job: &Job) -> Result<JobSnapshot, Box<dyn Error>> {
+    for retain_cohorts in [true, false] {
+        // Each projection records details omitted solely from the receipt
+        let snapshot = job.result_snapshot(retain_cohorts)?;
+        if bounded::job_snapshot_fits(&snapshot, job.memory_budget())? {
+            return Ok(snapshot);
+        }
+    }
+    Err(io::Error::other("job snapshot exceeds the result receipt limits").into())
 }
 
 fn closing_brace_offset(file: &mut fs::File, length: u64, job: &Job) -> io::Result<u64> {

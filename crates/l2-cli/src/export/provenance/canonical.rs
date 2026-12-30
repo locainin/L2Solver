@@ -5,15 +5,16 @@ use super::{
     ArtifactSelection, ArtifactSourceContext, is_node_reference, is_node_reference_list,
     is_optional_node_reference, json_type, missing_node_reference_error, node_reference_error,
 };
+use crate::workbench::artifact_export::ArtifactGraph;
 use l2_workbench::{
-    evidence::{Case, Node, SourceRange},
+    evidence::{Node, SourceRange},
     job::{MemoryBudget, MemoryClass, MemoryLease},
 };
 use std::{error::Error, ops::Deref};
 
 #[derive(Clone, Copy)]
 pub(in crate::export) struct ArtifactPublication<'a> {
-    pub(in crate::export) case: &'a Case,
+    pub(in crate::export) case: &'a dyn ArtifactGraph,
     pub(in crate::export) memory: Option<&'a MemoryBudget>,
 }
 
@@ -115,9 +116,12 @@ pub(in crate::export) fn artifact_provenance<'a>(
     })
 }
 
-fn validate_provenance_nodes(case: &Case, nodes: [Option<u64>; 3]) -> Result<(), Box<dyn Error>> {
+fn validate_provenance_nodes(
+    case: &dyn ArtifactGraph,
+    nodes: [Option<u64>; 3],
+) -> Result<(), Box<dyn Error>> {
     for node_id in nodes.into_iter().flatten() {
-        if case.node(node_id).is_none() {
+        if case.resolve(node_id)?.is_none() {
             return Err("artifact provenance references a missing Case node".into());
         }
     }
@@ -285,7 +289,10 @@ fn sorted_ranges(ranges: &[SourceRange]) -> Vec<SourceRange> {
     sorted
 }
 
-fn canonical_node(node: &Node, case: &Case) -> Result<serde_json::Value, Box<dyn Error>> {
+fn canonical_node(
+    node: &Node,
+    case: &dyn ArtifactGraph,
+) -> Result<serde_json::Value, Box<dyn Error>> {
     let ranges = sorted_ranges(&node.ranges);
     let mut details = node.details.clone();
     canonicalize_node_references(&mut details, case)?;
@@ -299,7 +306,7 @@ fn canonical_node(node: &Node, case: &Case) -> Result<serde_json::Value, Box<dyn
 
 fn canonical_selection(
     selection: &serde_json::Value,
-    case: &Case,
+    case: &dyn ArtifactGraph,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let mut selection = selection.clone();
     if let Some(fields) = selection.as_object_mut() {
@@ -310,7 +317,10 @@ fn canonical_selection(
     Ok(selection)
 }
 
-fn canonical_nodes(nodes: &[Node], case: &Case) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+fn canonical_nodes(
+    nodes: &[Node],
+    case: &dyn ArtifactGraph,
+) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
     nodes
         .iter()
         .map(|node| canonical_node(node, case))
@@ -319,7 +329,7 @@ fn canonical_nodes(nodes: &[Node], case: &Case) -> Result<Vec<serde_json::Value>
 
 fn canonicalize_node_references(
     value: &mut serde_json::Value,
-    case: &Case,
+    case: &dyn ArtifactGraph,
 ) -> Result<(), Box<dyn Error>> {
     match value {
         serde_json::Value::Object(fields) => {
@@ -341,10 +351,10 @@ fn canonicalize_node_references(
                                 json_type(reference),
                             )
                         })?;
-                        let node = case.node(node_id).ok_or_else(|| {
+                        let node = case.resolve(node_id)?.ok_or_else(|| {
                             missing_node_reference_error(key, json_type(reference))
                         })?;
-                        *reference = canonical_node_reference(node);
+                        *reference = canonical_node_reference(&node);
                     }
                 } else if is_node_reference(key) {
                     // Null input_node is the documented multi-input form
@@ -355,9 +365,9 @@ fn canonicalize_node_references(
                         node_reference_error(key, "expected an unsigned node ID", json_type(value))
                     })?;
                     let node = case
-                        .node(node_id)
+                        .resolve(node_id)?
                         .ok_or_else(|| missing_node_reference_error(key, json_type(value)))?;
-                    *value = canonical_node_reference(node);
+                    *value = canonical_node_reference(&node);
                 } else {
                     canonicalize_node_references(value, case)?;
                 }

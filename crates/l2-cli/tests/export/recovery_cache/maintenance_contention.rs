@@ -36,7 +36,7 @@ fn optional_cache_maintenance_contention_preserves_native_evidence() -> Result<(
         },
     )?;
     // The bounded gate refusal must not replace native bytes or their provenance
-    assert_cases_equal(&actual_case, &expected_case);
+    assert_cases_equal(&actual_case, &expected_case)?;
     assert_eq!(
         serde_json::to_value(actual.coverage)?,
         serde_json::to_value(expected.coverage)?

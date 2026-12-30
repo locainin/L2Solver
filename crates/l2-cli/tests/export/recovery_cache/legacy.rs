@@ -1,12 +1,39 @@
-use super::super::{RecoveryCaseKind, RecoveryContext, recover, recovery_key};
-use super::support::{case_and_scope, open_cache, store_case_with_inaccurate_snapshot_usage};
+use super::super::CachedRecovery;
+use super::support::{
+    case_and_scope, open_cache, recover_flow, store_case_with_inaccurate_snapshot_usage,
+};
+use super::{RecoveryCaseKind, recovery_key};
 use crate::arguments::RecoveryOptions;
+use l2_workbench::evidence::Case;
 use l2_workbench::job::{
     CacheFallbackKind, CacheStage, Counter, Job,
-    cache::{CacheReadPolicy, StageStatus},
+    cache::{Cache, CacheReadPolicy, Lease, StageStatus},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{error::Error, fs};
+
+// Write the historical single-file layout. Each test commits its own
+// metadata so absent fields and explicit nulls remain distinct inputs
+fn legacy_json_fixture(
+    cache: &Cache,
+    options: &RecoveryOptions,
+    flow_id: u64,
+) -> Result<(Case, CachedRecovery, Lease), Box<dyn Error>> {
+    let (mut case, scope) = case_and_scope(b"4142", flow_id)?;
+    let result = recover_flow(&mut case, &scope, options, None, None)?;
+    let key = recovery_key(RecoveryCaseKind::Flow, &scope, options)?;
+    let lease = cache.lease(&key)?;
+    fs::write(lease.directory().join("case.json"), case.to_json()?)?;
+    Ok((case, result, lease))
+}
+
+fn legacy_metadata(result: &CachedRecovery) -> Value {
+    json!({
+        "coverage": &result.coverage,
+        "omissions": &result.omissions,
+        "task_dispositions": &result.task_dispositions,
+    })
+}
 
 #[test]
 fn legacy_json_cache_entries_remain_readable_without_snapshot_metadata()
@@ -14,42 +41,18 @@ fn legacy_json_cache_entries_remain_readable_without_snapshot_metadata()
     let temporary = tempfile::tempdir()?;
     let cache = open_cache(temporary.path())?;
     let options = RecoveryOptions::default();
-    let (mut expected_case, scope) = case_and_scope(b"4142", 13)?;
-    let expected_result = recover(
-        &mut expected_case,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: None,
-            job: None,
-            options: &options,
-        },
-    )?;
-    let key = recovery_key(RecoveryCaseKind::Flow, &scope, &options)?;
-    let lease = cache.lease(&key)?;
-    fs::write(
-        lease.directory().join("case.json"),
-        expected_case.to_json()?,
-    )?;
-    let metadata = json!({
-        "coverage": &expected_result.coverage,
-        "omissions": &expected_result.omissions,
-    });
+    let (expected_case, expected_result, lease) = legacy_json_fixture(&cache, &options, 13)?;
+    let metadata = legacy_metadata(&expected_result);
     drop(lease.commit(StageStatus::Complete, metadata)?);
 
     let (mut restored_case, restored_scope) = case_and_scope(b"4142", 13)?;
     let job = Job::new("legacy recovery cache replay");
-    let restored_result = recover(
+    let restored_result = recover_flow(
         &mut restored_case,
-        RecoveryCaseKind::Flow,
         &restored_scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: Some(&job),
-            options: &options,
-        },
+        &options,
+        Some(&cache),
+        Some(&job),
     )?;
 
     assert_eq!(restored_case.sources(), expected_case.sources());
@@ -68,28 +71,8 @@ fn legacy_json_replay_obeys_the_current_physical_storage_limit() -> Result<(), B
     let temporary = tempfile::tempdir()?;
     let cache = open_cache(temporary.path())?;
     let mut options = RecoveryOptions::default();
-    let (mut expected_case, scope) = case_and_scope(b"4142", 14)?;
-    let expected_result = recover(
-        &mut expected_case,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: None,
-            job: None,
-            options: &options,
-        },
-    )?;
-    let key = recovery_key(RecoveryCaseKind::Flow, &scope, &options)?;
-    let lease = cache.lease(&key)?;
-    fs::write(
-        lease.directory().join("case.json"),
-        expected_case.to_json()?,
-    )?;
-    let metadata = json!({
-        "coverage": &expected_result.coverage,
-        "omissions": &expected_result.omissions,
-    });
+    let (_case, expected_result, lease) = legacy_json_fixture(&cache, &options, 14)?;
+    let metadata = legacy_metadata(&expected_result);
     let status = if expected_result.coverage.is_complete() {
         StageStatus::Complete
     } else {
@@ -100,16 +83,12 @@ fn legacy_json_replay_obeys_the_current_physical_storage_limit() -> Result<(), B
     options.cache_max_bytes = 1;
     let (mut fresh_case, fresh_scope) = case_and_scope(b"4142", 14)?;
     let job = Job::new("legacy cache physical limit");
-    let fresh = recover(
+    let fresh = recover_flow(
         &mut fresh_case,
-        RecoveryCaseKind::Flow,
         &fresh_scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: Some(&job),
-            options: &options,
-        },
+        &options,
+        Some(&cache),
+        Some(&job),
     )?;
 
     assert!(fresh.coverage.is_complete());
@@ -128,27 +107,11 @@ fn null_snapshot_metadata_is_not_treated_as_a_legacy_entry() -> Result<(), Box<d
     let temporary = tempfile::tempdir()?;
     let cache = open_cache(temporary.path())?;
     let options = RecoveryOptions::default();
-    let (mut previous_case, scope) = case_and_scope(b"4142", 15)?;
-    let previous_result = recover(
-        &mut previous_case,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: None,
-            job: None,
-            options: &options,
-        },
-    )?;
-    let key = recovery_key(RecoveryCaseKind::Flow, &scope, &options)?;
-    let lease = cache.lease(&key)?;
-    fs::write(
-        lease.directory().join("case.json"),
-        previous_case.to_json()?,
-    )?;
+    let (_case, previous_result, lease) = legacy_json_fixture(&cache, &options, 15)?;
     let metadata = json!({
         "coverage": &previous_result.coverage,
         "omissions": &previous_result.omissions,
+        "task_dispositions": &previous_result.task_dispositions,
         "case_storage_format": null,
         "case_snapshot_usage": null,
     });
@@ -156,16 +119,12 @@ fn null_snapshot_metadata_is_not_treated_as_a_legacy_entry() -> Result<(), Box<d
 
     let (mut fresh_case, fresh_scope) = case_and_scope(b"4142", 15)?;
     let job = Job::new("null snapshot format metadata");
-    let _fresh = recover(
+    let _fresh = recover_flow(
         &mut fresh_case,
-        RecoveryCaseKind::Flow,
         &fresh_scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: Some(&job),
-            options: &options,
-        },
+        &options,
+        Some(&cache),
+        Some(&job),
     )?;
     let snapshot = job.snapshot()?;
     assert_eq!(snapshot.counters.get(&Counter::CacheHits), Some(&0));
@@ -184,17 +143,7 @@ fn cached_case_with_inaccurate_snapshot_usage_is_rejected_and_recomputed()
     let cache = open_cache(temporary.path())?;
     let options = RecoveryOptions::default();
     let (mut first_case, scope) = case_and_scope(b"4142", 19)?;
-    let first = recover(
-        &mut first_case,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: None,
-            options: &options,
-        },
-    )?;
+    let first = recover_flow(&mut first_case, &scope, &options, Some(&cache), None)?;
 
     let key = recovery_key(RecoveryCaseKind::Flow, &scope, &options)?;
     store_case_with_inaccurate_snapshot_usage(&cache, &key, &first_case, &first, &options)?;
@@ -204,16 +153,12 @@ fn cached_case_with_inaccurate_snapshot_usage_is_rejected_and_recomputed()
     let (mut strict_case, strict_scope) = case_and_scope(b"4142", 19)?;
     let strict_job = Job::new("strict corrupt cache check");
     assert!(
-        recover(
+        recover_flow(
             &mut strict_case,
-            RecoveryCaseKind::Flow,
             &strict_scope,
-            &RecoveryContext {
-                memory: None,
-                cache: Some(&cache),
-                job: Some(&strict_job),
-                options: &strict,
-            },
+            &strict,
+            Some(&cache),
+            Some(&strict_job)
         )
         .is_err()
     );
@@ -221,16 +166,12 @@ fn cached_case_with_inaccurate_snapshot_usage_is_rejected_and_recomputed()
 
     let job = Job::new("repair corrupt cache entry");
     let (mut fresh_case, fresh_scope) = case_and_scope(b"4142", 19)?;
-    let recomputed = recover(
+    let recomputed = recover_flow(
         &mut fresh_case,
-        RecoveryCaseKind::Flow,
         &fresh_scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: Some(&job),
-            options: &options,
-        },
+        &options,
+        Some(&cache),
+        Some(&job),
     )?;
 
     assert_eq!(recomputed.coverage.flow_cases, 1);
@@ -264,21 +205,12 @@ fn unknown_snapshot_format_is_rejected_instead_of_counted_as_a_hit() -> Result<(
     let cache = open_cache(temporary.path())?;
     let options = RecoveryOptions::default();
     let (mut source_case, scope) = case_and_scope(b"4142", 21)?;
-    let result = recover(
-        &mut source_case,
-        RecoveryCaseKind::Flow,
-        &scope,
-        &RecoveryContext {
-            memory: None,
-            cache: None,
-            job: None,
-            options: &options,
-        },
-    )?;
+    let result = recover_flow(&mut source_case, &scope, &options, None, None)?;
     let key = recovery_key(RecoveryCaseKind::Flow, &scope, &options)?;
     let metadata = json!({
         "coverage": result.coverage,
         "omissions": result.omissions,
+        "task_dispositions": result.task_dispositions,
         "case_storage_format": 77,
         "case_snapshot_usage": {
             "graph_bytes": 0,
@@ -290,16 +222,12 @@ fn unknown_snapshot_format_is_rejected_instead_of_counted_as_a_hit() -> Result<(
 
     let (mut fresh_case, fresh_scope) = case_and_scope(b"4142", 21)?;
     let job = Job::new("unsupported recovery snapshot format");
-    let fresh = recover(
+    let fresh = recover_flow(
         &mut fresh_case,
-        RecoveryCaseKind::Flow,
         &fresh_scope,
-        &RecoveryContext {
-            memory: None,
-            cache: Some(&cache),
-            job: Some(&job),
-            options: &options,
-        },
+        &options,
+        Some(&cache),
+        Some(&job),
     )?;
 
     assert!(fresh.coverage.is_complete());

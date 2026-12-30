@@ -2,6 +2,34 @@ use super::*;
 use l2_workbench::job::{CacheFallbackKind, CacheStage};
 
 #[test]
+fn interruption_distinguishes_cache_policy_from_saved_work() -> Result<(), Box<dyn Error>> {
+    for (disabled, eligible, storage) in [
+        (true, true, "disposable"),
+        (false, false, "disposable"),
+        (false, true, "shared_cache"),
+    ] {
+        let options = RecoveryOptions {
+            no_cache: disabled,
+            progress: ProgressMode::Json,
+            ..RecoveryOptions::default()
+        };
+        let mut output = Vec::new();
+        write_interruption(&mut output, &options, eligible, None)?;
+        let line: serde_json::Value = serde_json::from_slice(&output)?;
+        assert_eq!(line.get("storage"), Some(&serde_json::json!(storage)));
+        assert_eq!(line.get("exit_status"), Some(&serde_json::json!(130)));
+        assert_eq!(line.get("resumable"), Some(&serde_json::json!(false)));
+        let message = line
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("message")?;
+        assert_eq!(message.contains("shared cache"), storage == "shared_cache");
+        assert!(!message.contains("--resume"));
+    }
+    Ok(())
+}
+
+#[test]
 fn recovery_operation_uses_the_budget_observed_by_its_job() -> Result<(), Box<dyn Error>> {
     let options = RecoveryOptions {
         progress: ProgressMode::Never,

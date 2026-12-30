@@ -38,7 +38,8 @@ mod html_report;
 mod input;
 mod inspect;
 mod interfaces;
-#[cfg(any(feature = "workbench", feature = "playbook"))]
+#[cfg(feature = "workbench")]
+mod investigation;
 mod io_writers;
 mod json;
 #[cfg(feature = "workbench")]
@@ -170,7 +171,13 @@ fn execute(
         #[cfg(all(target_os = "linux", feature = "daemon"))]
         Command::Daemon(options) => daemon::run(options).map(|()| RunOutcome::Completed),
         #[cfg(feature = "workbench")]
+        Command::Investigation(args) => investigation::manage(args, output),
+        #[cfg(feature = "workbench")]
         Command::Export(options) => extract_capture(options, output),
+        #[cfg(feature = "workbench")]
+        Command::VerifyExtract(options) => {
+            result_directory::verify_extract(options, output).map(completion_outcome)
+        }
         #[cfg(feature = "workbench")]
         Command::Refine(options) => refine_file(options, output),
         #[cfg(feature = "workbench")]
@@ -212,7 +219,7 @@ fn execute(
         #[cfg(feature = "workbench")]
         Command::CaptureTcp(options) => Ok(completion_outcome(capture_tcp::run(options, output)?)),
         #[cfg(feature = "workbench")]
-        Command::Workbench(command) => Ok(completion_outcome(workbench::run(command, output)?)),
+        Command::Workbench(command) => workbench_outcome(workbench::run(command, output)),
         Command::Assess(options) => assess(options, output, destination),
         Command::BaselineCreate {
             capture,
@@ -236,9 +243,24 @@ fn extract_capture(
     options: &arguments::ExportOptions,
     output: &mut impl Write,
 ) -> Result<RunOutcome, Box<dyn Error>> {
-    recovery_job::run(&options.recovery, "capture extraction", |job| {
-        export::run_with_job(options, output, job)
-    })
+    // Resolve a saved plan before creating the job's memory budget
+    let mut resolved = options.clone();
+    let workspace = export::Workspace::prepare(&mut resolved)?;
+    // Leave the frozen analysis settings intact for keys, policy and resume
+    let mut execution = resolved.recovery.clone();
+    execution.memory_limit = resolved.working_memory();
+    let outcome = recovery_job::run(&execution, "capture extraction", |job| {
+        export::run_with_job(&resolved, output, job, workspace.as_ref())
+    })?;
+    if outcome == RunOutcome::Interrupted {
+        let _ = recovery_job::write_interruption(
+            &mut io::stderr().lock(),
+            &execution,
+            resolved.capture != Path::new("-"),
+            workspace.as_ref(),
+        );
+    }
+    Ok(outcome)
 }
 
 #[cfg(feature = "workbench")]
@@ -246,9 +268,18 @@ fn refine_file(
     options: &arguments::RefineOptions,
     output: &mut impl Write,
 ) -> Result<RunOutcome, Box<dyn Error>> {
-    recovery_job::run(&options.recovery, "file refinement", |job| {
+    let outcome = recovery_job::run(&options.recovery, "file refinement", |job| {
         refine::run_with_job(options, output, job)
-    })
+    })?;
+    if outcome == RunOutcome::Interrupted {
+        let _ = recovery_job::write_interruption(
+            &mut io::stderr().lock(),
+            &options.recovery,
+            !options.dry_run,
+            None,
+        );
+    }
+    Ok(outcome)
 }
 
 fn validate_policy(path: &Path, output: &mut impl Write) -> Result<RunOutcome, Box<dyn Error>> {
@@ -322,6 +353,18 @@ fn compare_baseline(
     };
     baseline::render_comparison(&comparison, output)?;
     Ok(outcome)
+}
+
+#[cfg(feature = "workbench")]
+fn workbench_outcome(result: Result<bool, Box<dyn Error>>) -> Result<RunOutcome, Box<dyn Error>> {
+    match result {
+        Err(error) if recovery_job::is_cancellation(error.as_ref()) => {
+            // Durable jobs print their own resume command only after committing a plan
+            let _ = writeln!(io::stderr().lock(), "Interrupted (exit status 130).");
+            Ok(RunOutcome::Interrupted)
+        }
+        other => other.map(completion_outcome),
+    }
 }
 
 const fn completion_outcome(complete: bool) -> RunOutcome {
@@ -413,13 +456,15 @@ fn print_parse_error(error: &clap::Error) -> ExitCode {
         let _ = write!(io::stdout().lock(), "{error}");
         return ExitCode::SUCCESS;
     }
-    let success = matches!(
-        error.kind(),
-        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-    );
+    if error.kind() == ErrorKind::DisplayVersion {
+        // Share the executable identity with the version command without
+        // hashing the binary during normal argument parsing
+        let _ = build_info::run(false, false, false, &mut io::stdout().lock());
+        return ExitCode::SUCCESS;
+    }
     // A closed diagnostic stream does not turn a usage error into success
     let _ = error.print();
-    if success {
+    if error.kind() == ErrorKind::DisplayHelp {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(2)
@@ -485,6 +530,7 @@ fn main() -> ExitCode {
 fn structured_progress(command: &Command) -> bool {
     match command {
         Command::Export(options) => options.recovery.progress == arguments::ProgressMode::Json,
+        Command::VerifyExtract(options) => options.json,
         Command::Refine(options) => options.recovery.progress == arguments::ProgressMode::Json,
         _ => false,
     }

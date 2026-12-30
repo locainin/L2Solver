@@ -1,17 +1,24 @@
 //! Index per-Case nodes and extract native and recovered byte artifacts
 
+mod paged;
+use paged::collect_graph_artifacts_with_context;
+#[cfg(test)]
+#[path = "../../../tests/export/collection/paged.rs"]
+mod tests;
+
 use super::super::{
     artifact_collection::ArtifactCollection,
+    evidence::EvidenceInput,
     media,
     provenance::{
         ArtifactPublication, ArtifactSelection, ArtifactSourceContext, CohortArtifactContextIndex,
         artifact_provenance, carved_source_ranges, selected_artifact_source_ranges,
     },
 };
-use crate::workbench;
+use crate::workbench::{self, artifact_export::ArtifactGraph};
 use l2_workbench::{
-    evidence::{Case, EvidenceStatus, Node},
-    job::{MemoryBudget, MemoryClass, MemoryError, MemoryLease},
+    evidence::{EvidenceStatus, Node},
+    job::{Job, MemoryBudget, MemoryClass, MemoryError, MemoryLease},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -21,7 +28,8 @@ use std::{
 
 pub(super) fn collect_case_artifacts(
     collection: &mut ArtifactCollection,
-    case: &Case,
+    input: EvidenceInput<'_>,
+    job: Option<&Job>,
     flow: &l2_workbench::store::Flow,
     case_id: Option<&str>,
     case_scope: &serde_json::Value,
@@ -35,11 +43,25 @@ pub(super) fn collect_case_artifacts(
         case_id: case_id.map(str::to_owned),
         case_scope: case_scope.clone(),
     };
-    collect_case_artifacts_with_context(collection, case, memory, |_, _| Ok(context.clone()))
+    match input {
+        EvidenceInput::Resident(case) => collect_case_artifacts_with_context(
+            collection,
+            case,
+            memory,
+            |_, _| Ok(context.clone()),
+        ),
+        EvidenceInput::Stored(graph) => {
+            collect_graph_artifacts_with_context(collection, graph, memory, job, &mut |_, _| {
+                Ok(context.clone())
+            })
+        }
+    }
 }
 
 pub(in crate::export) fn collect_cohort_artifacts(
     collection: &mut ArtifactCollection,
+    input: EvidenceInput<'_>,
+    job: Option<&Job>,
     cohort: &workbench::full_source::CohortAnalysis,
     case_id: Option<&str>,
     case_scope: &serde_json::Value,
@@ -47,16 +69,27 @@ pub(in crate::export) fn collect_cohort_artifacts(
 ) -> Result<(), Box<dyn Error>> {
     // Native and recovered artifacts share this collection-scoped lookup
     let context_index = CohortArtifactContextIndex::new(cohort, memory)?;
-    collect_case_artifacts_with_context(collection, &cohort.result.case, memory, |node, case| {
+    let mut context = |node: &Node, case: &dyn ArtifactGraph| {
         context_index.for_node(node, case, case_id, case_scope)
-    })
+    };
+    match input {
+        EvidenceInput::Resident(case) => {
+            collect_case_artifacts_with_context(collection, case, memory, context)
+        }
+        EvidenceInput::Stored(graph) => {
+            collect_graph_artifacts_with_context(collection, graph, memory, job, &mut context)
+        }
+    }
 }
 
 pub(in crate::export) fn collect_case_artifacts_with_context(
     collection: &mut ArtifactCollection,
-    case: &Case,
+    case: &dyn ArtifactGraph,
     memory: Option<&MemoryBudget>,
-    mut context_for_node: impl FnMut(&Node, &Case) -> Result<ArtifactSourceContext, Box<dyn Error>>,
+    mut context_for_node: impl FnMut(
+        &Node,
+        &dyn ArtifactGraph,
+    ) -> Result<ArtifactSourceContext, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut index = CaseArtifactIndex::new(case, memory)?;
     collect_native_case_artifacts(collection, &mut index, memory, &mut context_for_node)?;
@@ -64,19 +97,26 @@ pub(in crate::export) fn collect_case_artifacts_with_context(
     collect_selected_case_artifacts(collection, &mut index, memory, &mut context_for_node)
 }
 
+// Only scan contiguous data and already assembled objects, never adjacent packets
+fn scan_embedded(node: &Node) -> bool {
+    matches!(
+        node.kind.as_str(),
+        "tcp_byte_run" | "udp_payload" | "http_body" | "ftp_data_candidate" | "record_object"
+    )
+}
+
 fn collect_embedded_files(
     collection: &mut ArtifactCollection,
     index: &CaseArtifactIndex<'_>,
     memory: Option<&MemoryBudget>,
-    context_for_node: &mut impl FnMut(&Node, &Case) -> Result<ArtifactSourceContext, Box<dyn Error>>,
+    context_for_node: &mut impl FnMut(
+        &Node,
+        &dyn ArtifactGraph,
+    ) -> Result<ArtifactSourceContext, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let case = index.case;
     for node in case.nodes() {
-        // Only scan contiguous data and already assembled objects, never adjacent packets
-        if !matches!(
-            node.kind.as_str(),
-            "tcp_byte_run" | "udp_payload" | "http_body" | "ftp_data_candidate" | "record_object"
-        ) {
+        if !scan_embedded(node) {
             continue;
         }
         collect_node_files(collection, index, node, None, memory, context_for_node)?;
@@ -90,7 +130,10 @@ fn collect_node_files(
     node: &Node,
     archive: Option<&serde_json::Value>,
     memory: Option<&MemoryBudget>,
-    context_for_node: &mut impl FnMut(&Node, &Case) -> Result<ArtifactSourceContext, Box<dyn Error>>,
+    context_for_node: &mut impl FnMut(
+        &Node,
+        &dyn ArtifactGraph,
+    ) -> Result<ArtifactSourceContext, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let case = index.case;
     let Some(blob) = node.blob.as_deref().and_then(|id| case.blob(id)) else {
@@ -166,7 +209,7 @@ fn collect_node_files(
 }
 
 pub(in crate::export) struct CaseArtifactIndex<'a> {
-    pub(in crate::export) case: &'a Case,
+    pub(in crate::export) case: &'a dyn ArtifactGraph,
     signature_candidates: Option<Vec<(u64, &'a Node)>>,
     mapping_receipts_by_output: Vec<(u64, &'a Node)>,
     // Index storage drops before its shared charge
@@ -175,7 +218,7 @@ pub(in crate::export) struct CaseArtifactIndex<'a> {
 
 impl<'a> CaseArtifactIndex<'a> {
     pub(in crate::export) fn new(
-        case: &'a Case,
+        case: &'a dyn ArtifactGraph,
         budget: Option<&MemoryBudget>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut memory = budget
@@ -271,7 +314,7 @@ impl<'a> CaseArtifactIndex<'a> {
 }
 
 fn signature_candidates<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     memory: &mut Option<MemoryLease>,
 ) -> Result<Vec<(u64, &'a Node)>, Box<dyn Error>> {
     let mut candidates = Vec::new();
@@ -299,7 +342,10 @@ fn collect_native_case_artifacts(
     collection: &mut ArtifactCollection,
     index: &mut CaseArtifactIndex<'_>,
     memory: Option<&MemoryBudget>,
-    context_for_node: &mut impl FnMut(&Node, &Case) -> Result<ArtifactSourceContext, Box<dyn Error>>,
+    context_for_node: &mut impl FnMut(
+        &Node,
+        &dyn ArtifactGraph,
+    ) -> Result<ArtifactSourceContext, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let case = index.case;
     for node in case.nodes() {
@@ -338,7 +384,10 @@ fn collect_selected_case_artifacts(
     collection: &mut ArtifactCollection,
     index: &mut CaseArtifactIndex<'_>,
     memory: Option<&MemoryBudget>,
-    context_for_node: &mut impl FnMut(&Node, &Case) -> Result<ArtifactSourceContext, Box<dyn Error>>,
+    context_for_node: &mut impl FnMut(
+        &Node,
+        &dyn ArtifactGraph,
+    ) -> Result<ArtifactSourceContext, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let case = index.case;
     let selected_artifacts = workbench::artifact_export::select_artifacts(case, memory)?;
@@ -353,111 +402,139 @@ fn collect_selected_case_artifacts(
         })
         .collect::<HashMap<_, _>>();
     for artifact in selected_artifacts.iter() {
-        let format = media::whole(artifact.bytes());
-        for selected_origin in artifact.provenance() {
-            let node = case
-                .node(selected_origin.id)
-                .ok_or("recovered artifact provenance references a missing node")?;
-            let selection = selection_details(
-                selected_origin,
-                artifact.file_name(),
-                node,
-                case,
-                &archive_member_paths,
+        for origin in artifact.provenance() {
+            collect_selected_origin(
+                collection,
+                index,
+                memory,
+                context_for_node,
+                &SelectedOrigin {
+                    node_id: origin.id,
+                    file_name: artifact.file_name(),
+                    details: artifact.selection_details(origin)?,
+                },
+                |id| Ok(archive_member_paths.get(&id).map(|path| (*path).to_owned())),
             )?;
-            // Scan only selected archive members so unvalidated member nodes stay private
-            if format.is_none() && selected_origin.archive_path.is_some() {
-                collect_node_files(
-                    collection,
-                    index,
-                    node,
-                    Some(&selection),
-                    memory,
-                    context_for_node,
-                )?;
-            }
-            let number = collection.next_file_number()?;
-            let context = context_for_node(node, case)?;
-            let mut source_ranges =
-                selected_artifact_source_ranges(selected_origin, index, memory)?;
-            let selection = ArtifactSelection {
-                details: selection,
-                source_ranges: std::mem::take(&mut source_ranges.ranges),
-            };
-            let origin = artifact_provenance(
-                "recovered_artifact",
-                &context,
-                Some(node),
-                media::note(
-                    artifact.bytes(),
-                    format,
-                    selected_origin.archive_path.as_deref(),
-                ),
-                Some(selection),
-                index.signatures_for(node.id, context.case_id.is_some())?,
-                ArtifactPublication { case, memory },
-            )?;
-            let name = format.map_or_else(
-                || recovered_file_name(number, artifact.file_name()),
-                |extension| format!("{number:06}-recovered.{extension}"),
-            );
-            collection.add_bytes(artifact.bytes(), &name, &origin, memory)?;
         }
     }
     Ok(())
 }
 
-fn selection_details(
-    origin: &workbench::artifact_export::ArtifactProvenance,
-    selected_name: &str,
-    node: &Node,
-    case: &Case,
-    member_paths: &HashMap<u64, &str>,
-) -> Result<serde_json::Value, Box<dyn Error>> {
-    let mut details = serde_json::to_value(origin)?;
+struct SelectedOrigin<'a> {
+    node_id: u64,
+    file_name: &'a str,
+    details: serde_json::Value,
+}
+
+fn collect_selected_origin(
+    collection: &mut ArtifactCollection,
+    index: &mut CaseArtifactIndex<'_>,
+    memory: Option<&MemoryBudget>,
+    context_for_node: &mut impl FnMut(
+        &Node,
+        &dyn ArtifactGraph,
+    ) -> Result<ArtifactSourceContext, Box<dyn Error>>,
+    origin: &SelectedOrigin<'_>,
+    path: impl Fn(u64) -> Result<Option<String>, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let case = index.case;
+    let node = case
+        .node(origin.node_id)
+        .ok_or("missing recovered artifact node")?;
+    let bytes = &node
+        .blob
+        .as_deref()
+        .and_then(|id| case.blob(id))
+        .ok_or("missing recovered artifact blob")?
+        .bytes;
+    let format = media::whole(bytes);
+    let archive_path = origin
+        .details
+        .get("archive_path")
+        .and_then(serde_json::Value::as_str);
+    let mut details = origin.details.clone();
     let fields = details
         .as_object_mut()
         .ok_or("invalid artifact selection")?;
-    fields.insert("selected_file_name".to_owned(), selected_name.into());
-    if origin.archive_path.is_some()
+    fields.insert("selected_file_name".to_owned(), origin.file_name.into());
+    if archive_path.is_some()
         && let Some(parent_id) = node
             .details
             .get("archive_node")
             .and_then(serde_json::Value::as_u64)
-        && let Some(parent) = case.node(parent_id)
+        && let Some(parent) = case.resolve(parent_id)?
     {
         fields.insert(
             "archive_parent".to_owned(),
             serde_json::json!({
                 "node_id": parent_id,
                 "kind": parent.kind,
-                "member_path": archive_member_ancestor_path(parent_id, case, member_paths),
+                "member_path": archive_member_ancestor_path(parent_id, case, path)?,
             }),
         );
     }
-    Ok(details)
+    // Scan only selected archive members so unvalidated member nodes stay private
+    if format.is_none() && archive_path.is_some() {
+        collect_node_files(
+            collection,
+            index,
+            node,
+            Some(&details),
+            memory,
+            context_for_node,
+        )?;
+    }
+    let number = collection.next_file_number()?;
+    let context = context_for_node(node, case)?;
+    let validation = details
+        .get("validation_evidence_node")
+        .and_then(serde_json::Value::as_u64);
+    let mut ranges = selected_artifact_source_ranges((node.id, validation), index, memory)?;
+    let selection = ArtifactSelection {
+        details,
+        source_ranges: std::mem::take(&mut ranges.ranges),
+    };
+    let provenance = artifact_provenance(
+        "recovered_artifact",
+        &context,
+        Some(node),
+        media::note(bytes, format, archive_path),
+        Some(selection),
+        index.signatures_for(node.id, context.case_id.is_some())?,
+        ArtifactPublication { case, memory },
+    )?;
+    let name = format.map_or_else(
+        || recovered_file_name(number, origin.file_name),
+        |extension| format!("{number:06}-recovered.{extension}"),
+    );
+    collection.add_bytes(bytes, &name, &provenance, memory)?;
+    Ok(())
 }
 
-pub(super) fn archive_member_ancestor_path<'a>(
+pub(super) fn archive_member_ancestor_path(
     node_id: u64,
-    case: &Case,
-    archive_member_paths: &HashMap<u64, &'a str>,
-) -> Option<&'a str> {
+    case: &dyn ArtifactGraph,
+    path: impl Fn(u64) -> Result<Option<String>, Box<dyn Error>>,
+) -> Result<Option<String>, Box<dyn Error>> {
     let mut current_id = node_id;
     let mut visited = HashSet::new();
-    loop {
-        if !visited.insert(current_id) {
-            return None;
+    while visited.insert(current_id) {
+        if let Some(path) = path(current_id)? {
+            return Ok(Some(path));
         }
-        if let Some(path) = archive_member_paths.get(&current_id) {
-            return Some(*path);
-        }
-        let node = case.node(current_id)?;
-        current_id = node
+        let Some(parent) = case.resolve(current_id)? else {
+            break;
+        };
+        let Some(input) = parent
             .details
             .get("input_node")
-            .and_then(serde_json::Value::as_u64)?;
+            .and_then(serde_json::Value::as_u64)
+        else {
+            break;
+        };
+        current_id = input;
     }
+    Ok(None)
 }
 
 fn native_category(node: &Node) -> &'static str {

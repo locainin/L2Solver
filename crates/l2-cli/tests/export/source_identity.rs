@@ -9,6 +9,26 @@ use crate::workbench::{
 use l2_workbench::{sha256, tshark::SourceIdentity};
 
 #[test]
+fn cancellation_during_capture_hashing_is_typed() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::arguments::{Command, parse_from};
+    let temp = tempfile::NamedTempFile::new()?;
+    let Command::Export(mut options) = parse_from(["l2solver", "extract", "input"])? else {
+        return Err("expected extraction".into());
+    };
+    options.capture = temp.path().to_owned();
+    let job = l2_workbench::job::Job::new("capture identity");
+    job.request_cancel();
+    let error = super::session::identity(&options, &job)
+        .err()
+        .ok_or("cancelled input was accepted")?;
+    assert!(
+        crate::recovery_job::is_cancellation(error.as_ref()),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn capture_identity_comparison() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = b"capture bytes";
     let digest = sha256(bytes);

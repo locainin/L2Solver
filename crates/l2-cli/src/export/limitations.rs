@@ -6,29 +6,16 @@ use super::{
         flow_reconstruction_coverage, tshark_is_complete,
     },
     evidence::EvidenceCoverage,
-    summary::{Summary, summary_text, write_reconstruction_omissions},
+    summary::{Summary, summary_text, write_reconstruction_omissions, write_recovery_coverage},
 };
 use crate::workbench;
-use serde::Serialize;
+use rusqlite::{Connection, params};
 use std::{
-    collections::BTreeMap,
     error::Error,
     fs::{self, File},
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
-
-#[derive(serde::Deserialize, Serialize)]
-struct Limitation {
-    flow_id: Option<i64>,
-    message: String,
-}
-
-#[derive(Clone, Copy, Default)]
-struct StaticCaseLimitationCoverage {
-    flow_cases: u64,
-    cohort_cases: u64,
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum CaseLimitationOrigin<'a> {
@@ -38,54 +25,62 @@ pub(super) enum CaseLimitationOrigin<'a> {
 
 pub(super) struct LimitationSpool {
     path: PathBuf,
-    file: BufWriter<File>,
+    db: Connection,
     pub(super) count: u64,
     pub(super) blocking_count: u64,
-    static_case_limitations: BTreeMap<String, StaticCaseLimitationCoverage>,
 }
 
 impl LimitationSpool {
-    pub(super) fn new(staging: &Path) -> io::Result<Self> {
-        let path = staging.join(".l2solver-limitations.jsonl");
-        let file = BufWriter::new(File::options().write(true).create_new(true).open(&path)?);
+    pub(super) fn new(staging: &Path) -> Result<Self, Box<dyn Error>> {
+        // Keep the disposable index in the staging directory. Only the published
+        // report and original evidence records survive a successful export
+        let path = staging.join(".l2solver-limitations.sqlite");
+        File::create_new(&path)?;
+        let db = Connection::open(&path)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF;
+             PRAGMA cache_size=-512;
+             PRAGMA journal_mode=OFF;
+             PRAGMA synchronous=OFF;
+             CREATE TABLE issues(blocking INTEGER, flow INTEGER, message TEXT) STRICT;
+             CREATE TABLE reasons(id INTEGER PRIMARY KEY, message TEXT UNIQUE) STRICT;
+             CREATE TABLE affected(
+                reason INTEGER, ordinal INTEGER, flow INTEGER, cohort TEXT, seen INTEGER DEFAULT 1,
+                PRIMARY KEY(reason, ordinal)
+             ) WITHOUT ROWID, STRICT;
+             BEGIN;",
+        )?;
         Ok(Self {
             path,
-            file,
+            db,
             count: 0,
             blocking_count: 0,
-            static_case_limitations: BTreeMap::new(),
         })
     }
 
     pub(super) fn push_case_limitation(
         &mut self,
+        ordinal: u64,
         origin: CaseLimitationOrigin<'_>,
         message: &str,
     ) -> Result<(), Box<dyn Error>> {
-        if let Some(static_message) = static_case_limitation(message) {
-            if !self.static_case_limitations.contains_key(static_message) {
-                self.count = coverage_add(self.count, 1)?;
-            }
-            let coverage = self
-                .static_case_limitations
-                .entry(static_message.to_owned())
-                .or_default();
-            let counter = match origin {
-                CaseLimitationOrigin::Flow(_) => &mut coverage.flow_cases,
-                CaseLimitationOrigin::Cohort(_) => &mut coverage.cohort_cases,
-            };
-            *counter = coverage_add(*counter, 1)?;
-            return Ok(());
-        }
-
-        match origin {
-            CaseLimitationOrigin::Flow(flow_id) => {
-                self.push_with_impact(Some(flow_id), message.to_owned(), false)
-            }
-            CaseLimitationOrigin::Cohort(label) => {
-                self.push_with_impact(None, format!("{label}: {message}"), false)
-            }
-        }
+        let (flow, cohort) = match origin {
+            CaseLimitationOrigin::Flow(id) => (Some(id), None),
+            CaseLimitationOrigin::Cohort(label) => (None, Some(label)),
+        };
+        // Match the full reason, never its escaped display or a truncated prefix
+        self.db
+            .prepare_cached("INSERT INTO reasons(message) VALUES (?) ON CONFLICT DO NOTHING")?
+            .execute([message])?;
+        self.db
+            .prepare_cached(
+                "INSERT INTO affected(reason, ordinal, flow, cohort)
+             SELECT id, ?2, ?3, ?4 FROM reasons WHERE message=?1
+             ON CONFLICT(reason, ordinal) DO UPDATE SET seen=seen+1",
+            )?
+            .execute(params![message, ordinal, flow, cohort])?;
+        self.count = coverage_add(self.count, 1)?;
+        Ok(())
     }
 
     pub(super) fn push(
@@ -102,82 +97,142 @@ impl LimitationSpool {
         message: String,
         discovery_incomplete: bool,
     ) -> Result<(), Box<dyn Error>> {
-        serde_json::to_writer(&mut self.file, &Limitation { flow_id, message })?;
-        self.file.write_all(b"\n")?;
-        self.count = self
-            .count
-            .checked_add(1)
-            .ok_or("export limitation count overflow")?;
+        self.db
+            .prepare_cached("INSERT INTO issues VALUES (?, ?, ?)")?
+            .execute((discovery_incomplete, flow_id, message))?;
+        self.count = coverage_add(self.count, 1)?;
         if discovery_incomplete {
-            self.blocking_count = self
-                .blocking_count
-                .checked_add(1)
-                .ok_or("export discovery limitation count overflow")?;
+            self.blocking_count = coverage_add(self.blocking_count, 1)?;
         }
         Ok(())
     }
 
-    pub(super) fn write_to(&mut self, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
-        self.file.flush()?;
-        let mut rows = BufReader::new(File::open(&self.path)?);
-        let mut line = String::new();
-        while rows.read_line(&mut line)? != 0 {
-            let limitation: Limitation = serde_json::from_str(line.trim_end())?;
-            if let Some(flow_id) = limitation.flow_id {
+    pub(super) fn write_to(&self, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+        // Two sequential scans avoid sorting arbitrarily large diagnostics
+        let mut issues = self
+            .db
+            .prepare("SELECT flow, message FROM issues WHERE blocking=? ORDER BY rowid")?;
+        for (blocking, heading) in [
+            (true, "Blocking limitations"),
+            (false, "Scope and analysis notes"),
+        ] {
+            let mut rows = issues.query([blocking])?;
+            let mut first = true;
+            while let Some(row) = rows.next()? {
+                if first {
+                    writeln!(output, "\n{heading}")?;
+                    first = false;
+                }
+                write_issue(output, row.get(0)?, None, row.get_ref(1)?.as_str()?)?;
+            }
+        }
+        self.write_cases(output)
+    }
+
+    fn write_cases(&self, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
+        let mut reasons = self
+            .db
+            .prepare("SELECT id, message FROM reasons ORDER BY id")?;
+        let mut stats = self.db.prepare(
+            "SELECT count(*), count(flow), sum(seen), min(flow), min(cohort)
+             FROM affected WHERE reason=?",
+        )?;
+        let mut affected = self
+            .db
+            .prepare("SELECT ordinal FROM affected WHERE reason=? ORDER BY ordinal")?;
+        let mut rows = reasons.query([])?;
+        let mut first = true;
+        while let Some(row) = rows.next()? {
+            if first {
+                writeln!(output, "\nCase observations by reason")?;
                 writeln!(
                     output,
-                    "- Flow {flow_id}: {}",
-                    summary_text(&limitation.message)
+                    "Case ordinals match the header ordinal in {} for retained Cases.",
+                    super::evidence::SIDECAR_FILE_NAME
                 )?;
-            } else {
-                writeln!(output, "- {}", summary_text(&limitation.message))?;
+                first = false;
             }
-            line.clear();
-        }
-        for (message, coverage) in &self.static_case_limitations {
-            writeln!(
-                output,
-                "- Case limitation applies to {} flow Cases and {} cohort Cases: {}",
-                coverage.flow_cases,
-                coverage.cohort_cases,
-                summary_text(message)
-            )?;
+            let id: i64 = row.get(0)?;
+            let message = row.get_ref(1)?.as_str()?;
+            let mut counts = stats.query([id])?;
+            let stats = counts.next()?.ok_or("missing Case limitation counts")?;
+            let cases: u64 = stats.get(0)?;
+            let flows: u64 = stats.get(1)?;
+            let seen: u64 = stats.get(2)?;
+            if cases == 1 {
+                let cohort: Option<String> = stats.get(4)?;
+                write_issue(output, stats.get(3)?, cohort.as_deref(), message)?;
+            } else {
+                writeln!(
+                    output,
+                    "- {seen} observations: {}",
+                    message.escape_default()
+                )?;
+            }
+            write_ordinals(output, affected.query([id])?)?;
+            if cases > 1 {
+                write!(output, " ({flows} flow, {} cohort)", cases - flows)?;
+            }
+            if cases == 1 && seen > cases {
+                write!(output, " [{seen} observations]")?;
+            }
+            writeln!(output)?;
         }
         Ok(())
     }
 
     pub(super) fn remove(self) -> io::Result<()> {
-        drop(self.file);
+        drop(self.db);
         fs::remove_file(self.path)
     }
 }
 
-const STATIC_CASE_LIMITATIONS: &[&str] = &[
-    "This case contains explicitly selected original records; absence and event chains outside that selection remain unresolved",
-    "This selected record window preserves original source positions; absence, protocol state, and event chains outside the window remain unresolved",
-    "Capture order and header addresses do not establish ownership, delivery, causality, or malicious intent",
-    "Checksums, peer processing, decryption authenticity, and external credential acceptance are not validated",
-    "Fragment IDs and TCP tuples can be reused; reconstructed bytes are candidates and endpoint overlap policy is unresolved",
-    "Length fields, bit planes, capitalization, and timing are measurements; matching hypotheses are not protocol or covert-channel proof",
-    "Some capture evidence or analysis is incomplete; case limitations identify omitted or unsupported inputs",
-    "Evidence describes capture record order and does not establish ownership, delivery, cause, or intent",
-    "IP and Ethernet addresses are header claims at the capture point; routing, proxies, and spoofed fields can explain pairings",
-    "IP and transport checksums, DNS authenticity, and endpoint processing are not validated",
-    "Nonzero bytes after a declared length may be ordinary padding; FCS absence is a source declaration",
-    "Missing, dropped, unsupported, or omitted records cannot establish absence of an event",
-    "DNS matches describe retained outstanding queries; collisions stay ambiguous and unique matches consume their query",
-    "DNS address uses describe later destination co-occurrence; TTL validity, resolver caching, application use, and causality are unresolved",
-    "Exact tuple mismatches do not rule out NAT, proxies, protocol helpers, or omitted capture data",
-    "A correlated session is an observed endpoint and timing match, not proof that the FTP command was accepted or caused the session",
-    "This indexed flow selection includes supported unfragmented transport envelopes and captured TCP prefixes; raw fragments remain in the source and may require separate reconstruction",
-];
+fn write_issue(
+    output: &mut impl Write,
+    flow: Option<i64>,
+    cohort: Option<&str>,
+    message: &str,
+) -> io::Result<()> {
+    write!(output, "- ")?;
+    if let Some(id) = flow {
+        write!(output, "Flow {id}: ")?;
+    } else if let Some(label) = cohort {
+        write!(output, "{}: ", label.escape_default())?;
+    }
+    writeln!(output, "{}", message.escape_default())
+}
 
-fn static_case_limitation(message: &str) -> Option<&str> {
-    let is_source_quality = message.starts_with("Source sha256:")
-        && (message.contains(" acquisition quality is unverified (authority: ")
-            && message.ends_with("); analysis is scoped to captured bytes")
-            || message.ends_with("has unknown collection quality for one or more sections; analysis is scoped to captured bytes"));
-    (STATIC_CASE_LIMITATIONS.contains(&message) || is_source_quality).then_some(message)
+// Keep only the active run in memory and wrap sparse sets at range boundaries
+fn write_ordinals(
+    output: &mut impl Write,
+    mut rows: rusqlite::Rows<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let mut start: u64 = rows.next()?.ok_or("missing Case ordinal")?.get(0)?;
+    let mut end = start;
+    let mut column = 0;
+    write!(output, "  Case ordinals: ")?;
+    loop {
+        let next = rows.next()?.map(|row| row.get::<_, u64>(0)).transpose()?;
+        if next == Some(end + 1) {
+            end += 1;
+            continue;
+        }
+        write!(output, "{start}")?;
+        if end != start {
+            write!(output, "-{end}")?;
+        }
+        let Some(next) = next else { break };
+        column += 1;
+        if column == 10 {
+            write!(output, ",\n    ")?;
+            column = 0;
+        } else {
+            write!(output, ", ")?;
+        }
+        start = next;
+        end = next;
+    }
+    Ok(())
 }
 
 pub(super) fn add_source_limitations(
@@ -216,13 +271,19 @@ pub(super) fn add_source_limitations(
 
 pub(super) fn write_limitations(
     directory: &Path,
-    summary: &mut Summary<'_>,
+    summary: &Summary<'_>,
 ) -> Result<(), Box<dyn Error>> {
     if !limitations_required(summary) {
         return Ok(());
     }
     let mut output = BufWriter::new(File::create_new(directory.join("limitations.txt"))?);
     writeln!(output, "L2Solver capture export limitations")?;
+    writeln!(
+        output,
+        "Recovery omission entries: {}. Blocking limitations: {}.",
+        summary.discovery.recovery.omissions, summary.limitations.blocking_count
+    )?;
+    write_recovery_coverage(&mut output, &summary.discovery.recovery)?;
     write_flow_limitations(&mut output, summary)?;
     write_cohort_limitations(&mut output, summary)?;
     write_evidence_limitations(&mut output, summary.evidence)?;

@@ -9,7 +9,7 @@ pub use cache::{
 };
 pub use coverage::{
     FlowAnalysisCoverage, FullSourceCoverage, PerFlowCoverage, ReconstructionOmissionCoverage,
-    SourceCoverage,
+    SourceCoverage, sealed_selection_coverage,
 };
 #[cfg(test)]
 pub use coverage::{ReconstructionCaseOmissions, SupplementaryPageCoverage};
@@ -271,17 +271,22 @@ pub fn analyze_indexed_source(
 }
 
 /// Analyze one validated indexed source with optional persistent case caching
+#[cfg(test)]
 pub fn analyze_indexed_source_with_context(
     store: &Store,
     receipt: &IngestReceipt,
     options: IndexedAnalysisOptions,
     context: IndexedAnalysisContext<'_>,
-    visitor: impl FnMut(FullSourceItem) -> Result<(), Box<dyn Error>>,
+    mut visitor: impl FnMut(FullSourceItem) -> Result<(), Box<dyn Error>>,
 ) -> Result<FullSourceCoverage, Box<dyn Error>> {
-    // Validate before visiting flows so empty sources receive the same budget checks
-    Reconstructor::with_limits(options.limits)?;
-    let source = validate_indexed_receipt(store, receipt)?;
-    analyze_indexed_source_flows(store, receipt, source, options, context, visitor)
+    analyze_indexed_source_with_replay(
+        store,
+        receipt,
+        options,
+        context,
+        |_| Ok(None::<SelectionReplay<()>>),
+        |item, _| visitor(item),
+    )
 }
 
 fn validate_indexed_receipt(
@@ -292,14 +297,57 @@ fn validate_indexed_receipt(
     Ok(source_coverage(receipt))
 }
 
-fn analyze_indexed_source_flows(
+/// Exact capture-index inputs known before any native reconstruction
+#[derive(Clone, Copy)]
+pub enum IndexedSelection<'a> {
+    Flow(&'a Flow),
+    Page {
+        flow: &'a Flow,
+        page_index: u64,
+        first_packet: u32,
+        last_packet: u32,
+        selected_records: u64,
+    },
+    Cohort {
+        members: &'a [Flow],
+        split: bool,
+        selected_records: u64,
+    },
+}
+
+impl IndexedSelection<'_> {
+    pub const fn selected_records(self) -> u64 {
+        match self {
+            Self::Flow(flow) => flow.packets,
+            Self::Page {
+                selected_records, ..
+            }
+            | Self::Cohort {
+                selected_records, ..
+            } => selected_records,
+        }
+    }
+}
+
+/// A sealed selection can supply coverage without a native Case restore
+pub struct SelectionReplay<R> {
+    pub result: BuildResult,
+    pub coverage: PerFlowCoverage,
+    pub recovered: R,
+}
+
+/// Consult a validated recovery generation before reconstructing each selection
+pub fn analyze_indexed_source_with_replay<R>(
     store: &Store,
     receipt: &IngestReceipt,
-    source: SourceCoverage,
     options: IndexedAnalysisOptions,
     context: IndexedAnalysisContext<'_>,
-    mut visitor: impl FnMut(FullSourceItem) -> Result<(), Box<dyn Error>>,
+    mut replay: impl FnMut(IndexedSelection<'_>) -> Result<Option<SelectionReplay<R>>, Box<dyn Error>>,
+    mut visitor: impl FnMut(FullSourceItem, Option<R>) -> Result<(), Box<dyn Error>>,
 ) -> Result<FullSourceCoverage, Box<dyn Error>> {
+    // Validate before visiting flows so empty sources receive the same budget checks
+    Reconstructor::with_limits(options.limits)?;
+    let source = validate_indexed_receipt(store, receipt)?;
     let mut analysis = FlowAnalysisCoverage::default();
     analyze_indexed_flows(
         store,
@@ -307,23 +355,42 @@ fn analyze_indexed_source_flows(
         options,
         context,
         &mut analysis,
+        &mut replay,
         &mut visitor,
     )?;
 
     let mut cohort_reconstruction = ReconstructionOmissionCoverage::default();
     let cohort_analysis = if options.include_cohorts {
-        Some(
-            store.visit_ip_pair_cohort_analyses(options.limits, |analysis| {
-                cohort_reconstruction
-                    .record(reconstruction_case_omissions(&analysis.result.case)?)?;
-                visitor(FullSourceItem::Cohort(Box::new(CohortAnalysis {
-                    member_flows: analysis.member_flows,
-                    packet_flow_ids: analysis.packet_flow_ids,
-                    result: analysis.result,
-                    split: analysis.split,
-                })))
-            })?,
-        )
+        Some(store.visit_ip_pair_cohort_analyses_with_replay(
+            options.limits,
+            |members, split, selected_records| {
+                Ok(replay(IndexedSelection::Cohort {
+                    members,
+                    split,
+                    selected_records,
+                })?
+                .map(|hit| {
+                    (
+                        hit.result,
+                        hit.coverage.retained_records,
+                        (hit.coverage.reconstruction_omissions, hit.recovered),
+                    )
+                }))
+            },
+            |analysis, replayed| {
+                let state =
+                    record_reconstruction(&mut cohort_reconstruction, &analysis.result, replayed)?;
+                visitor(
+                    FullSourceItem::Cohort(Box::new(CohortAnalysis {
+                        member_flows: analysis.member_flows,
+                        packet_flow_ids: analysis.packet_flow_ids,
+                        result: analysis.result,
+                        split: analysis.split,
+                    })),
+                    state,
+                )
+            },
+        )?)
     } else {
         None
     };
@@ -335,13 +402,14 @@ fn analyze_indexed_source_flows(
     })
 }
 
-fn analyze_indexed_flows(
+fn analyze_indexed_flows<R>(
     store: &Store,
     receipt: &IngestReceipt,
     options: IndexedAnalysisOptions,
     context: IndexedAnalysisContext<'_>,
     analysis: &mut FlowAnalysisCoverage,
-    visitor: &mut impl FnMut(FullSourceItem) -> Result<(), Box<dyn Error>>,
+    replay: &mut impl FnMut(IndexedSelection<'_>) -> Result<Option<SelectionReplay<R>>, Box<dyn Error>>,
+    visitor: &mut impl FnMut(FullSourceItem, Option<R>) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut after = 0_i64;
 
@@ -362,53 +430,121 @@ fn analyze_indexed_flows(
             if flow.source_id != receipt.source_id {
                 return Err(invalid("indexed flow belongs to a different source"));
             }
-            let result = cache::investigate_flow(
-                store,
-                &receipt.source_id,
-                flow.id,
-                options.limits,
-                context,
-            )?;
-            let flow_coverage = per_flow_coverage(&flow, &result)?;
+            let (result, flow_coverage, recovered) =
+                if let Some(hit) = replay(IndexedSelection::Flow(&flow))? {
+                    (hit.result, hit.coverage, Some(hit.recovered))
+                } else {
+                    let result = cache::investigate_flow(
+                        store,
+                        &receipt.source_id,
+                        flow.id,
+                        options.limits,
+                        context,
+                    )?;
+                    let coverage = per_flow_coverage(&flow, &result)?;
+                    (result, coverage, None)
+                };
             add_flow_coverage(analysis, &flow_coverage)?;
-            let flow_id = flow.id;
             let retained_prefix_records = flow_coverage.retained_records;
             let has_post_prefix = flow_coverage.omitted_records != 0;
             let page_flow = has_post_prefix.then(|| flow.clone());
-            visitor(FullSourceItem::Flow(Box::new(FlowAnalysis {
-                flow,
-                result,
-                coverage: flow_coverage,
-            })))?;
+            visitor(
+                FullSourceItem::Flow(Box::new(FlowAnalysis {
+                    flow,
+                    result,
+                    coverage: flow_coverage,
+                })),
+                recovered,
+            )?;
             if let Some(page_flow) = page_flow {
-                let page_reconstruction =
-                    &mut analysis.supplementary_pages.reconstruction_omissions;
-                let page_coverage = store.visit_flow_pages_after_prefix(
-                    flow_id,
+                analyze_supplementary_pages(
+                    store,
+                    &page_flow,
                     retained_prefix_records,
                     options.limits,
-                    |page| {
-                        page_reconstruction
-                            .record(reconstruction_case_omissions(&page.result.case)?)?;
-                        visitor(FullSourceItem::FlowPage(Box::new(SupplementaryFlowPage {
-                            flow: page_flow.clone(),
-                            page_index: page.page_index,
-                            first_packet: page.first_packet,
-                            last_packet: page.last_packet,
-                            selected_records: page.selected_records,
-                            retained_records: page.retained_records,
-                            omitted_records: page.omitted_records,
-                            result: page.result,
-                        })))
-                    },
+                    &mut analysis.supplementary_pages,
+                    replay,
+                    visitor,
                 )?;
-                add_supplementary_page_coverage(&mut analysis.supplementary_pages, page_coverage)?;
             }
         }
         after = page_end;
     }
 
     Ok(())
+}
+
+fn analyze_supplementary_pages<R>(
+    store: &Store,
+    flow: &Flow,
+    retained: u64,
+    limits: Limits,
+    coverage: &mut coverage::SupplementaryPageCoverage,
+    replay: &mut impl FnMut(IndexedSelection<'_>) -> Result<Option<SelectionReplay<R>>, Box<dyn Error>>,
+    visitor: &mut impl FnMut(FullSourceItem, Option<R>) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let page_coverage = store.visit_flow_pages_after_prefix_with_replay(
+        flow.id,
+        retained,
+        limits,
+        |page_index, first_packet, last_packet, selected_records| {
+            let selection = IndexedSelection::Page {
+                flow,
+                page_index,
+                first_packet,
+                last_packet,
+                selected_records,
+            };
+            let Some(hit) = replay(selection)? else {
+                return Ok(None);
+            };
+            // Every admitted supplementary page retains its entire bounded selection
+            if hit.coverage.retained_records != selected_records || hit.result.complete {
+                return Err(invalid(
+                    "sealed flow page contradicts its independent selection",
+                ));
+            }
+            Ok(Some((
+                hit.result,
+                (hit.coverage.reconstruction_omissions, hit.recovered),
+            )))
+        },
+        |page, replayed| {
+            let state = record_reconstruction(
+                &mut coverage.reconstruction_omissions,
+                &page.result,
+                replayed,
+            )?;
+            visitor(
+                FullSourceItem::FlowPage(Box::new(SupplementaryFlowPage {
+                    flow: flow.clone(),
+                    page_index: page.page_index,
+                    first_packet: page.first_packet,
+                    last_packet: page.last_packet,
+                    selected_records: page.selected_records,
+                    retained_records: page.retained_records,
+                    omitted_records: page.omitted_records,
+                    result: page.result,
+                })),
+                state,
+            )
+        },
+    )?;
+    add_supplementary_page_coverage(coverage, page_coverage)
+}
+
+fn record_reconstruction<R>(
+    coverage: &mut ReconstructionOmissionCoverage,
+    result: &BuildResult,
+    replayed: Option<(coverage::ReconstructionCaseOmissions, R)>,
+) -> Result<Option<R>, Box<dyn Error>> {
+    if let Some((omissions, state)) = replayed {
+        coverage.record(omissions)?;
+        Ok(Some(state))
+    } else {
+        coverage.record(reconstruction_case_omissions(&result.case)?)?;
+        Ok(None)
+    }
 }
 
 fn invalid(message: &'static str) -> Box<dyn Error> {

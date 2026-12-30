@@ -413,7 +413,7 @@ fn artifact_summary_block(summary: &str, archive_member_path: &str) -> TestResul
     Ok(lines.get(start..end).ok_or("range")?.join("\n"))
 }
 
-fn decode_evidence_sidecar(dest: &Path) -> TestResult<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+pub(super) fn decode_evidence_sidecar(dest: &Path) -> TestResult<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let compressed = fs::read(dest.join("evidence.jsonl.gz"))?;
     let mut normalized = Vec::new();
     flate2::read::MultiGzDecoder::new(compressed.as_slice()).read_to_end(&mut normalized)?;

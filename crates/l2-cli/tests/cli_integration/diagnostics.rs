@@ -3,6 +3,35 @@ use serde_json::{Value, json};
 use std::{error::Error, process::Command};
 
 #[test]
+fn version_identifies_executable_bytes() -> Result<(), Box<dyn Error>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let binary = env!("CARGO_BIN_EXE_l2solver");
+    let mut file = std::fs::File::open(binary)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(buffer.get(..read).ok_or("invalid read size")?);
+    }
+    let expected = l2_core::hex::encode_hex(&hash.finalize());
+    for arg in ["--version", "version"] {
+        let output = Command::new(binary).arg(arg).output()?;
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout)?.contains(&expected));
+    }
+    let output = Command::new(binary).args(["version", "--json"]).output()?;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report.get("executable_sha256"), Some(&json!(expected)));
+    Ok(())
+}
+
+#[test]
 fn feature_inventory_matches_build() -> Result<(), Box<dyn Error>> {
     for args in [
         vec!["version", "--features", "--json"],

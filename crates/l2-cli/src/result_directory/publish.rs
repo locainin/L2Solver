@@ -1,8 +1,8 @@
 use super::{
-    ResultDirectory, ResultIdentity, ResultKind, bounded, manifest,
+    ResultDirectory, ResultIdentity, ResultKind, manifest,
     stamp::{OutputFileStamp, OutputHasher},
 };
-use l2_workbench::job::{Job, JobError, JobSnapshot, Phase, PhaseOutcome};
+use l2_workbench::job::{Job, JobError, Phase, PhaseOutcome};
 use l2_workbench::job::{
     RecoveryArtifactSample, RecoveryPublicationSample, RecoveryPublicationSourceBasis,
     RecoveryTransitionOutcome,
@@ -20,6 +20,7 @@ pub(super) fn publish<T>(
     identity: &ResultIdentity,
     job: &Job,
     writer: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
+    sealed: impl FnOnce(&Path, &T) -> Result<(), Box<dyn Error>>,
 ) -> Result<(T, Option<PathBuf>), Box<dyn Error>> {
     let super::ResultDirectory { path, kind, state } = directory;
     let capture = PublicationCapture {
@@ -41,15 +42,11 @@ pub(super) fn publish<T>(
     }
     job.check_cancelled()?;
 
-    let mut writer = Some(writer);
     let mut value = None;
     let write_stage = |staging: &Path| -> Result<(), Box<dyn Error>> {
-        let write = writer
-            .take()
-            .ok_or_else(|| io::Error::other("result writer was already consumed"))?;
-        value = Some(write_result_stage(
-            staging, kind, identity, job, write, &capture,
-        )?);
+        let result = write_result_stage(staging, kind, identity, job, writer, &capture)?;
+        sealed(staging, &result)?;
+        value = Some(result);
         Ok(())
     };
     let before_commit = || -> Result<(), Box<dyn Error>> {
@@ -195,7 +192,7 @@ fn write_result_stage<T>(
     capture.started.set(true);
     let parsed = manifest::parse_staged_manifest(staging, kind, job)?;
     validate_identity(identity, kind, parsed.source_identity_sha256.as_deref())?;
-    let file_names = manifest::staged_output_files(staging, kind, &parsed)?;
+    let file_names = manifest::staged_output_files(staging, &parsed)?;
     let output_files = {
         let mut hasher = OutputHasher::new(job);
         // Index the validated names once instead of scanning every artifact for each file
@@ -217,7 +214,7 @@ fn write_result_stage<T>(
             .collect::<io::Result<Vec<_>>>()?
     };
     // Capture the completed digest reads after releasing their scratch buffer
-    let snapshot = result_snapshot(job)?;
+    let snapshot = job.snapshot()?;
     let artifact = parsed.artifacts.first().and_then(|artifact| {
         output_files
             .iter()
@@ -263,25 +260,9 @@ fn write_result_stage<T>(
         job: snapshot,
         output_files,
     };
-    manifest::append_receipt(&staging.join("manifest.json"), &receipt, job)?;
+    manifest::append_receipt(&staging.join("manifest.json"), receipt, job)?;
     manifest::validate_staged_receipt(staging, kind, job)?;
     Ok(result)
-}
-
-fn result_snapshot(job: &Job) -> Result<JobSnapshot, Box<dyn Error>> {
-    let snapshot = job.snapshot()?;
-    if bounded::job_snapshot_fits(&snapshot, job.memory_budget())? {
-        return Ok(snapshot);
-    }
-    drop(snapshot);
-    for retain_cohorts in [true, false] {
-        // Each projection records details omitted solely from this receipt
-        let snapshot = job.result_snapshot(retain_cohorts)?;
-        if bounded::job_snapshot_fits(&snapshot, job.memory_budget())? {
-            return Ok(snapshot);
-        }
-    }
-    Err(io::Error::other("job snapshot exceeds the result receipt limits").into())
 }
 
 fn validate_identity(

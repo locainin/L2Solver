@@ -13,10 +13,10 @@ pub(super) use artifacts::{CaseArtifactIndex, collect_cohort_artifacts};
 use super::{
     artifact_collection::{ArtifactCollection, ArtifactLimits},
     coverage::{RecoveryCoverage, retention_limit_names},
-    evidence::EvidenceSidecar,
+    evidence::{EvidenceInput, EvidenceSidecar},
     limitations::{CaseLimitationOrigin, LimitationSpool, add_source_limitations},
     processing::{
-        CollectionPhases, PendingCase, RecoveredCase, batch_ready, process_case_batch,
+        self, CollectionPhases, PendingCase, RecoveredCase, batch_ready, process_case_batch,
         recovery_worker_count,
     },
     recovery_cache::{CachedRecovery, RecoveryContext},
@@ -27,7 +27,7 @@ use crate::{arguments::ExportOptions, workbench};
 use artifacts::archive_member_ancestor_path;
 use artifacts::collect_case_artifacts;
 use l2_workbench::{
-    evidence::Case,
+    evidence::{Case, GraphRead},
     job::{MemoryBudget, MemoryError, Phase},
     reconstruction::Limits,
     tshark::SourceIdentity,
@@ -46,6 +46,7 @@ struct CaseCollection<'a> {
     limitations: LimitationSpool,
     recovery: RecoveryCoverage,
     memory: Option<&'a MemoryBudget>,
+    job: Option<&'a l2_workbench::job::Job>,
 }
 
 pub(super) struct CollectedExport {
@@ -84,6 +85,7 @@ fn collect_export_inner(
         limitations: LimitationSpool::new(staging)?,
         recovery: RecoveryCoverage::default(),
         memory: context.memory,
+        job: context.job,
     };
     let capture_cache = context
         .cache
@@ -98,12 +100,14 @@ fn collect_export_inner(
             strict_cache: context.options.strict_cache,
         },
     )?;
+    indexed.store.enable_paged_cases();
     if let Some(memory) = context.memory {
         indexed.store.set_memory_budget(memory.clone())?;
     }
     let worker_count = recovery_worker_count(
         context.options.jobs,
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        options.working_memory(),
     );
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(worker_count)
@@ -131,6 +135,7 @@ fn collect_export_inner(
         limitations,
         recovery,
         memory: _,
+        job: _,
     } = collection;
     Ok(CollectedExport {
         artifacts,
@@ -200,10 +205,12 @@ fn collect_flow_cases(
     let mut batch = Vec::with_capacity(worker_count);
     let mut collect_case = |mut case: RecoveredCase| {
         // Bind the request's basename after cached recovery and before evidence identity is written
-        bind_current_source_label(&mut case.item, source_id, source_label)?;
+        if case.recovery.graph.is_none() {
+            processing::case_mut(&mut case.item).rebind_source_label(source_id, source_label)?;
+        }
         collect_recovered_case(case, collection)
     };
-    let analysis = workbench::full_source::analyze_indexed_source_with_context(
+    let analysis = workbench::full_source::analyze_indexed_source_with_replay(
         &indexed.store,
         &indexed.receipt,
         workbench::full_source::IndexedAnalysisOptions {
@@ -215,13 +222,34 @@ fn collect_flow_cases(
             job: context.job,
             strict_cache: context.options.strict_cache,
         },
-        |item| {
-            let pending = PendingCase::new(item)?;
+        |selection| {
+            if options.resume && options.workspace.is_some() {
+                super::recovery_cache::replay_selection(selection, context)
+            } else {
+                Ok(None)
+            }
+        },
+        |mut item, replay| {
             if let Some(job) = context.job
-                && let Some(counter) = pending.progress_counter()
+                && let Some(counter) = processing::progress_counter(&item)
             {
                 job.increment(counter, 1)?;
             }
+            if let Some((scope, recovery)) = replay {
+                // Finish earlier misses before streaming a later sealed generation
+                process_case_batch(&mut batch, pool, staging, context, &mut collect_case)?;
+                return collect_case(RecoveredCase {
+                    item,
+                    scope,
+                    recovery,
+                });
+            }
+            // A workspace pins the capture path. Bind it before the first durable
+            // snapshot so both fresh and resumed publication use exactly this label
+            if options.workspace.is_some() {
+                processing::case_mut(&mut item).rebind_source_label(source_id, source_label)?;
+            }
+            let pending = PendingCase::new(item)?;
             batch.push(pending);
             if batch_ready(&mut batch, worker_count, context.memory)? {
                 process_case_batch(&mut batch, pool, staging, context, &mut collect_case)?;
@@ -269,20 +297,6 @@ impl Error for CaptureAnalysisError {
     }
 }
 
-fn bind_current_source_label(
-    item: &mut workbench::full_source::FullSourceItem,
-    source_id: &str,
-    source_label: &str,
-) -> Result<(), Box<dyn Error>> {
-    let case = match item {
-        workbench::full_source::FullSourceItem::Flow(analysis) => &mut analysis.result.case,
-        workbench::full_source::FullSourceItem::FlowPage(page) => &mut page.result.case,
-        workbench::full_source::FullSourceItem::Cohort(cohort) => &mut cohort.result.case,
-    };
-    case.rebind_source_label(source_id, source_label)?;
-    Ok(())
-}
-
 fn collect_recovered_case(
     case: RecoveredCase,
     collection: &mut CaseCollection,
@@ -290,8 +304,16 @@ fn collect_recovered_case(
     let RecoveredCase {
         item,
         recovery,
-        scope,
+        mut scope,
     } = case;
+    // Publish suffixes after recovery so they affect the Case identity, never the lookup key
+    scope
+        .as_object_mut()
+        .ok_or("invalid recovery scope")?
+        .insert(
+            "blocked_frames".into(),
+            serde_json::to_value(&recovery.blocked_frames)?,
+        );
     match item {
         workbench::full_source::FullSourceItem::Flow(analysis) => {
             collect_flow_case(&analysis, &recovery, &scope, collection)
@@ -345,6 +367,7 @@ fn collect_flow_case(
     collect_flow_case_artifacts_and_limitations(
         &analysis.result.case,
         &analysis.flow,
+        recovery,
         scope,
         collection,
     )
@@ -380,37 +403,60 @@ fn collect_flow_page_case(
         ),
         false,
     )?;
-    collect_flow_case_artifacts_and_limitations(&page.result.case, &page.flow, scope, collection)
+    collect_flow_case_artifacts_and_limitations(
+        &page.result.case,
+        &page.flow,
+        recovery,
+        scope,
+        collection,
+    )
 }
 
 fn collect_flow_case_artifacts_and_limitations(
     case: &Case,
     flow: &l2_workbench::store::Flow,
+    recovery: &CachedRecovery,
     scope: &serde_json::Value,
     collection: &mut CaseCollection,
 ) -> Result<(), Box<dyn Error>> {
     let origin = CaseLimitationOrigin::Flow(flow.id);
+    let input = recovery
+        .graph
+        .as_ref()
+        .map_or(EvidenceInput::Resident(case), EvidenceInput::Stored);
     let case_id = record_case_evidence(
         &mut collection.evidence,
-        case,
+        input,
+        recovery,
         scope,
         origin,
         &mut collection.limitations,
     )?;
     collect_case_artifacts(
         &mut collection.artifacts,
-        case,
+        input,
+        collection.job,
         flow,
         case_id.as_deref(),
         scope,
         collection.memory,
     )?;
-    for message in case.limitations() {
-        collection
-            .limitations
-            .push_case_limitation(origin, message)?;
+    collect_limitations(input, origin, collection)
+}
+
+// Keep the lead of a bounded diagnostic available for the report and its blocker.
+// The full ordered membership is retained in the published Case scope
+pub(super) fn cohort_label(ids: impl ExactSizeIterator<Item = i64>) -> String {
+    let count = ids.len();
+    let prefix: Vec<_> = ids.take(6).collect();
+    if count > prefix.len() {
+        format!(
+            "IP-pair cohort flows {prefix:?} and {} more",
+            count - prefix.len()
+        )
+    } else {
+        format!("IP-pair cohort flows {prefix:?}")
     }
-    Ok(())
 }
 
 fn collect_cohort_case(
@@ -419,12 +465,7 @@ fn collect_cohort_case(
     scope: &serde_json::Value,
     collection: &mut CaseCollection,
 ) -> Result<(), Box<dyn Error>> {
-    let flow_ids = cohort
-        .member_flows
-        .iter()
-        .map(|flow| flow.id)
-        .collect::<Vec<_>>();
-    let cohort_label = format!("IP-pair cohort flows {flow_ids:?}");
+    let cohort_label = cohort_label(cohort.member_flows.iter().map(|flow| flow.id));
     collection.recovery.merge(&recovery.coverage)?;
     for omission in &recovery.omissions {
         collection.limitations.push(
@@ -432,42 +473,98 @@ fn collect_cohort_case(
             format!("{cohort_label}: Default recovery omission: {omission}"),
         )?;
     }
+    let input = recovery.graph.as_ref().map_or(
+        EvidenceInput::Resident(&cohort.result.case),
+        EvidenceInput::Stored,
+    );
     let case_id = record_case_evidence(
         &mut collection.evidence,
-        &cohort.result.case,
+        input,
+        recovery,
         scope,
         CaseLimitationOrigin::Cohort(&cohort_label),
         &mut collection.limitations,
     )?;
     collect_cohort_artifacts(
         &mut collection.artifacts,
+        input,
+        collection.job,
         cohort,
         case_id.as_deref(),
         scope,
         collection.memory,
     )?;
-    for message in cohort.result.case.limitations() {
-        collection
-            .limitations
-            .push_case_limitation(CaseLimitationOrigin::Cohort(&cohort_label), message)?;
+    collect_limitations(
+        input,
+        CaseLimitationOrigin::Cohort(&cohort_label),
+        collection,
+    )
+}
+
+fn collect_limitations(
+    input: EvidenceInput<'_>,
+    origin: CaseLimitationOrigin<'_>,
+    collection: &mut CaseCollection<'_>,
+) -> Result<(), Box<dyn Error>> {
+    // The sidecar assigns an ordinal even when its storage budget omits this Case
+    let ordinal = collection.evidence.coverage().selected_cases;
+    match input {
+        EvidenceInput::Resident(case) => {
+            for message in case.limitations() {
+                collection
+                    .limitations
+                    .push_case_limitation(ordinal, origin, message)?;
+            }
+        }
+        EvidenceInput::Stored(graph) => {
+            let mut after = 0;
+            loop {
+                if let Some(job) = collection.job {
+                    job.check_cancelled()?;
+                }
+                let rows = graph.limitation_page(after, 256)?;
+                if rows.is_empty() {
+                    break;
+                }
+                for (id, message) in rows {
+                    collection
+                        .limitations
+                        .push_case_limitation(ordinal, origin, &message)?;
+                    after = id;
+                }
+            }
+        }
     }
     Ok(())
 }
 
 fn record_case_evidence(
     evidence: &mut EvidenceSidecar,
-    case: &Case,
+    input: EvidenceInput<'_>,
+    recovery: &CachedRecovery,
     scope: &serde_json::Value,
     origin: CaseLimitationOrigin<'_>,
     limitations: &mut LimitationSpool,
 ) -> Result<Option<String>, Box<dyn Error>> {
-    let result = evidence.record_case(case, scope)?;
+    // Bind the ledger to the Case digest once, without copying it to each artifact
+    let mut stored = scope.clone();
+    let fields = stored.as_object_mut().ok_or("invalid Case scope")?;
+    fields.insert(
+        "recovery_ledger".into(),
+        serde_json::to_value(recovery.coverage)?,
+    );
+    fields.insert(
+        "task_dispositions".into(),
+        serde_json::Value::String(recovery.task_dispositions.clone()),
+    );
+    let result = evidence.record_case(input, &stored)?;
     if result.retained {
         return Ok(Some(result.case_id));
     }
     let coverage = evidence.coverage();
     let message = format!(
-        "Case {} was omitted from {} as one complete record ({} compressed bytes; {} logical JSONL bytes); aggregate evidence storage budget is {} bytes",
+        "Case ordinal {}: Case {} was omitted from {} as one complete record ({} compressed bytes; {} logical JSONL bytes); aggregate evidence storage budget is {} bytes",
+        coverage.selected_cases,
         result.case_id,
         super::evidence::SIDECAR_FILE_NAME,
         result.compressed_bytes,

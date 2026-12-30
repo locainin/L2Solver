@@ -49,8 +49,10 @@ pub(super) fn recover_cases(
     workers: usize,
     batch_len: usize,
     mem: u64,
+    occupied: u64,
 ) -> TestResult<RecoveredCaseSnapshot> {
     let budget = MemoryBudget::new(mem);
+    let held = budget.try_reserve(MemoryClass::Base, occupied)?;
     let opts = RecoveryOptions {
         profile: RecoveryProfile::Fast,
         jobs: Some(workers),
@@ -88,6 +90,7 @@ pub(super) fn recover_cases(
         },
     )?;
     process_case_batch(&mut batch, &pool, parent, &ctx, &mut emit)?;
+    drop(held);
     let snap = budget.snapshot()?;
     let b = snap.buffered_cases;
     assert_eq!(
@@ -116,7 +119,15 @@ fn collect_test_case(
     let mut encoded = Vec::new();
     match &rec.item {
         FullSourceItem::Cohort(c) => {
-            collect_cohort_artifacts(arts, c, None, &rec.scope, None)?;
+            collect_cohort_artifacts(
+                arts,
+                crate::export::evidence::EvidenceInput::Resident(&c.result.case),
+                None,
+                c,
+                None,
+                &rec.scope,
+                None,
+            )?;
             c.result.case.write_json(&mut encoded)?;
         }
         FullSourceItem::Flow(a) => {
@@ -165,6 +176,9 @@ pub(super) fn collect_jobs(
         ..RecoveryOptions::default()
     };
     let opts = ExportOptions {
+        workspace: None,
+        resume: false,
+        execution_memory_limit: None,
         capture: cap.to_owned(),
         output: None,
         require_tshark: false,
@@ -194,6 +208,9 @@ pub(super) fn collect_oom(
     fs::write(cap, two_udp_flows()?)?;
     fs::create_dir(&stg)?;
     let opts = ExportOptions {
+        workspace: None,
+        resume: false,
+        execution_memory_limit: None,
         capture: cap.to_owned(),
         output: None,
         require_tshark: false,

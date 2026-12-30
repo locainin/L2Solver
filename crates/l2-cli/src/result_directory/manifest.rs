@@ -1,5 +1,8 @@
 mod io;
 mod validation;
+mod verify;
+
+pub use verify::verify_extract;
 
 pub(super) use io::{ManifestFileIdentity, append_receipt, verify_named_manifest};
 #[cfg(test)]
@@ -62,6 +65,8 @@ pub(super) enum DirectoryState {
 pub(super) struct OwnedManifest {
     /// Overall completion recorded by the generating workflow
     pub complete: bool,
+    /// A transient denial leaves stages eligible for retry under the same plan
+    pub memory_limited: bool,
     /// Safe flat output artifacts declared by the manifest
     pub artifacts: Vec<ManifestArtifact>,
     /// Sidecar selected by the extract manifest, or absent for refinement results
@@ -146,8 +151,24 @@ where
     bounded::deserialize_optional_limited_string::<D, 1024>(deserializer)
 }
 
+// Reuse needs one scalar from the discovery ledger. Leave the detailed
+// reconciliation to the independent verifier
+#[derive(Default, Deserialize)]
+struct DiscoveryStatus {
+    #[serde(default)]
+    recovery: RecoveryStatus,
+}
+
+#[derive(Default, Deserialize)]
+struct RecoveryStatus {
+    #[serde(default)]
+    memory_limited_cases: u64,
+}
+
 #[derive(Deserialize)]
 struct RawManifest {
+    #[serde(default)]
+    discovery_coverage: DiscoveryStatus,
     schema_version: u32,
     #[serde(default)]
     #[serde(deserialize_with = "deserialize_status")]
@@ -330,12 +351,17 @@ fn build_owned_manifest(
     });
     let manifest = OwnedManifest {
         complete,
+        memory_limited: raw.discovery_coverage.recovery.memory_limited_cases != 0,
         evidence_file,
         source_labels,
         artifacts: validate_artifacts(raw.artifacts)?,
         source_sha256s,
         source_identity_sha256,
     };
+    // Publication, reuse and verification must accept the same receipt
+    if let Some(receipt) = &raw.l2solver_result {
+        validate_receipt(receipt, &manifest, kind)?;
+    }
     Ok((manifest, raw.l2solver_result))
 }
 
@@ -348,8 +374,7 @@ fn inspect_prepared(
 ) -> Result<super::ResultDirectory, Box<dyn Error>> {
     let (manifest, receipt) = build_owned_manifest(raw, kind)?;
     let state = if let Some(receipt) = receipt {
-        validate_receipt(&receipt, &manifest, kind)?;
-        validate_directory_entries(&prepared, kind, &manifest, Some(&receipt))?;
+        validate_directory_entries(&prepared, &manifest, Some(&receipt))?;
         DirectoryState::Owned {
             prepared,
             manifest,
@@ -357,7 +382,7 @@ fn inspect_prepared(
             manifest_identity,
         }
     } else if kind == ResultKind::Extract {
-        validate_directory_entries(&prepared, kind, &manifest, None)?;
+        validate_directory_entries(&prepared, &manifest, None)?;
         DirectoryState::Legacy {
             prepared,
             manifest_identity,
@@ -399,17 +424,15 @@ pub(super) fn validate_staged_receipt(
     let receipt = receipt
         .as_ref()
         .ok_or_else(|| invalid_result("generated result receipt is missing"))?;
-    validate_receipt(receipt, &manifest, kind)?;
-    validate_staged_entries(path, kind, &manifest, Some(receipt))?;
+    validate_staged_entries(path, &manifest, Some(receipt))?;
     Ok(())
 }
 
 pub(super) fn staged_output_files(
     path: &Path,
-    kind: ResultKind,
     manifest: &OwnedManifest,
 ) -> Result<Vec<String>, Box<dyn Error>> {
-    validate_staged_entries(path, kind, manifest, None)
+    validate_staged_entries(path, manifest, None)
 }
 
 pub(super) fn actionable_conflict(message: &str) -> std_io::Error {

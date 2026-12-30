@@ -115,3 +115,96 @@ fn cached_collection_uses_each_workers_reserved_credit() -> Result<(), Box<dyn E
     );
     Ok(())
 }
+
+#[test]
+fn sealed_workspace_replays_pages_and_cohort_packet_maps() -> Result<(), Box<dyn Error>> {
+    // Each pair of HTTP packets fits one flow. Force supplementary pages,
+    // split cohorts and then a single unsplit cohort under separate frozen plans
+    for (frames, pages, chunks) in [(1, 4, 0), (4, 0, 2), (8, 0, 1)] {
+        verify_workspace_selection(frames, pages, chunks)?;
+    }
+    Ok(())
+}
+
+fn verify_workspace_selection(frames: u64, pages: u64, chunks: u64) -> Result<(), Box<dyn Error>> {
+    use crate::workbench::full_source::analyze_indexed_source_with_replay;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let capture = root.join("flows.pcap");
+    fs::write(&capture, super::support::four_http_flows()?)?;
+    let job_dir = tempfile::tempdir_in(root)?;
+    let budget = MemoryBudget::new(512 << 20);
+    let cache = Cache::open_job(job_dir.path(), budget.clone())?;
+    let options = RecoveryOptions {
+        profile: RecoveryProfile::Fast,
+        memory_limit: 512 << 20,
+        strict_cache: true,
+        ..RecoveryOptions::default()
+    };
+    let context = RecoveryContext {
+        cache: Some(&cache),
+        job: None,
+        memory: Some(&budget),
+        options: &options,
+    };
+    let indexed = acquire_indexed_source(&capture, root, &AcquisitionOptions::default())?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let policy = IndexedAnalysisOptions {
+        limits: Limits {
+            frames,
+            ..Limits::default()
+        },
+        include_cohorts: true,
+    };
+    let mut original = Vec::new();
+    let cold = analyze_indexed_source_with_context(
+        &indexed.store,
+        &indexed.receipt,
+        policy,
+        IndexedAnalysisContext::default(),
+        |item| {
+            let mut batch = vec![PendingCase::new(item)?];
+            process_case_batch(&mut batch, &pool, root, &context, |case| {
+                assert!(case.recovery.graph.is_some());
+                original.push((case.scope, packet_map(&case.item)));
+                Ok(())
+            })
+        },
+    )?;
+    assert_eq!(cold.analysis.supplementary_pages.pages, pages);
+    assert_eq!(
+        cold.cohort_analysis
+            .ok_or("no cohort pass")?
+            .analysis_chunks,
+        chunks
+    );
+    let mut restored = Vec::new();
+    let warm = analyze_indexed_source_with_replay(
+        &indexed.store,
+        &indexed.receipt,
+        policy,
+        IndexedAnalysisContext::default(),
+        |selection| crate::export::recovery_cache::replay_selection(selection, &context),
+        |item, hit| {
+            let (scope, recovery) = hit.ok_or("sealed selection was reconstructed")?;
+            assert!(recovery.graph.is_some());
+            assert!(
+                item_case(&item).nodes().is_empty(),
+                "sealed selection retained a native Case"
+            );
+            restored.push((scope, packet_map(&item)));
+            Ok(())
+        },
+    )?;
+    assert_eq!(original, restored);
+    assert_eq!(serde_json::to_value(cold)?, serde_json::to_value(warm)?);
+    Ok(())
+}
+
+fn packet_map(item: &FullSourceItem) -> Vec<(u32, i64)> {
+    match item {
+        FullSourceItem::Cohort(cohort) => cohort.packet_flow_ids.clone(),
+        _ => Vec::new(),
+    }
+}

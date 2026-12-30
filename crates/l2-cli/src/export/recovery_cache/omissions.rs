@@ -28,15 +28,14 @@ pub(super) fn collect<T: fmt::Display>(
     for entry in entries {
         let entry = entry?;
         // Count before allocating so even a long cached omission needs admission first
-        let mut length = TextLength::default();
-        write!(&mut length, "{entry}")?;
+        let length = crate::output::display_bytes(&entry)?;
         let requested = retained
-            .checked_add(length.bytes)
+            .checked_add(length)
             .ok_or("omission text size overflow")?;
         resize(&mut memory, requested)?;
         let mut text = String::new();
-        text.try_reserve_exact(length.bytes)?;
-        if text.capacity() == length.bytes {
+        text.try_reserve_exact(length)?;
+        if text.capacity() == length {
             retained = requested;
         } else {
             retained = retained
@@ -55,16 +54,4 @@ fn resize(memory: &mut Option<MemoryLease>, bytes: usize) -> Result<()> {
         memory.try_resize(u64::try_from(bytes)?)?;
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct TextLength {
-    bytes: usize,
-}
-
-impl fmt::Write for TextLength {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.bytes = self.bytes.checked_add(text.len()).ok_or(fmt::Error)?;
-        Ok(())
-    }
 }

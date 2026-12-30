@@ -1,5 +1,5 @@
-use super::super::{RecoveryCaseKind, RecoveryContext, recover, recovery_key};
 use super::support::{case_and_scope, open_cache, previous_recovery_key, prior_three_format_key};
+use super::{RecoveryCaseKind, RecoveryContext, recover, recovery_key};
 use crate::arguments::{ProgressMode, RecoveryOptions, RecoveryProfile};
 use l2_workbench::{
     job::{Counter, Job, cache::CacheReadPolicy},
@@ -92,6 +92,7 @@ fn cache_key_does_not_reuse_results_without_xor_discovery() -> Result<(), Box<dy
 #[test]
 fn stale_recovery_rebuild() -> Result<(), Box<dyn Error>> {
     // Older entries may contain obsolete searches or skips caused by transient memory pressure
+    // Through v43, shared and disposable runs could stop at the legacy link limit
     for version in (4..=30).chain(32..super::super::RECOVERY_STAGE_VERSION) {
         assert_previous_recovery_recomputed(version)?;
     }
@@ -149,7 +150,7 @@ fn assert_previous_recovery_recomputed(version: u32) -> Result<(), Box<dyn Error
     )?;
     assert!(
         current.coverage.is_complete(),
-        "stale partial recovery was replayed"
+        "stale partial recovery was replayed from v{version}"
     );
     assert_eq!(current.omissions.len(), 0);
     assert!(

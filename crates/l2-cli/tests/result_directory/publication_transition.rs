@@ -175,6 +175,14 @@ fn publication_retains_funnel_counts_when_candidate_details_exceed_receipt_limit
         ),
         Some(&Value::from(141))
     );
+    // An oversized receipt still has an exact machine-readable diagnostic report
+    assert_eq!(
+        manifest
+            .pointer("/recovery_diagnostics/cohorts/0/hypotheses")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(141)
+    );
     Ok(())
 }
 
@@ -241,6 +249,24 @@ fn publication_reports_omitted_cohorts_when_the_compact_receipt_is_still_too_lar
             Some(&Value::from(expected))
         );
     }
+    // Scoped identities are digest ordered. Check the complete set of retained
+    // sessions independently of the position of a particular cohort
+    let rows = manifest
+        .pointer("/recovery_diagnostics/cohorts")
+        .and_then(Value::as_array)
+        .ok_or("missing cohort report")?;
+    assert_eq!(rows.len(), 64);
+    let mut sessions = Vec::new();
+    for row in rows {
+        let ids = row
+            .get("sessions")
+            .and_then(Value::as_array)
+            .ok_or("sessions")?;
+        assert_eq!(ids.len(), 128);
+        sessions.extend(ids.iter().filter_map(Value::as_u64));
+    }
+    sessions.sort_unstable();
+    assert!(sessions.into_iter().eq(1..=8192));
     Ok(())
 }
 

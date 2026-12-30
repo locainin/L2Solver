@@ -115,6 +115,17 @@ fn runtime() -> serde_json::Value {
     })
 }
 
+fn executable_sha256() -> io::Result<String> {
+    // The running inode remains valid if an upgrade replaced the original path
+    #[cfg(target_os = "linux")]
+    let mut binary = fs::File::open("/proc/self/exe")?;
+    #[cfg(not(target_os = "linux"))]
+    let mut binary = fs::File::open(env::current_exe()?)?;
+    let mut hash = crate::io_writers::DigestWriter::new();
+    io::copy(&mut binary, &mut hash)?;
+    Ok(hash.finish())
+}
+
 pub fn run(
     doctor: bool,
     show_features: bool,
@@ -122,12 +133,19 @@ pub fn run(
     output: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let version = env!("CARGO_PKG_VERSION");
+    // An execute-only installation or hidden procfs can prevent self-inspection
+    let executable_sha256 = executable_sha256().ok();
     if !json {
         writeln!(
             output,
             "l2solver {version} ({} {})",
             env::consts::OS,
             env::consts::ARCH
+        )?;
+        writeln!(
+            output,
+            "executable_sha256 {}",
+            executable_sha256.as_deref().unwrap_or("unavailable")
         )?;
         if show_features {
             writeln!(output, "features [{}]", features().join(", "))?;
@@ -144,6 +162,7 @@ pub fn run(
     }
     let mut report = json!({
         "version": version,
+        "executable_sha256": executable_sha256,
         "features": features(),
         "os": env::consts::OS,
         "arch": env::consts::ARCH,

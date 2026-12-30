@@ -14,11 +14,11 @@ pub(super) use ranges::{ArtifactSelection, carved_source_ranges, selected_artifa
 
 #[cfg(test)]
 use super::COHORT_ARTIFACT_LOOKUP_BUILDS;
-use crate::workbench;
+use crate::workbench::{self, artifact_export::ArtifactGraph};
 #[cfg(test)]
 use canonical::{ArtifactSourceProjection, canonical_origin};
 use l2_workbench::{
-    evidence::{Case, Node},
+    evidence::Node,
     job::{MemoryBudget, MemoryClass, MemoryLease},
 };
 use std::{
@@ -101,7 +101,7 @@ impl<'a> CohortArtifactContextIndex<'a> {
     pub(super) fn for_node(
         &self,
         node: &Node,
-        case: &Case,
+        case: &dyn ArtifactGraph,
         case_id: Option<&str>,
         case_scope: &serde_json::Value,
     ) -> Result<ArtifactSourceContext, Box<dyn Error>> {
@@ -145,7 +145,7 @@ impl<'a> CohortArtifactContextIndex<'a> {
         Ok(ArtifactSourceContext {
             flow: None,
             supporting_flows,
-            cohort_scope: Some(cohort_scope(self.cohort)?),
+            cohort_scope: Some(cohort_scope(&self.cohort.member_flows, self.cohort.split)?),
             case_id: case_id.map(str::to_owned),
             case_scope: case_scope.clone(),
         })
@@ -154,7 +154,7 @@ impl<'a> CohortArtifactContextIndex<'a> {
 
 fn collect_node_packets(
     node: &Node,
-    case: &Case,
+    case: &dyn ArtifactGraph,
     visited: &mut HashSet<u64>,
     packets: &mut BTreeSet<u64>,
 ) -> Result<(), Box<dyn Error>> {
@@ -167,7 +167,7 @@ fn collect_node_packets(
 
 fn collect_node_references(
     value: &serde_json::Value,
-    case: &Case,
+    case: &dyn ArtifactGraph,
     visited: &mut HashSet<u64>,
     packets: &mut BTreeSet<u64>,
 ) -> Result<(), Box<dyn Error>> {
@@ -209,7 +209,7 @@ fn collect_node_references(
 fn collect_referenced_node(
     key: &str,
     value: &serde_json::Value,
-    case: &Case,
+    case: &dyn ArtifactGraph,
     visited: &mut HashSet<u64>,
     packets: &mut BTreeSet<u64>,
 ) -> Result<(), Box<dyn Error>> {
@@ -217,9 +217,9 @@ fn collect_referenced_node(
         node_reference_error(key, "expected an unsigned node ID", json_type(value))
     })?;
     let referenced = case
-        .node(node_id)
+        .resolve(node_id)?
         .ok_or_else(|| missing_node_reference_error(key, json_type(value)))?;
-    collect_node_packets(referenced, case, visited, packets)
+    collect_node_packets(&referenced, case, visited, packets)
 }
 
 fn node_reference_error(key: &str, expected: &str, value_type: &str) -> String {
@@ -244,10 +244,10 @@ const fn json_type(value: &serde_json::Value) -> &'static str {
 }
 
 pub(super) fn cohort_scope(
-    cohort: &workbench::full_source::CohortAnalysis,
+    members: &[l2_workbench::store::Flow],
+    split: bool,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
-    let first = cohort
-        .member_flows
+    let first = members
         .first()
         .ok_or("cohort analysis has no member flows")?;
     let mut addresses = [first.endpoint_a.to_string(), first.endpoint_b.to_string()];
@@ -256,7 +256,7 @@ pub(super) fn cohort_scope(
         "source_id": first.source_id,
         "scope": first.scope,
         "unordered_ip_pair": addresses,
-        "split": cohort.split,
+        "split": split,
     }))
 }
 

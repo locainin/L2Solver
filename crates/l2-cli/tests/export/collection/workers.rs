@@ -18,10 +18,23 @@ use serde_json::json;
 use std::{fs, io};
 
 #[test]
+fn pool_size_respects_execution_memory_before_starting_threads() {
+    use super::super::processing::recovery_worker_count;
+    // The same frozen analysis plan can be retried with a different working budget
+    for requested in [None, Some(20)] {
+        assert_eq!(recovery_worker_count(requested, 20, 64 << 20), 1);
+        assert_eq!(recovery_worker_count(requested, 20, 128 << 20), 2);
+        assert_eq!(recovery_worker_count(requested, 20, 2 << 30), 20);
+    }
+    assert_eq!(recovery_worker_count(Some(1), 20, 2 << 30), 1);
+    assert_eq!(recovery_worker_count(None, 20, 1), 1);
+}
+
+#[test]
 fn worker_count_phases_and_parallel_collection_preserve_output() -> TestResult {
     for (req, avail, want) in [(Some(3), 8, 3), (None, 8, 8), (Some(8), 2, 2), (None, 0, 1)] {
         assert_eq!(
-            super::super::processing::recovery_worker_count(req, avail),
+            super::super::processing::recovery_worker_count(req, avail, 1 << 30),
             want
         );
     }
@@ -151,21 +164,23 @@ fn workers_memory_admission_and_oversized_batches_preserve_outputs() -> TestResu
     let cap = dir.path().join("flows.pcap");
     fs::write(&cap, four_http_flows()?)?;
 
-    let one = recover_cases(&cap, dir.path(), 1, 1, BIG)?;
+    let one = recover_cases(&cap, dir.path(), 1, 1, BIG, 0)?;
     assert!(one.core.3.len() == 4 && one.peak_case > 0 && one.live_bytes == 0);
     for jobs in [2, 4] {
-        let par = recover_cases(&cap, dir.path(), jobs, jobs, BIG)?;
+        let par = recover_cases(&cap, dir.path(), jobs, jobs, BIG, 0)?;
         assert_eq!(par.core, one.core);
         assert_eq!((&par.source, &par.manifest), (&one.source, &one.manifest));
         assert!(par.peak_case > 0 && par.live_bytes == 0);
     }
 
-    let queued = recover_cases(&cap, dir.path(), 2, 4, BIG)?;
+    let queued = recover_cases(&cap, dir.path(), 2, 4, BIG, 0)?;
     assert_eq!(queued.core, one.core);
     assert!(queued.ws.peak_active_cases <= 2 && queued.live_bytes == 0);
 
-    let tight_ref = recover_cases(&cap, dir.path(), 1, 1, TIGHT)?;
-    let con = recover_cases(&cap, dir.path(), 4, 4, TIGHT)?;
+    // Keep two startup reservations from fitting even with adaptive report sizing
+    let occupied = TIGHT * 3 / 4;
+    let tight_ref = recover_cases(&cap, dir.path(), 1, 1, TIGHT, occupied)?;
+    let con = recover_cases(&cap, dir.path(), 4, 4, TIGHT, occupied)?;
     assert_eq!(con.core, tight_ref.core);
     let ws = con.ws;
     assert_eq!(ws.peak_active_cases, 1);

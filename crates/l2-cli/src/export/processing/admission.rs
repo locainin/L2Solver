@@ -31,6 +31,18 @@ impl Admission {
     }
 }
 
+// Use a single snapshot for the batch forecast and its per-result spill limit
+pub(super) fn batch_memory(context: &RecoveryContext<'_>) -> Result<(u64, u64), MemoryError> {
+    let Some(memory) = context.memory else {
+        return Ok((context.options.memory_limit, context.options.memory_limit));
+    };
+    let snapshot = memory.snapshot()?;
+    Ok((
+        snapshot.limit_bytes,
+        snapshot.limit_bytes.saturating_sub(snapshot.used_bytes),
+    ))
+}
+
 pub(super) fn admit(
     pending: &mut PendingCase,
     active: usize,
@@ -138,13 +150,20 @@ pub(super) fn startup_growth(case: &Case) -> Result<u64, Box<dyn Error>> {
         Some(bytes) => bytes,
         None => u64::try_from(usage.blob_bytes)? + u64::try_from(usage.details_bytes)?,
     };
-    // Cache restoration and graph growth reuse a retained-Case allowance at separate stages
-    // Evidence transactions keep incremental checkpoints instead of cloning the whole Case
-    // Later graph growth uses live leases and can exceed this initial forecast only if it fits
-    let reports = u64::try_from(ProtocolLimits::default().max_report_bytes)?;
-    reports
+    // Reserve a second copy of the retained input for restoration. Report
+    // limits describe maximum output, not a pair of eager allocations. Scale
+    // their initial allowance to the job, retaining at least one input-sized
+    // estimate up to the normal two-report ceiling. Actual growth still has
+    // to obtain live leases from the same budget
+    let ceiling = u64::try_from(ProtocolLimits::default().max_report_bytes)?
         .checked_mul(2)
-        .and_then(|reports| retained.checked_add(reports))
+        .ok_or("report allowance overflow")?;
+    let reports = match case.memory_budget() {
+        Some(memory) => ceiling.min(retained.max(memory.snapshot()?.limit_bytes / 8)),
+        None => ceiling,
+    };
+    retained
+        .checked_add(reports)
         .ok_or_else(|| "recovery working-set size overflowed".into())
 }
 

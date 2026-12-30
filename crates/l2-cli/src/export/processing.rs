@@ -11,10 +11,10 @@ use super::{
     provenance::cohort_scope,
     recovery_cache::{CachedRecovery, RecoveryContext, recover},
 };
-use crate::workbench;
+use crate::workbench::{self, full_source::IndexedSelection};
 use case_buffer::BufferedResult;
 use l2_workbench::{
-    evidence::{Case, CaseSnapshotLimits},
+    evidence::{Case, CaseSnapshotLimits, MAX_NODE_DETAILS_BYTES, MAX_NODES},
     investigation::BuildResult,
     job::{Counter, Job, JobError, MemoryBudget, MemoryClass, MemoryError, Phase, PhaseOutcome},
 };
@@ -99,10 +99,21 @@ impl Drop for CollectionPhases<'_> {
 }
 
 /// Set the maximum concurrency; each Case still needs live memory admission
-pub(super) fn recovery_worker_count(requested: Option<usize>, available_cpus: usize) -> usize {
+pub(super) fn recovery_worker_count(
+    requested: Option<usize>,
+    available_cpus: usize,
+    working_memory: u64,
+) -> usize {
+    // Rayon starts its pool before the first Case can request admission. Keep
+    // one full report per potential worker within the Case buffering share
+    // so thread startup alone cannot consume a small execution budget
+    let report = l2_workbench::protocol::MAX_PROTOCOL_REPORT_BYTES as u64;
+    let memory_limit = usize::try_from(working_memory / CASE_BUFFER_DIVISOR / report)
+        .unwrap_or(usize::MAX)
+        .max(1);
     let cpu_limit = available_cpus.max(1);
     let requested = requested.unwrap_or(cpu_limit).max(1);
-    requested.min(cpu_limit)
+    requested.min(cpu_limit).min(memory_limit)
 }
 
 /// Release queued native Cases before a CPU-sized batch consumes recovery's working room
@@ -125,7 +136,7 @@ pub(super) fn batch_ready(
     let mut largest_growth = 0;
     let mut concurrent_growth = 0_u64;
     for pending in queued {
-        if pending.multi_session {
+        if pending.needs_exclusive_worker(available, workers)? {
             return Ok(true);
         }
         let growth = admission::startup_growth(case_mut(&mut pending.item))?;
@@ -145,79 +156,136 @@ pub(super) fn batch_ready(
 pub(super) struct PendingCase {
     item: workbench::full_source::FullSourceItem,
     multi_session: bool,
+    framing_growth: u64,
     kind: RecoveryCaseKind,
     scope: serde_json::Value,
+}
+
+// Both lookup and commit must bind the same strong identity and ordered selection
+pub(super) fn selection_scope(
+    selection: IndexedSelection<'_>,
+) -> Result<(RecoveryCaseKind, serde_json::Value), Box<dyn Error>> {
+    Ok(match selection {
+        IndexedSelection::Flow(flow) => (
+            RecoveryCaseKind::Flow,
+            serde_json::json!({
+                "kind": "flow",
+                "source_id": flow.source_id,
+                "flow_id": flow.id,
+                "flow": serde_json::to_value(flow)?,
+            }),
+        ),
+        IndexedSelection::Page {
+            flow,
+            page_index,
+            first_packet,
+            last_packet,
+            selected_records,
+        } => (
+            RecoveryCaseKind::Flow,
+            serde_json::json!({
+                "kind": "flow_page",
+                "source_id": flow.source_id,
+                "flow_id": flow.id,
+                "page_index": page_index,
+                "first_packet": first_packet,
+                "last_packet": last_packet,
+                "selected_records": selected_records,
+                "retained_records": selected_records,
+                "omitted_records": 0,
+                "flow": serde_json::to_value(flow)?,
+            }),
+        ),
+        IndexedSelection::Cohort { members, split, .. } => {
+            let first = members
+                .first()
+                .ok_or("indexed IP-pair cohort has no member flow")?;
+            (
+                RecoveryCaseKind::Cohort,
+                serde_json::json!({
+                    "kind": "cohort",
+                    "source_id": first.source_id,
+                    "flow_ids": members.iter().map(|flow| flow.id).collect::<Vec<_>>(),
+                    "split": split,
+                    "cohort_scope": cohort_scope(members, split)?,
+                }),
+            )
+        }
+    })
 }
 
 impl PendingCase {
     pub(super) fn new(
         mut item: workbench::full_source::FullSourceItem,
     ) -> Result<Self, Box<dyn Error>> {
-        // Keep the strong source identity in the exact scope used by recovery caching
-        let (kind, scope) = match &item {
-            workbench::full_source::FullSourceItem::Flow(analysis) => (
-                RecoveryCaseKind::Flow,
-                serde_json::json!({
-                    "kind": "flow",
-                    "source_id": analysis.flow.source_id,
-                    "flow_id": analysis.flow.id,
-                    "flow": serde_json::to_value(&analysis.flow)?,
-                }),
-            ),
-            workbench::full_source::FullSourceItem::FlowPage(page) => (
-                RecoveryCaseKind::Flow,
-                serde_json::json!({
-                    "kind": "flow_page",
-                    "source_id": page.flow.source_id,
-                    "flow_id": page.flow.id,
-                    "page_index": page.page_index,
-                    "first_packet": page.first_packet,
-                    "last_packet": page.last_packet,
-                    "selected_records": page.selected_records,
-                    "retained_records": page.retained_records,
-                    "omitted_records": page.omitted_records,
-                    "flow": serde_json::to_value(&page.flow)?,
-                }),
-            ),
-            workbench::full_source::FullSourceItem::Cohort(cohort) => {
-                let source_id = cohort
-                    .member_flows
-                    .first()
-                    .ok_or("indexed IP-pair cohort has no member flow")?
-                    .source_id
-                    .clone();
-                (
-                    RecoveryCaseKind::Cohort,
-                    serde_json::json!({
-                        "kind": "cohort",
-                        "source_id": source_id,
-                        "flow_ids": cohort.member_flows.iter().map(|flow| flow.id).collect::<Vec<_>>(),
-                        "split": cohort.split,
-                        "cohort_scope": cohort_scope(cohort)?,
-                    }),
-                )
+        let selection = match &item {
+            workbench::full_source::FullSourceItem::Flow(analysis) => {
+                IndexedSelection::Flow(&analysis.flow)
             }
+            workbench::full_source::FullSourceItem::FlowPage(page) => {
+                if page.retained_records != page.selected_records || page.omitted_records != 0 {
+                    return Err("indexed flow page did not retain its complete selection".into());
+                }
+                IndexedSelection::Page {
+                    flow: &page.flow,
+                    page_index: page.page_index,
+                    first_packet: page.first_packet,
+                    last_packet: page.last_packet,
+                    selected_records: page.selected_records,
+                }
+            }
+            workbench::full_source::FullSourceItem::Cohort(cohort) => IndexedSelection::Cohort {
+                members: &cohort.member_flows,
+                split: cohort.split,
+                selected_records: u64::try_from(cohort.packet_flow_ids.len())?,
+            },
         };
+        let (kind, scope) = selection_scope(selection)?;
         // Cross-session search can build a large graph even from very small runs
         // Classify once before the collector queries this Case for batching and admission
-        let multi_session = case_mut(&mut item)
-            .nodes()
-            .iter()
-            .filter(|node| node.kind == "tcp_episode")
-            .nth(1)
-            .is_some();
+        let case = case_mut(&mut item);
+        let mut episodes = 0_usize;
+        let mut run_bytes = 0_usize;
+        for node in case.nodes() {
+            match node.kind.as_str() {
+                "tcp_episode" => episodes += 1,
+                "tcp_byte_run" => {
+                    if let Some(blob) = node.blob.as_deref().and_then(|id| case.blob(id)) {
+                        run_bytes = run_bytes.saturating_add(blob.bytes.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Dense runs can produce a frame and a derived observation per byte.
+        // This forecast governs concurrency only. Each allocation is still charged
+        // when made, including graph indexes, payloads and record application
+        let estimated_nodes = run_bytes.saturating_mul(2).min(MAX_NODES);
+        let framing_growth = u64::try_from(estimated_nodes.saturating_mul(MAX_NODE_DETAILS_BYTES))?;
         Ok(Self {
             item,
-            multi_session,
+            multi_session: episodes > 1,
+            framing_growth,
             kind,
             scope,
         })
+    }
+
+    fn needs_exclusive_worker(
+        &self,
+        available: u64,
+        workers: usize,
+    ) -> Result<bool, Box<dyn Error>> {
+        let shares = u64::try_from(workers)?.max(CASE_BUFFER_DIVISOR);
+        Ok(self.multi_session
+            || self.framing_growth > 0 && self.framing_growth >= available / shares)
     }
 
     fn recover(
         &mut self,
         context: &RecoveryContext<'_>,
         memory: Option<&MemoryBudget>,
+        temporary_parent: &Path,
     ) -> Result<CachedRecovery, WorkerFailure> {
         // Cache work spends the same admitted credit as this Case's recovery
         let worker_cache = context
@@ -231,21 +299,30 @@ impl PendingCase {
             cache: worker_cache.as_ref().or(context.cache),
             ..*context
         };
+        let native_complete = match &self.item {
+            workbench::full_source::FullSourceItem::Flow(analysis) => analysis.result.complete,
+            workbench::full_source::FullSourceItem::FlowPage(page) => page.result.complete,
+            workbench::full_source::FullSourceItem::Cohort(cohort) => cohort.result.complete,
+        };
         recover(
             case_mut(&mut self.item),
             self.kind,
+            Some(native_complete),
             &self.scope,
             &worker_context,
+            temporary_parent,
         )
         .map_err(|error| classify_worker_error(error.as_ref()))
     }
+}
 
-    pub(super) const fn progress_counter(&self) -> Option<Counter> {
-        match &self.item {
-            workbench::full_source::FullSourceItem::Flow(_) => Some(Counter::Flows),
-            workbench::full_source::FullSourceItem::FlowPage(_) => None,
-            workbench::full_source::FullSourceItem::Cohort(_) => Some(Counter::Cohorts),
-        }
+pub(super) const fn progress_counter(
+    item: &workbench::full_source::FullSourceItem,
+) -> Option<Counter> {
+    match item {
+        workbench::full_source::FullSourceItem::Flow(_) => Some(Counter::Flows),
+        workbench::full_source::FullSourceItem::FlowPage(_) => None,
+        workbench::full_source::FullSourceItem::Cohort(_) => Some(Counter::Cohorts),
     }
 }
 
@@ -254,6 +331,28 @@ pub(super) struct RecoveredCase<R = BuildResult> {
     pub(super) item: workbench::full_source::FullSourceItem<R>,
     pub(super) scope: serde_json::Value,
     pub(super) recovery: CachedRecovery,
+}
+
+fn handoff_limits(
+    case: &Case,
+    context: &RecoveryContext<'_>,
+    execution_bytes: u64,
+) -> CaseSnapshotLimits {
+    // Ordered worker handoffs are temporary even when the shared cache is
+    // disabled or full. Only a dedicated job owns a storage allowance here
+    let storage_bytes = if case.requires_disk_graph() {
+        if context
+            .cache
+            .is_some_and(l2_workbench::job::cache::Cache::is_dedicated_job)
+        {
+            context.options.cache_max_bytes
+        } else {
+            execution_bytes.max(context.options.memory_limit)
+        }
+    } else {
+        execution_bytes
+    };
+    CaseSnapshotLimits::new(storage_bytes, execution_bytes)
 }
 
 /// Recover a bounded batch in parallel, then emit each result in source order
@@ -267,16 +366,9 @@ pub(super) fn process_case_batch(
     if batch.is_empty() {
         return Ok(());
     }
-    let memory_limit = context
-        .memory
-        .map(MemoryBudget::snapshot)
-        .transpose()?
-        .map_or(context.options.memory_limit, |snapshot| {
-            snapshot.limit_bytes
-        });
+    let (memory_limit, available) = admission::batch_memory(context)?;
     // Later resident results share one quarter of the allowance; emit the earliest directly
     let resident_limit = memory_limit / CASE_BUFFER_DIVISOR / u64::try_from(batch.len())?;
-    let snapshot_limits = CaseSnapshotLimits::new(memory_limit, memory_limit);
     let next = AtomicUsize::new(0);
     let mut exclusive = false;
     // Workers finish independently; only small descriptors need to wait for source order
@@ -285,16 +377,18 @@ pub(super) fn process_case_batch(
         pool,
         items,
         |(_, pending), active| {
-            // Drain the preceding workers before a cross-session search, then wait
-            // for its result to be emitted before admitting another worker
-            if context.memory.is_some() && active > 0 && (exclusive || pending.multi_session) {
+            // A dense run may follow small inputs in this batch. Drain them
+            // before starting it, then emit its result before further admissions
+            let drain = context.memory.is_some()
+                && pending.needs_exclusive_worker(available, pool.current_num_threads())?;
+            if active > 0 && (exclusive || drain) {
                 return Ok(None);
             }
-            exclusive = pending.multi_session;
+            exclusive = drain;
             admission::admit(pending, active, context)
         },
         |(index, mut pending), working_set| {
-            let recovery = pending.recover(context, working_set.memory())?;
+            let recovery = pending.recover(context, working_set.memory(), temporary_parent)?;
             let PendingCase {
                 mut item, scope, ..
             } = pending;
@@ -304,10 +398,11 @@ pub(super) fn process_case_batch(
             let item = item
                 .try_map_result(|result| {
                     let buffered = if spill {
+                        let limits = handoff_limits(&result.case, context, memory_limit);
                         BufferedResult::spill(
                             result,
                             temporary_parent,
-                            snapshot_limits,
+                            limits,
                             working_set.memory(),
                             context.job,
                         )?
@@ -414,7 +509,7 @@ pub(super) fn classify_worker_error(error: &(dyn Error + 'static)) -> WorkerFail
     }
 }
 
-fn case_mut(item: &mut workbench::full_source::FullSourceItem) -> &mut Case {
+pub(super) fn case_mut(item: &mut workbench::full_source::FullSourceItem) -> &mut Case {
     match item {
         workbench::full_source::FullSourceItem::Flow(analysis) => &mut analysis.result.case,
         workbench::full_source::FullSourceItem::FlowPage(page) => &mut page.result.case,

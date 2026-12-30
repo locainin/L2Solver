@@ -23,7 +23,12 @@ fn full_identity_range_keeps_all_direct_source_ranges() -> Result<(), Box<dyn Er
     let index = CaseArtifactIndex::new(&case, None)?;
 
     assert_eq!(
-        selected_artifact_source_ranges(&selected, &index, None)?.ranges,
+        selected_artifact_source_ranges(
+            (selected.id, selected.validation_evidence_node()),
+            &index,
+            None
+        )?
+        .ranges,
         [first]
     );
     Ok(())
@@ -46,7 +51,12 @@ fn single_identity_source_range_clips_a_validated_subobject() -> Result<(), Box<
     let index = CaseArtifactIndex::new(&case, None)?;
 
     assert_eq!(
-        selected_artifact_source_ranges(&selected, &index, None)?.ranges,
+        selected_artifact_source_ranges(
+            (selected.id, selected.validation_evidence_node()),
+            &index,
+            None
+        )?
+        .ranges,
         [source_range(8, 506, 3)]
     );
     Ok(())
@@ -76,7 +86,12 @@ fn checked_mapping_receipt_clips_across_source_ranges() -> Result<(), Box<dyn Er
     let index = CaseArtifactIndex::new(&case, None)?;
 
     assert_eq!(
-        selected_artifact_source_ranges(&selected, &index, None)?.ranges,
+        selected_artifact_source_ranges(
+            (selected.id, selected.validation_evidence_node()),
+            &index,
+            None
+        )?
+        .ranges,
         [source_range(9, 301, 1), source_range(10, 400, 2)]
     );
     Ok(())
@@ -105,7 +120,11 @@ fn mapping_receipt_with_a_gap_has_no_exact_object_range() -> Result<(), Box<dyn 
     let selected = selected_origin(&mut case, input, input_bytes, 0, input_bytes.len())?;
     let index = CaseArtifactIndex::new(&case, None)?;
     let budget = l2_workbench::job::MemoryBudget::new(1024 * 1024);
-    let source_ranges = selected_artifact_source_ranges(&selected, &index, Some(&budget))?;
+    let source_ranges = selected_artifact_source_ranges(
+        (selected.id, selected.validation_evidence_node()),
+        &index,
+        Some(&budget),
+    )?;
     assert_eq!(source_ranges.ranges.len(), 0);
     assert_eq!(budget.snapshot()?.used_bytes, 0);
     Ok(())
@@ -129,9 +148,13 @@ fn transformed_artifact_bytes_do_not_inherit_input_ranges() -> Result<(), Box<dy
     let index = CaseArtifactIndex::new(&case, None)?;
 
     assert_eq!(
-        selected_artifact_source_ranges(&selected, &index, None)?
-            .ranges
-            .len(),
+        selected_artifact_source_ranges(
+            (selected.id, selected.validation_evidence_node()),
+            &index,
+            None
+        )?
+        .ranges
+        .len(),
         0
     );
     Ok(())
@@ -306,9 +329,13 @@ fn assert_forged_receipt_is_ignored(
     let index = CaseArtifactIndex::new(&case, None)?;
 
     assert_eq!(
-        selected_artifact_source_ranges(&selected, &index, None)?
-            .ranges
-            .len(),
+        selected_artifact_source_ranges(
+            (selected.id, selected.validation_evidence_node()),
+            &index,
+            None
+        )?
+        .ranges
+        .len(),
         0
     );
     Ok(())

@@ -227,16 +227,52 @@ pub fn valid_source_label(label: &str) -> bool {
 /// Recover files and other complete byte objects from one capture
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
 pub struct ExportOptions {
+    /// Create a private resumable job
+    #[arg(long, value_name = "DIRECTORY", conflicts_with_all = ["refresh", "resume"])]
+    pub workspace: Option<PathBuf>,
+    /// Resume the workspace given as CAPTURE
+    #[arg(long, conflicts_with_all = ["output", "profile", "memory_limit", "refresh", "require_tshark", "cache_max_bytes"])]
+    pub resume: bool,
+    /// Change working memory while preserving the search plan
+    #[arg(long, value_name = "SIZE", value_parser = super::value::memory_limit)]
+    pub execution_memory_limit: Option<u64>,
     #[arg(value_name = "CAPTURE")]
     pub capture: PathBuf,
-    /// Write to DIRECTORY instead of CAPTURE.export; reuse matching owned results
+    /// Output directory (default CAPTURE.export)
     #[arg(short, long, value_name = "DIRECTORY")]
     pub output: Option<PathBuf>,
-    /// Return status 3 if `TShark` enrichment is missing, skipped, or incomplete
+    /// Return status 3 for incomplete `TShark` enrichment
     #[arg(long)]
     pub require_tshark: bool,
     #[command(flatten)]
     pub recovery: RecoveryOptions,
+}
+
+#[cfg(feature = "workbench")]
+impl ExportOptions {
+    /// Tracked memory for this attempt, independent of saved search and checkpoint limits
+    #[must_use]
+    pub fn working_memory(&self) -> u64 {
+        self.execution_memory_limit
+            .unwrap_or(self.recovery.memory_limit)
+    }
+}
+
+#[cfg(feature = "workbench")]
+/// Check an existing extraction package without running recovery or reading a cache
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+pub struct VerifyExtractOptions {
+    /// Directory produced by extract
+    pub directory: PathBuf,
+    /// Also compare the original capture's length and SHA-256
+    #[arg(long, value_name = "CAPTURE")]
+    pub source: Option<PathBuf>,
+    /// Require a trusted SHA-256 of the exact manifest.json bytes
+    #[arg(long, value_name = "DIGEST")]
+    pub manifest_sha256: Option<String>,
+    /// Write the verification result as JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[cfg(feature = "workbench")]
@@ -270,27 +306,32 @@ pub enum ProgressMode {
 )]
 pub struct RecoveryOptions {
     /// Select the search effort: fast, normal, or deep
-    #[arg(long, value_enum, default_value = "normal")]
+    #[arg(
+        long,
+        value_enum,
+        hide_possible_values = true,
+        default_value = "normal"
+    )]
     pub profile: RecoveryProfile,
-    /// Recompute; retain previous output
+    /// Recompute and retain prior output
     #[arg(long)]
     pub refresh: bool,
-    /// Skip recovery cache reads and writes
+    /// Skip shared recovery cache
     #[arg(long)]
     pub no_cache: bool,
     /// Verify cached content in full before reuse
     #[arg(long)]
     pub strict_cache: bool,
     /// Choose progress output: auto, always, never, or json
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(long, value_enum, hide_possible_values = true, default_value = "auto")]
     pub progress: ProgressMode,
-    /// Limit extraction workers (default: automatic). Serial refinement accepts only 1
+    /// Limit extraction workers (automatic). Refinement requires 1
     #[arg(long, value_name = "COUNT", value_parser = super::value::nonzero_jobs)]
     pub jobs: Option<usize>,
-    /// Hide routine recovery progress and status messages
+    /// Hide progress and status
     #[arg(long)]
     pub quiet: bool,
-    /// Increase diagnostic detail; repeat for more detail
+    /// Increase detail (repeatable)
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     pub verbosity: u8,
     /// Recovery budget in bytes, KB/MB/GB/TB or KiB/MiB/GiB/TiB. Linux auto uses available memory (`MemAvailable`, cgroup headroom)
@@ -304,7 +345,7 @@ pub struct RecoveryOptions {
     /// Set the aggregate byte limit for refinement source and manifest reads
     #[arg(skip = RecoveryOptions::default().source_read_limit)]
     pub source_read_limit: u64,
-    /// Limit stage files; `SQLite` state has a separate allowance
+    /// Stage limit excluding `SQLite` state
     #[arg(
         long,
         value_name = "SIZE",
@@ -467,7 +508,11 @@ pub enum Command {
     #[cfg(all(target_os = "linux", feature = "daemon"))]
     Daemon(DaemonOptions),
     #[cfg(feature = "workbench")]
+    Investigation(super::InvestigationCommand),
+    #[cfg(feature = "workbench")]
     Export(ExportOptions),
+    #[cfg(feature = "workbench")]
+    VerifyExtract(VerifyExtractOptions),
     #[cfg(feature = "workbench")]
     Refine(RefineOptions),
     #[cfg(feature = "workbench")]

@@ -73,11 +73,15 @@ fn older_recovery_algorithm_does_not_reuse_a_current_evidence_result() -> Result
         .ok_or("result settings are missing")?;
     assert_eq!(
         settings.get("evidence_encoding_version"),
-        Some(&serde_json::json!(6))
+        Some(&serde_json::json!(
+            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION
+        ))
     );
     assert_eq!(
         manifest.pointer("/evidence/coverage/encoding_version"),
-        Some(&serde_json::json!(6))
+        Some(&serde_json::json!(
+            l2_workbench::evidence::PUBLISHED_EVIDENCE_ENCODING_VERSION
+        ))
     );
     // Only the recovery algorithm version changes in the published identity
     *manifest

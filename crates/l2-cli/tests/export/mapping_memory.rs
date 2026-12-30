@@ -185,7 +185,11 @@ fn selected_source_ranges_remain_charged_until_the_ranges_drop() -> TestResult {
         .ok_or("selected source provenance is missing")?;
     let index = super::CaseArtifactIndex::new(&case, None)?;
     let budget = MemoryBudget::new(8 * 1024 * 1024);
-    let ranges = super::selected_artifact_source_ranges(origin, &index, Some(&budget))?;
+    let ranges = super::selected_artifact_source_ranges(
+        (origin.id, origin.validation_evidence_node()),
+        &index,
+        Some(&budget),
+    )?;
     assert_eq!(ranges.ranges.len(), CHILDREN + 2);
     assert!(budget.snapshot()?.used(MemoryClass::Publication) > 0);
     drop(ranges);
@@ -216,9 +220,13 @@ fn direct_source_ranges_respect_pressure_and_release_their_charge() -> TestResul
     let index = super::CaseArtifactIndex::new(&case, None)?;
     let budget = MemoryBudget::new(64 * 1024);
     let blocker = budget.try_reserve(MemoryClass::Cache, budget.snapshot()?.limit_bytes)?;
-    let error = super::selected_artifact_source_ranges(&selected, &index, Some(&budget))
-        .err()
-        .ok_or("direct source ranges ignored shared publication memory")?;
+    let error = super::selected_artifact_source_ranges(
+        (selected.id, selected.validation_evidence_node()),
+        &index,
+        Some(&budget),
+    )
+    .err()
+    .ok_or("direct source ranges ignored shared publication memory")?;
     assert!(matches!(
         crate::memory_error::find(error.as_ref()),
         Some(MemoryError::Limit { .. })
@@ -226,7 +234,11 @@ fn direct_source_ranges_respect_pressure_and_release_their_charge() -> TestResul
     drop(blocker);
     assert_eq!(budget.snapshot()?.used_bytes, 0);
 
-    let ranges = super::selected_artifact_source_ranges(&selected, &index, Some(&budget))?;
+    let ranges = super::selected_artifact_source_ranges(
+        (selected.id, selected.validation_evidence_node()),
+        &index,
+        Some(&budget),
+    )?;
     assert_eq!(ranges.ranges.len(), 1);
     assert_eq!(ranges.ranges.first().map(|range| range.offset), Some(3));
     assert!(budget.snapshot()?.used(MemoryClass::Publication) > 0);

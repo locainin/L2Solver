@@ -1,6 +1,7 @@
 //! Render artifact descriptions and extraction coverage for terminal readers
 
 mod artifacts;
+mod zip;
 
 #[cfg(test)]
 pub(super) use artifacts::artifact_packet_summary;
@@ -60,6 +61,9 @@ pub(super) fn write_summary(
     let mut output = BufWriter::new(File::create_new(directory.join("summary.txt"))?);
     writeln!(output, "L2Solver capture export")?;
     write_export_completion(&mut output, summary.completion)?;
+    // Display integrity warnings before the detailed budgets and artifact inventory
+    let inventory = artifacts::inventory(summary.artifacts)?;
+    inventory.zip_groups.write_warning(&mut output)?;
     writeln!(
         output,
         "Recovery memory budget: {} bytes ({} MiB)",
@@ -73,7 +77,7 @@ pub(super) fn write_summary(
     write_evidence_status(&mut output, summary.evidence)?;
     write_artifact_status(&mut output, summary)?;
     write_tshark_status(&mut output, summary)?;
-    write_artifact_contents(&mut output, summary.artifacts)?;
+    write_artifact_contents(&mut output, summary.artifacts, inventory)?;
     write_tshark_contents(&mut output, summary)?;
     if limitations_required(summary) {
         writeln!(output, "Additional limitations: see limitations.txt")?;
@@ -86,9 +90,14 @@ pub(super) fn write_summary(
 }
 
 fn write_evidence_status(output: &mut impl Write, evidence: EvidenceCoverage) -> io::Result<()> {
+    let storage = if evidence.budget_bytes == evidence::STREAM_ALL_CASES {
+        "streaming all Cases".to_owned()
+    } else {
+        format!("{} byte aggregate storage budget", evidence.budget_bytes)
+    };
     writeln!(
         output,
-        "Evidence sidecar: {}; {} Cases retained ({} compressed bytes; {} logical JSONL bytes), {} omitted ({} compressed bytes; {} logical JSONL bytes), {} byte aggregate storage budget",
+        "Evidence sidecar: {}; {} Cases retained ({} compressed bytes; {} logical JSONL bytes), {} omitted ({} compressed bytes; {} logical JSONL bytes), {storage}",
         evidence::SIDECAR_FILE_NAME,
         evidence.retained_cases,
         evidence.retained_bytes,
@@ -96,7 +105,6 @@ fn write_evidence_status(output: &mut impl Write, evidence: EvidenceCoverage) ->
         evidence.omitted_cases,
         evidence.omitted_bytes,
         evidence.raw_omitted_bytes,
-        evidence.budget_bytes
     )
 }
 
@@ -280,6 +288,39 @@ pub(super) fn write_recovery_status(
     output: &mut impl Write,
     recovery: &RecoveryCoverage,
 ) -> io::Result<()> {
+    write_recovery_coverage(output, recovery)?;
+    write_u64_lines(
+        output,
+        &[
+            ("Recovery candidates evaluated", recovery.candidates),
+            (
+                "Complete negative transform searches",
+                recovery.complete_negative_transform_searches,
+            ),
+            (
+                "Structurally validated recovery artifacts",
+                recovery.validated_artifacts,
+            ),
+        ],
+    )?;
+    writeln!(
+        output,
+        "Recovery omission entries: {} (one entry may cover multiple omitted inputs or report details)",
+        recovery.omissions
+    )?;
+    writeln!(output, "Recovery cycle skips: {}", recovery.cycle_skips)?;
+    write_recovery_resource_status(output, &recovery.resources)
+}
+
+pub(super) fn write_recovery_coverage(
+    output: &mut impl Write,
+    recovery: &RecoveryCoverage,
+) -> io::Result<()> {
+    writeln!(
+        output,
+        "Paged file checks: {} unexamined frame occurrences, {} inconclusive transform searches",
+        recovery.unexamined_frame_occurrences, recovery.inconclusive_frame_transforms
+    )?;
     let status_rows = [
         (
             "Default recovery Case evidence collection",
@@ -308,6 +349,13 @@ pub(super) fn write_recovery_status(
             None,
         ),
         (
+            "Default recovery rule application",
+            recovery.flow_cases_with_incomplete_application,
+            recovery.cohort_cases_with_incomplete_application,
+            ("complete", "incomplete"),
+            None,
+        ),
+        (
             "Default recovery report details",
             recovery.flow_cases_with_incomplete_report_details,
             recovery.cohort_cases_with_incomplete_report_details,
@@ -326,27 +374,7 @@ pub(super) fn write_recovery_status(
             suffix.as_deref().unwrap_or("")
         )?;
     }
-    write_u64_lines(
-        output,
-        &[
-            ("Recovery candidates evaluated", recovery.candidates),
-            (
-                "Complete negative transform searches",
-                recovery.complete_negative_transform_searches,
-            ),
-            (
-                "Structurally validated recovery artifacts",
-                recovery.validated_artifacts,
-            ),
-        ],
-    )?;
-    writeln!(
-        output,
-        "Recovery omission entries: {} (one entry may cover multiple omitted inputs or report details)",
-        recovery.omissions
-    )?;
-    writeln!(output, "Recovery cycle skips: {}", recovery.cycle_skips)?;
-    write_recovery_resource_status(output, &recovery.resources)
+    Ok(())
 }
 
 fn recovery_case_status(

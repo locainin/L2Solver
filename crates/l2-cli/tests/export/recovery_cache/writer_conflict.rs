@@ -53,7 +53,7 @@ fn assert_writer_does_not_force_recovery(strict_cache: bool) -> Result<(), Box<d
         },
     )?;
     // Compare the entire evidence graph and provenance, not just an artifact hash
-    assert_cases_equal(&actual_case, &expected_case);
+    assert_cases_equal(&actual_case, &expected_case)?;
     assert_eq!(
         serde_json::to_value(actual.coverage)?,
         serde_json::to_value(expected.coverage)?

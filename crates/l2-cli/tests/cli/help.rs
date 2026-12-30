@@ -234,3 +234,30 @@ fn tshark_journal_count_budget_precisely() -> Result<(), Box<dyn std::error::Err
     assert!(!journal.contains("TShark JSON report"), "{journal}");
     Ok(())
 }
+
+#[test]
+fn root_help_groups_public_commands_once() -> Result<(), Box<dyn std::error::Error>> {
+    let text = render_help(&["--help"])?;
+    let commands = text.split_once("Options:").ok_or("missing options")?.0;
+    assert!(commands.contains("Capture and assessment"));
+    if cfg!(feature = "workbench") {
+        assert!(commands.contains("Evidence review"));
+        assert!(commands.contains("Recovery and investigation"));
+        let workbench = render_help(&["workbench", "--help"])?;
+        assert!(workbench.contains("l2solver workbench <COMMAND> --help"));
+        assert!(workbench.contains("Decode and reconstruct"));
+    }
+    for command in l2_cli::arguments::command()
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set())
+    {
+        let name = command.get_name();
+        let count = commands
+            .lines()
+            .filter(|line| line.starts_with("  "))
+            .filter(|line| line.split("  ").any(|word| word == name))
+            .count();
+        assert_eq!(count, 1, "{name} in {commands}");
+    }
+    Ok(())
+}

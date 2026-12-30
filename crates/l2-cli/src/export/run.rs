@@ -21,7 +21,7 @@ use crate::{
     result_directory::{ResultDirectory, ResultKind},
 };
 use l2_workbench::job::{
-    CacheStage, Counter, Job, MemoryBudget, Phase, PhaseOutcome, RecoveryPublicationSample,
+    Counter, Job, MemoryBudget, Phase, PhaseOutcome, RecoveryPublicationSample,
     RecoveryPublicationSourceBasis,
 };
 use std::{
@@ -47,14 +47,33 @@ pub fn run_with_job(
     options: &ExportOptions,
     output: &mut impl Write,
     job: &Job,
+    workspace: Option<&super::Workspace>,
 ) -> Result<bool, Box<dyn Error>> {
-    let artifact_limits = ArtifactLimits::default();
+    let Some(workspace) = workspace else {
+        return extract(options, output, job, None);
+    };
+    let identity = session::identity(options, job)?;
+    workspace.begin(options, &identity)?;
+    let result = extract(options, output, job, Some((&identity, workspace)));
+    let status = workspace.finish(job, options, &result);
+    crate::recovery_job::retain_cleanup_error(result, status, "workspace status")
+}
+
+fn extract(
+    options: &ExportOptions,
+    output: &mut impl Write,
+    job: &Job,
+    saved: Option<(&crate::result_directory::ResultIdentity, &super::Workspace)>,
+) -> Result<bool, Box<dyn Error>> {
     let destination = destination(options)?;
     let directory = ResultDirectory::inspect(&destination, ResultKind::Extract, job)?;
     if options.capture == Path::new("-") {
-        return run_standard_input(options, output, artifact_limits, job, &destination);
+        return run_standard_input(options, output, job, &destination);
     }
-    let identity = session::identity(options, job)?;
+    let identity = match saved {
+        Some((identity, _)) => identity.clone(),
+        None => session::identity(options, job)?,
+    };
     if !options.recovery.refresh
         && let Some(reused) = directory.reuse(
             &identity,
@@ -62,6 +81,11 @@ pub fn run_with_job(
             options.recovery.strict_cache,
             job,
         )?
+        // Verify the old publication first. Retrying an incomplete workspace
+        // keeps completed stages and the last known good package until commit
+        && (reused.complete
+            || !options.resume
+            || (!reused.memory_limited && options.execution_memory_limit.is_none()))
     {
         job.increment(Counter::CacheHits, 1)?;
         if !options.recovery.quiet {
@@ -72,6 +96,8 @@ pub fn run_with_job(
                 destination.display().to_string().escape_debug(),
                 if reused.complete {
                     ""
+                } else if saved.is_some() {
+                    " (partial, no new analysis performed). Supply --execution-memory-limit on resume to retry. See summary.txt for details"
                 } else {
                     " (partial, no new analysis performed). Use --refresh to retry. See summary.txt for details"
                 }
@@ -82,30 +108,8 @@ pub fn run_with_job(
     let memory = job
         .memory_budget()
         .cloned()
-        .unwrap_or_else(|| MemoryBudget::new(options.recovery.memory_limit));
-    job.start(Phase::Preparation, None)?;
-    job.set_current(Phase::Preparation, "opening recovery cache")?;
-    let opened = crate::recovery_job::RecoveryCache::open(
-        &identity,
-        &options.recovery,
-        CacheStage::CaptureIndex,
-        job,
-        Some(&memory),
-    );
-    let cache = match opened {
-        Ok(cache) => cache,
-        Err(error) => {
-            job.finish(
-                Phase::Preparation,
-                if job.is_cancelled() {
-                    PhaseOutcome::Cancelled
-                } else {
-                    PhaseOutcome::Failed
-                },
-            )?;
-            return Err(error);
-        }
-    };
+        .unwrap_or_else(|| MemoryBudget::new(options.working_memory()));
+    let cache = prepare_cache(&identity, options, job, &memory)?;
     let result = (|| {
         job.set_current(Phase::Preparation, "input and output policies accepted")?;
         job.check_cancelled()?;
@@ -116,11 +120,22 @@ pub fn run_with_job(
             job: Some(job),
             options: &options.recovery,
         };
-        directory.publish(&identity, job, |staging| {
-            let result = build_export(staging, options, artifact_limits, &context, None)?;
-            session::check_source_unchanged(options, &identity)?;
-            Ok(result)
-        })
+        directory.publish_with_receipt(
+            &identity,
+            job,
+            |staging| {
+                let limits = ArtifactLimits::file_extraction();
+                let result = build_export(staging, options, limits, &context, None)?;
+                session::check_source_unchanged(options, &identity, job)?;
+                Ok(result)
+            },
+            |path, (_, completion)| {
+                if let Some((_, workspace)) = saved {
+                    workspace.stage(path, completion.complete)?;
+                }
+                Ok(())
+            },
+        )
     })();
     if let Ok((_, Some(retained))) = &result {
         crate::publication_transition::retained_notice(retained, options.recovery.progress);
@@ -128,6 +143,32 @@ pub fn run_with_job(
     let ((count, completion), _) = cache.finish(result, job)?;
     print_completion(output, options, &destination, count, &completion)?;
     Ok(completion.complete)
+}
+
+fn prepare_cache(
+    identity: &crate::result_directory::ResultIdentity,
+    options: &ExportOptions,
+    job: &Job,
+    memory: &MemoryBudget,
+) -> Result<crate::recovery_job::RecoveryCache, Box<dyn Error>> {
+    job.start(Phase::Preparation, None)?;
+    job.set_current(Phase::Preparation, "opening recovery cache")?;
+    let opened =
+        crate::recovery_job::RecoveryCache::open_for_export(identity, options, job, memory);
+    match opened {
+        Ok(cache) => Ok(cache),
+        Err(error) => {
+            job.finish(
+                Phase::Preparation,
+                if job.is_cancelled() {
+                    PhaseOutcome::Cancelled
+                } else {
+                    PhaseOutcome::Failed
+                },
+            )?;
+            Err(error)
+        }
+    }
 }
 
 fn print_completion(
@@ -248,7 +289,7 @@ fn finalize_staged_reports(
     {
         let mut summary = Summary {
             capture: &options.capture,
-            memory_limit: options.recovery.memory_limit,
+            memory_limit: options.working_memory(),
             completion,
             coverage: &collected.coverage,
             discovery: *discovery,
@@ -260,7 +301,7 @@ fn finalize_staged_reports(
         };
         write_manifest(staging, &mut summary)?;
         write_summary(staging, &mut summary)?;
-        write_limitations(staging, &mut summary)?;
+        write_limitations(staging, &summary)?;
     }
     collected.evidence.finish()?;
     collected.limitations.remove()?;
@@ -325,7 +366,6 @@ fn capture_publication_sample(
 fn run_standard_input(
     options: &ExportOptions,
     output: &mut impl Write,
-    limits: ArtifactLimits,
     job: &Job,
     destination: &Path,
 ) -> Result<bool, Box<dyn Error>> {
@@ -333,7 +373,7 @@ fn run_standard_input(
     let fallback_memory = job
         .memory_budget()
         .is_none()
-        .then(|| MemoryBudget::new(options.recovery.memory_limit));
+        .then(|| MemoryBudget::new(options.working_memory()));
     let context = RecoveryContext {
         memory: job.memory_budget().or(fallback_memory.as_ref()),
         cache: None,
@@ -350,7 +390,7 @@ fn run_standard_input(
             let result = build_export(
                 staging,
                 options,
-                limits,
+                ArtifactLimits::default(),
                 &context,
                 Some(&publication_sample),
             )?;
@@ -379,7 +419,7 @@ fn run_standard_input(
     Ok(completion.complete)
 }
 
-fn destination(options: &ExportOptions) -> Result<PathBuf, Box<dyn Error>> {
+pub(super) fn destination(options: &ExportOptions) -> Result<PathBuf, Box<dyn Error>> {
     if let Some(path) = &options.output {
         return Ok(path.clone());
     }

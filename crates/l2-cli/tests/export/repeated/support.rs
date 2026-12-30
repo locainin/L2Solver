@@ -16,6 +16,8 @@ pub fn extraction_command(root: &Path, capture: &Path, destination: &Path) -> Co
     let mut command = Command::new(env!("CARGO_BIN_EXE_l2solver"));
     command
         .arg("extract")
+        // Compare identical recovery policies even if host memory changes between runs
+        .args(["--memory-limit", "2GiB"])
         .arg(capture)
         .arg("-o")
         .arg(destination)
@@ -85,8 +87,27 @@ pub(super) fn assert_invocation_diagnostics(
     for (directory, cache_hit) in [(cold, false), (warm, true), (uncached, false)] {
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join("manifest.json"))?)?;
-        let transitions = manifest
-            .pointer("/l2solver_result/job/recovery_transitions/records")
+        let receipt = manifest
+            .pointer("/l2solver_result/job/recovery_transitions")
+            .ok_or("recovery transition summary is missing")?;
+        let reduced = receipt.get("checkpoint_projection_version").is_some()
+            || receipt
+                .pointer("/funnel_omission_reasons/receipt_size")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|count| count > 0);
+        if reduced {
+            let diagnostics = manifest
+                .get("recovery_diagnostics")
+                .ok_or("full invocation diagnostics missing for reduced receipt")?;
+            assert_eq!(diagnostics.get("records"), receipt.get("records"));
+            assert!(
+                diagnostics
+                    .get("cohorts")
+                    .is_some_and(serde_json::Value::is_array)
+            );
+        }
+        let transitions = receipt
+            .get("records")
             .and_then(serde_json::Value::as_array)
             .ok_or("recovery transition records are missing")?;
         let has_stage = |expected| {
@@ -127,7 +148,7 @@ pub(super) fn assert_invocation_diagnostics(
     Ok(())
 }
 
-pub(super) fn assert_export_outputs_match(
+pub(in crate::export) fn assert_export_outputs_match(
     expected: &Path,
     actual: &Path,
 ) -> Result<(), Box<dyn Error>> {
@@ -196,9 +217,14 @@ pub(super) fn semantic_manifest(directory: &Path) -> Result<serde_json::Value, B
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(directory.join("manifest.json"))?)?;
     normalize_containment(&mut manifest)?;
-    let receipt = manifest
+    // Large transition reports move outside the job receipt. Compare all evidence,
+    // omissions and coverage while normalizing both locations of invocation telemetry
+    let fields = manifest
         .as_object_mut()
-        .and_then(|fields| fields.get_mut("l2solver_result"))
+        .ok_or("invalid extraction manifest")?;
+    fields.remove("recovery_diagnostics");
+    let receipt = fields
+        .get_mut("l2solver_result")
         .and_then(serde_json::Value::as_object_mut)
         .ok_or("result receipt is missing")?;
     normalize_job_snapshot(

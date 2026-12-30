@@ -1,4 +1,6 @@
+use super::{RecoveryCaseKind, RecoveryContext, recover};
 use crate::arguments::RecoveryOptions;
+use l2_workbench::job::Job;
 use l2_workbench::{
     evidence::{Case, Edge, EvidenceStatus, MAX_REASON_BYTES},
     job::cache::{Cache, SourceIdentity, StageKey, StageStatus},
@@ -6,6 +8,28 @@ use l2_workbench::{
 };
 use serde_json::{Value, json};
 use std::{error::Error, fs, path::Path};
+
+// Keep the cache and the job independent so uncached controls can still
+// measure work and cached setup can run without altering a test's counters
+pub(super) fn recover_flow(
+    case: &mut Case,
+    scope: &Value,
+    options: &RecoveryOptions,
+    cache: Option<&Cache>,
+    job: Option<&Job>,
+) -> super::super::Result<super::super::CachedRecovery> {
+    recover(
+        case,
+        RecoveryCaseKind::Flow,
+        scope,
+        &RecoveryContext {
+            memory: None,
+            cache,
+            job,
+            options,
+        },
+    )
+}
 
 pub(super) fn open_cache(root: &Path) -> Result<Cache, Box<dyn Error>> {
     open_cache_with_limit(root, 16 * 1024 * 1024)
@@ -68,15 +92,13 @@ pub(super) fn assert_snapshot_metadata(metadata: &Value) -> Result<(), Box<dyn E
     Ok(())
 }
 
-pub(super) fn assert_cases_equal(left: &Case, right: &Case) {
+pub(super) fn assert_cases_equal(left: &Case, right: &Case) -> Result<(), Box<dyn Error>> {
     assert_eq!(left.sources(), right.sources());
     assert_eq!(left.blobs(), right.blobs());
     assert_eq!(left.nodes(), right.nodes());
-    assert_eq!(
-        left.edges().expect("read fixture relationships"),
-        right.edges().expect("read fixture relationships")
-    );
+    assert_eq!(left.edges()?, right.edges()?);
     assert_eq!(left.limitations(), right.limitations());
+    Ok(())
 }
 
 pub(super) fn large_case_and_scope(edge_count: usize) -> Result<(Case, Value), Box<dyn Error>> {
@@ -129,7 +151,11 @@ pub(super) fn prior_three_format_key(
     let native = match version {
         32 => 5,
         33 => 6,
-        34 => 7,
+        34..=39 => 7,
+        40..=44 => 8,
+        // The paged native format follows each standalone format on 64-bit targets
+        45..=50 => 8 + u32::from(cfg!(target_pointer_width = "64")),
+        51 => 10 + u32::from(cfg!(target_pointer_width = "64")),
         _ => return Err("unknown recovery policy fixture".into()),
     };
     let policy = json!({
@@ -207,10 +233,13 @@ pub(super) fn store_case_with_inaccurate_snapshot_usage(
         .ok_or("snapshot usage fixture overflow")?;
     // Keep the exact files valid while corrupting only their diagnostic usage receipt
     let metadata = serde_json::to_value(super::super::RecoveryMetadataRef {
+        native_complete: None,
         coverage: &result.coverage,
+        task_dispositions: &result.task_dispositions,
         omissions: &result.omissions,
+        blocked_frames: &result.blocked_frames,
         case_storage_format: super::super::CASE_SNAPSHOT_FORMAT,
-        case_snapshot_usage: &usage,
+        case_snapshot_usage: Some(&usage),
     })?;
     let status = if result.coverage.is_complete() {
         StageStatus::Complete

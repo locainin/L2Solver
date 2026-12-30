@@ -47,11 +47,7 @@ fn writes_parent_and_lineage_resource_totals() -> Result<(), Box<dyn Error>> {
     write_recovery_status(&mut output, &coverage)?;
 
     let summary = std::fs::read_to_string(path)?;
-    assert!(summary.contains("Default recovery Case evidence collection: 1 complete, 0 incomplete flow Cases; not applicable (no cohort Cases)"));
-    assert!(summary.contains("Recovery parent-link ceiling per Case: 40"));
-    assert!(summary.contains("Default recovery discovery input coverage: 0 complete, 1 incomplete flow Cases; not applicable (no cohort Cases); 1 framing input runs and 0 record input frames omitted"));
-    assert!(summary.contains("Default recovery search exhaustiveness within the declared plan: 0 exhaustive, 1 non-exhaustive flow Cases; not applicable (no cohort Cases)"));
-    assert!(summary.contains("Default recovery report details: 1 complete, 0 incomplete flow Cases; not applicable (no cohort Cases)"));
+    assert_summary_coverage(&summary);
     assert!(summary.contains("Structurally validated recovery artifacts: 1"));
     assert!(summary.contains(&format!(
         "Recovery omission entries: {expected_omission_count} (one entry may cover multiple omitted inputs or report details)"
@@ -269,4 +265,61 @@ fn assert_aggregate_origin_totals(resources: &serde_json::Value) {
         resources.pointer("/pending_origin_links_remaining_total"),
         Some(&144.into())
     );
+}
+
+fn assert_summary_coverage(summary: &str) {
+    assert!(summary.contains("Default recovery Case evidence collection: 1 complete, 0 incomplete flow Cases; not applicable (no cohort Cases)"));
+    assert!(summary.contains("Recovery parent-link ceiling per Case: 40"));
+    assert!(summary.contains("Default recovery discovery input coverage: 0 complete, 1 incomplete flow Cases; not applicable (no cohort Cases); 1 framing input runs and 0 record input frames omitted"));
+    assert!(summary.contains("Default recovery search exhaustiveness within the declared plan: 0 exhaustive, 1 non-exhaustive flow Cases; not applicable (no cohort Cases)"));
+    assert!(
+        summary.contains("Default recovery rule application: 1 complete, 0 incomplete flow Cases")
+    );
+    assert!(summary.contains("Default recovery report details: 1 complete, 0 incomplete flow Cases; not applicable (no cohort Cases)"));
+}
+
+#[test]
+fn separates_blocked_frames_from_record_and_transform_coverage() -> Result<(), Box<dyn Error>> {
+    let mut run = recovery_run_summary(
+        INPUT_AND_SEARCH_INCOMPLETE,
+        3,
+        1,
+        1,
+        &flow_resource_totals(),
+    )?;
+    *run.test_omissions_mut() = vec![
+        RecoveryOmission::PagedFrameAnalysis {
+            input_node: 1,
+            receipt_node: 2,
+            analyzed_prefix: 72,
+            deferred: 9,
+        },
+        RecoveryOmission::FrameTransformLimit {
+            receipt_node: 2,
+            first_frame: 3,
+            end_frame: 72,
+            inconclusive: 5,
+        },
+    ];
+    let mut coverage = RecoveryCoverage::default();
+    coverage.record(&run, RecoveryCaseKind::Flow)?;
+    let mut aggregate = RecoveryCoverage::default();
+    aggregate.merge(&coverage)?;
+    let value = serde_json::to_value(aggregate)?;
+    assert_eq!(
+        value.get("unexamined_frame_occurrences"),
+        Some(&serde_json::json!(9))
+    );
+    assert_eq!(
+        value.get("inconclusive_frame_transforms"),
+        Some(&serde_json::json!(5))
+    );
+    assert_eq!(aggregate.omitted_record_input_frames, 0);
+    let mut text = Vec::new();
+    write_recovery_status(&mut text, &aggregate)?;
+    assert!(
+        String::from_utf8(text)?
+            .contains("9 unexamined frame occurrences, 5 inconclusive transform searches")
+    );
+    Ok(())
 }

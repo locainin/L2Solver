@@ -203,20 +203,10 @@ pub(super) fn validate_receipt(
             return Err(invalid_result("result receipt contains an unsafe output stamp").into());
         }
     }
-    let allowed_output_names = expected_names(kind, manifest);
-    if !output_stamps
-        .keys()
-        .all(|name| *name != MANIFEST_FILE && allowed_output_names.contains(name))
-        || !allowed_output_names
-            .iter()
-            .filter(|name| !matches!(**name, MANIFEST_FILE | LIMITATIONS_FILE))
-            .all(|name| output_stamps.contains_key(name))
-    {
-        return Err(invalid_result("result receipt contains an undeclared output file").into());
-    }
+    // Match artifacts directly and leave only the small metadata inventory
     for artifact in &manifest.artifacts {
         let stamp = output_stamps
-            .get(artifact.file.as_str())
+            .remove(artifact.file.as_str())
             .ok_or_else(|| invalid_result("result receipt is missing a declared artifact"))?;
         if stamp.sha256.is_none() {
             return Err(invalid_result("result receipt has no artifact SHA-256").into());
@@ -232,6 +222,12 @@ pub(super) fn validate_receipt(
             )
             .into());
         }
+    }
+    output_stamps.remove(LIMITATIONS_FILE);
+    if !required_metadata(manifest).all(|name| output_stamps.remove(name).is_some())
+        || !output_stamps.is_empty()
+    {
+        return Err(invalid_result("result receipt does not match the metadata files").into());
     }
     Ok(())
 }
@@ -262,7 +258,6 @@ fn validate_source_receipt(
 
 pub(super) fn validate_directory_entries(
     prepared: &publish::PreparedDirectoryReplacement,
-    kind: ResultKind,
     manifest: &OwnedManifest,
     receipt: Option<&ResultReceipt>,
 ) -> Result<(), Box<dyn Error>> {
@@ -280,14 +275,13 @@ pub(super) fn validate_directory_entries(
             && entry.link_count == 1;
         Ok((name, valid, entry.length))
     });
-    validate_entries(iter, kind, manifest, receipt)?;
+    validate_entries(iter, manifest, receipt)?;
     prepared.check_location()?;
     Ok(())
 }
 
 pub(super) fn validate_staged_entries(
     path: &Path,
-    kind: ResultKind,
     manifest: &OwnedManifest,
     receipt: Option<&ResultReceipt>,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -301,93 +295,60 @@ pub(super) fn validate_staged_entries(
         let valid = metadata.file_type().is_file() && stamp::single_link(&metadata);
         Ok((name, valid, metadata.len()))
     });
-    validate_entries(iter, kind, manifest, receipt)
+    validate_entries(iter, manifest, receipt)
 }
 
 fn validate_entries(
     entries: impl Iterator<Item = Result<(String, bool, u64), Box<dyn Error>>>,
-    kind: ResultKind,
     manifest: &OwnedManifest,
     receipt: Option<&ResultReceipt>,
 ) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut expected = expected_names(kind, manifest);
-    if let Some(receipt) = receipt {
-        expected.extend(receipt.output_files.iter().map(|stamp| stamp.file.as_str()));
-    }
-    let mut observed = BTreeSet::new();
-    let artifacts = manifest
-        .artifacts
-        .iter()
-        .map(|artifact| (artifact.file.as_str(), artifact))
-        .collect::<BTreeMap<_, _>>();
-    let stamps = receipt.map(|receipt| {
-        receipt
-            .output_files
-            .iter()
-            .map(|stamp| (stamp.file.as_str(), stamp))
-            .collect::<BTreeMap<_, _>>()
-    });
+    // Consume each permitted name once. One ordered inventory supplies the
+    // actual lengths for both the artifact list and the optional receipt
+    let mut expected = BTreeSet::from([MANIFEST_FILE, LIMITATIONS_FILE]);
+    expected.extend(required_metadata(manifest));
+    expected.extend(manifest.artifacts.iter().map(|item| item.file.as_str()));
+    let mut observed = BTreeMap::new();
     for entry in entries {
         let (name, valid_file, length) = entry?;
-        if !valid_file || !is_safe_flat_file_name(&name) || !expected.contains(name.as_str()) {
+        if !valid_file || !expected.remove(name.as_str()) {
             return Err(actionable_conflict(
                 "result directory contains an unexpected, unsafe, linked, or nested entry",
             )
             .into());
         }
-        if let Some(artifact) = artifacts.get(name.as_str())
-            && artifact.byte_length != length
-        {
+        observed.insert(name, length);
+    }
+    expected.remove(LIMITATIONS_FILE);
+    if !expected.is_empty() {
+        return Err(invalid_result("result directory is missing a declared output file").into());
+    }
+    for artifact in &manifest.artifacts {
+        if observed.get(&artifact.file) != Some(&artifact.byte_length) {
             return Err(
                 invalid_result("artifact length does not match its manifest record").into(),
             );
         }
-        if let Some(stamp) = stamps.as_ref().and_then(|stamps| stamps.get(name.as_str()))
-            && stamp.byte_length != length
-        {
-            return Err(invalid_result("output length does not match its stored receipt").into());
-        }
-        if !observed.insert(name) {
-            return Err(actionable_conflict(
-                "result directory contains an unexpected, unsafe, linked, or nested entry",
-            )
-            .into());
-        }
-    }
-    if !expected_names(kind, manifest)
-        .iter()
-        .filter(|name| **name != LIMITATIONS_FILE)
-        .all(|name| observed.contains(*name))
-    {
-        return Err(invalid_result("result directory is missing a declared output file").into());
     }
     observed.remove(MANIFEST_FILE);
-    if let Some(receipt) = receipt
-        && (receipt.output_files.len() != observed.len()
-            || !receipt
-                .output_files
-                .iter()
-                .all(|stamp| observed.contains(stamp.file.as_str())))
-    {
-        return Err(
-            invalid_result("result receipt does not cover the exact output file set").into(),
-        );
+    if let Some(receipt) = receipt {
+        if receipt.output_files.len() != observed.len() {
+            return Err(
+                invalid_result("result receipt does not cover the exact output file set").into(),
+            );
+        }
+        for stamp in &receipt.output_files {
+            if observed.get(&stamp.file) != Some(&stamp.byte_length) {
+                return Err(
+                    invalid_result("output length does not match its stored receipt").into(),
+                );
+            }
+        }
     }
-    Ok(observed.into_iter().collect())
+    Ok(observed.into_keys().collect())
 }
 
-fn expected_names(kind: ResultKind, manifest: &OwnedManifest) -> BTreeSet<&str> {
-    let mut expected = BTreeSet::from([MANIFEST_FILE, SUMMARY_FILE, LIMITATIONS_FILE]);
-    if kind == ResultKind::Extract
-        && let Some(file) = manifest.evidence_file.as_deref()
-    {
-        expected.insert(file);
-    }
-    expected.extend(
-        manifest
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.file.as_str()),
-    );
-    expected
+fn required_metadata(manifest: &OwnedManifest) -> impl Iterator<Item = &str> {
+    // The manifest parser permits a sidecar only for extraction
+    std::iter::once(SUMMARY_FILE).chain(manifest.evidence_file.as_deref())
 }

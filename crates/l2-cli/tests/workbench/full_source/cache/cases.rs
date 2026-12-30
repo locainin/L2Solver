@@ -74,13 +74,49 @@ fn native_key(
 }
 
 fn current_native_key(receipt: &IngestReceipt, flow_id: i64) -> Result<StageKey, Box<dyn Error>> {
+    // Pin the standalone key independently of the paged extraction key
+    native_key(receipt, flow_id, 10, "l2-native-case-v10")
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn paged_native_cache_is_distinct_and_keeps_small_cases_compact() -> TestResult {
+    use l2_workbench::evidence::{MAX_NODES, MAX_PAGED_EDGES};
+
+    let directory = tempfile::tempdir()?;
+    let (capture, cache) = prepare_capture(directory.path())?;
+    let mut indexed =
+        acquire_indexed_source(&capture, directory.path(), &AcquisitionOptions::default())?;
+    let flow = indexed
+        .store
+        .packet(&indexed.receipt.source_id, 1)?
+        .flow
+        .ok_or("no flow")?;
+    let legacy = analyze_flow(&indexed.store, &indexed.receipt, Some(&cache), None)?;
+    assert_eq!(legacy.node_limit(), MAX_NODES);
+    indexed.store.enable_paged_cases();
+    let job = Job::new("paged native cache");
+    for _ in 0..2 {
+        let case = analyze_flow(&indexed.store, &indexed.receipt, Some(&cache), Some(&job))?;
+        assert_eq!(case.relationship_limit(), MAX_PAGED_EDGES);
+        assert_eq!(case.to_json()?, legacy.to_json()?);
+    }
+    let counters = job.snapshot()?.counters;
+    assert_eq!(counters.get(&Counter::CacheMisses), Some(&1));
+    assert_eq!(counters.get(&Counter::CacheHits), Some(&1));
     let version = crate::workbench::full_source::NATIVE_CASE_VERSION;
-    native_key(
-        receipt,
-        flow_id,
+    let key = native_key(
+        &indexed.receipt,
+        flow,
         version,
         &format!("l2-native-case-v{version}"),
-    )
+    )?;
+    let entry = cache
+        .lookup(&key, CacheReadPolicy::CompleteOnly)?
+        .ok_or("missing paged entry")?;
+    assert!(entry.directory().join("case.graph.gz").is_file());
+    assert!(!entry.directory().join("case.sqlite").exists());
+    Ok(())
 }
 
 fn seed_snapshot(
@@ -266,7 +302,10 @@ fn native_case_rebuilds_old_snapshots() -> TestResult {
         (3, "l2-native-case-v3"),
         (5, "l2-native-case-v5"),
         (6, "l2-native-case-v6"),
-        (7, "l2-native-case-v6"),
+        (7, "l2-native-case-v7"),
+        (8, "l2-native-case-v7"),
+        (8, "l2-native-case-v8"),
+        (9, "l2-native-case-v9"),
     ] {
         let directory = tempfile::tempdir()?;
         let (capture, cache) = prepare_capture(directory.path())?;

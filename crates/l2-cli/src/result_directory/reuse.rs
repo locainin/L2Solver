@@ -136,6 +136,7 @@ fn verified_result(
     job.check_cancelled()?;
     Ok(ReusedResult {
         complete: manifest.complete,
+        memory_limited: manifest.memory_limited,
         // Inspection already matched every declared artifact to one validated receipt
         artifact_count: manifest.artifacts.len(),
     })

@@ -30,6 +30,24 @@ fn complete_and_partial_results_reuse_with_expected_status() -> TestResult {
         .reuse(false)?
         .ok_or("owned partial result should be reported")?;
     assert!(!partial_reused.complete);
+    assert!(!partial_reused.memory_limited);
+
+    // Transient memory denials leave uncached work even though all outputs
+    // of the previous run can pass their independent receipt checks
+    let mut manifest = read_manifest(&partial.output)?;
+    insert_json_field(
+        &mut manifest,
+        "",
+        "discovery_coverage",
+        json!({"recovery": {"memory_limited_cases": 2}}),
+    )?;
+    write_manifest(&partial.output, &manifest)?;
+    assert!(
+        partial
+            .reuse(true)?
+            .ok_or("missing partial result")?
+            .memory_limited
+    );
     Ok(())
 }
 

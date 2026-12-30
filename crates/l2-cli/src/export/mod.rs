@@ -15,6 +15,7 @@ mod run;
 mod session;
 mod summary;
 mod tshark_objects;
+mod workspace;
 
 #[cfg(test)]
 #[path = "../../tests/export/collection.rs"]
@@ -35,8 +36,12 @@ mod provenance_tests;
 #[path = "../../tests/export/source_identity.rs"]
 mod source_identity_tests;
 
+pub use coverage::RecoveryCoverage;
 pub use media::contains_bounded_media;
+pub use recovery_cache::BlockedFrame;
 pub use run::run_with_job;
+pub use workspace::Workspace;
+pub use workspace::files as workspace_files;
 
 #[cfg(test)]
 use self::{
@@ -49,8 +54,7 @@ use self::{
     },
     coverage::{
         DiscoveryCoverage, ExportCompletion, ExportCompletionInputs, RecoveryCaseKind,
-        RecoveryCoverage, discovery_coverage, export_completion, flow_analysis_complete,
-        tshark_is_complete,
+        discovery_coverage, export_completion, flow_analysis_complete, tshark_is_complete,
     },
     evidence::{EvidenceCoverage, EvidenceSidecar},
     limitations::{CaseLimitationOrigin, LimitationSpool, write_artifact_limitations},

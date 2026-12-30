@@ -1,15 +1,21 @@
-//! Bounded, disk-backed recovery evidence sidecar for capture exports
+//! Stream atomic Case members into a private, seekable capture export
+
+#[cfg(test)]
+#[path = "../../tests/export/evidence/streaming.rs"]
+mod tests;
 
 use flate2::{Compression, write::GzEncoder};
-use l2_workbench::evidence::{Case, PUBLISHED_EVIDENCE_ENCODING_VERSION, write_published_case};
+use l2_workbench::evidence::{
+    Case, DiskGraph, PUBLISHED_EVIDENCE_ENCODING_VERSION, write_published_case,
+};
 use l2_workbench::job::{MemoryBudget, MemoryClass};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     error::Error,
-    fs::{self, File},
-    io::{self, BufWriter, Write},
-    path::{Path, PathBuf},
+    fs::File,
+    io::{self, BufWriter, Seek, SeekFrom, Write},
+    path::Path,
 };
 
 pub(super) const SIDECAR_FILE_NAME: &str = "evidence.jsonl.gz";
@@ -18,7 +24,8 @@ pub(super) const ENCODING_VERSION: u32 = PUBLISHED_EVIDENCE_ENCODING_VERSION;
 pub(super) const COMPRESSION_POLICY_VERSION: u32 = 2;
 // Level 3 reduces repeated evidence while retaining a fast streaming encoder
 const CASE_COMPRESSION_LEVEL: u32 = 3;
-const TEMP_FILE_PREFIX: &str = ".l2solver-evidence-case-";
+// Preserve the numeric manifest schema while pinning all-Cases mode in the plan
+pub(super) const STREAM_ALL_CASES: u64 = u64::MAX;
 const RECORD_BUFFER_CAPACITY: usize = 64 * 1024;
 // Reserve compressor state and both live 64 KiB buffers for each active member
 const COMPRESSOR_MEMORY_BYTES: u64 = 2 * 1024 * 1024;
@@ -67,12 +74,23 @@ pub(super) struct EvidenceRecordResult {
     pub(super) compressed_bytes: u64,
 }
 
-/// Append complete Case records only after their entire encoding fits the aggregate budget
+/// Only complete gzip members advance the published coverage and file position
 pub(super) struct EvidenceSidecar {
-    staging: PathBuf,
     file: File,
     coverage: EvidenceCoverage,
     memory: Option<MemoryBudget>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EvidenceInput<'a> {
+    Resident(&'a Case),
+    Stored(&'a DiskGraph),
+}
+
+impl<'a> From<&'a Case> for EvidenceInput<'a> {
+    fn from(case: &'a Case) -> Self {
+        Self::Resident(case)
+    }
 }
 
 impl EvidenceSidecar {
@@ -99,79 +117,43 @@ impl EvidenceSidecar {
             coverage.retained_bytes = empty_member_bytes;
         }
         Ok(Self {
-            staging: staging.to_owned(),
             file,
             coverage,
             memory: memory.cloned(),
         })
     }
 
-    pub(super) fn record_case(
+    pub(super) fn record_case<'a>(
         &mut self,
-        case: &Case,
+        case: impl Into<EvidenceInput<'a>>,
         scope: &Value,
     ) -> Result<EvidenceRecordResult, Box<dyn Error>> {
-        let selected_cases = evidence_add(self.coverage.selected_cases, 1)?;
-        let compressed_spool_path = self
-            .staging
-            .join(format!("{TEMP_FILE_PREFIX}{selected_cases}.member.gz"));
-        let available_bytes = self
-            .coverage
-            .budget_bytes
-            .saturating_sub(self.coverage.retained_bytes);
-        let (usage, compressed) = write_case_member(
-            &compressed_spool_path,
-            case,
-            scope,
-            selected_cases,
-            available_bytes,
-            self.memory.as_ref(),
-        )?;
-        self.coverage.selected_cases = selected_cases;
-        let case_id = usage.case_id;
-        let encoded_bytes = usage.encoded_bytes;
-        let retained_end = self
-            .coverage
-            .retained_bytes
-            .checked_add(compressed.total_bytes)
-            .ok_or("evidence retained byte count overflow")?;
-        let retained = retained_end <= self.coverage.budget_bytes;
-        if retained {
-            if compressed.stored_bytes != compressed.total_bytes {
-                return Err(io::Error::other(
-                    "gzip spool is incomplete despite fitting the budget",
+        // Keep both accumulated lengths and the next ordinal provisional until
+        // the trailer, final buffer flush and all counter updates have succeeded
+        let mut next = self.coverage;
+        let result = next.append(&mut self.file, case.into(), scope, self.memory.as_ref());
+        if !matches!(&result, Ok(member) if member.retained) {
+            // An over-budget disposable member or failed write can have a prefix
+            // on disk. Roll back that prefix before permitting another append
+            let end = self.coverage.retained_bytes;
+            let rewind = self
+                .file
+                .set_len(end)
+                .and_then(|()| self.file.seek(SeekFrom::Start(end)));
+            if let Err(rollback) = rewind {
+                let Err(primary) = result else {
+                    return Err(rollback.into());
+                };
+                return Err(io::Error::new(
+                    primary.kind(),
+                    format!("{primary} (evidence rollback also failed: {rollback})"),
                 )
                 .into());
             }
-            let mut input = File::open(&compressed_spool_path)?;
-            io::copy(&mut input, &mut self.file)?;
-            self.coverage.retained_cases = evidence_add(self.coverage.retained_cases, 1)?;
-            self.coverage.retained_bytes = retained_end;
-            self.coverage.raw_retained_bytes = self
-                .coverage
-                .raw_retained_bytes
-                .checked_add(encoded_bytes)
-                .ok_or("raw evidence retained byte count overflow")?;
-        } else {
-            self.coverage.omitted_cases = evidence_add(self.coverage.omitted_cases, 1)?;
-            self.coverage.omitted_bytes = self
-                .coverage
-                .omitted_bytes
-                .checked_add(compressed.total_bytes)
-                .ok_or("evidence omitted byte count overflow")?;
-            self.coverage.raw_omitted_bytes = self
-                .coverage
-                .raw_omitted_bytes
-                .checked_add(encoded_bytes)
-                .ok_or("raw evidence omitted byte count overflow")?;
         }
-        fs::remove_file(compressed_spool_path)?;
-        Ok(EvidenceRecordResult {
-            case_id,
-            retained,
-            encoded_bytes,
-            compressed_bytes: compressed.total_bytes,
-        })
+        let member = result?;
+        self.coverage = next;
+        Ok(member)
     }
 
     pub(super) const fn coverage(&self) -> EvidenceCoverage {
@@ -180,104 +162,109 @@ impl EvidenceSidecar {
 
     pub(super) fn finish(&mut self) -> io::Result<()> {
         self.file.flush()?;
+        if self.file.metadata()?.len() != self.coverage.retained_bytes {
+            return Err(io::Error::other(
+                "evidence length differs from committed members",
+            ));
+        }
         self.file.sync_all()
     }
 }
 
+impl EvidenceCoverage {
+    fn append(
+        &mut self,
+        file: &mut File,
+        case: EvidenceInput<'_>,
+        scope: &Value,
+        memory: Option<&MemoryBudget>,
+    ) -> io::Result<EvidenceRecordResult> {
+        self.selected_cases = evidence_add(self.selected_cases, 1)?;
+        let available = self
+            .budget_bytes
+            .checked_sub(self.retained_bytes)
+            .ok_or_else(|| io::Error::other("invalid retained evidence length"))?;
+        let (usage, compressed_bytes) =
+            write_case_member(file, case, scope, self.selected_cases, available, memory)?;
+        let retained_end = evidence_add(self.retained_bytes, compressed_bytes)?;
+        let retained = retained_end <= self.budget_bytes;
+        if retained {
+            self.retained_cases = evidence_add(self.retained_cases, 1)?;
+            self.retained_bytes = retained_end;
+            self.raw_retained_bytes = evidence_add(self.raw_retained_bytes, usage.encoded_bytes)?;
+        } else {
+            self.omitted_cases = evidence_add(self.omitted_cases, 1)?;
+            self.omitted_bytes = evidence_add(self.omitted_bytes, compressed_bytes)?;
+            self.raw_omitted_bytes = evidence_add(self.raw_omitted_bytes, usage.encoded_bytes)?;
+        }
+        Ok(EvidenceRecordResult {
+            case_id: usage.case_id,
+            retained,
+            encoded_bytes: usage.encoded_bytes,
+            compressed_bytes,
+        })
+    }
+}
+
 fn write_case_member(
-    path: &Path,
-    case: &Case,
+    file: &mut File,
+    case: EvidenceInput<'_>,
     scope: &Value,
     ordinal: u64,
-    maximum_stored_bytes: u64,
+    available: u64,
     memory: Option<&MemoryBudget>,
-) -> io::Result<(l2_workbench::evidence::PublishedCaseUsage, CompressedSpool)> {
+) -> io::Result<(l2_workbench::evidence::PublishedCaseUsage, u64)> {
     let _lease = memory
         .map(|budget| budget.try_reserve(MemoryClass::Publication, COMPRESSOR_MEMORY_BYTES))
         .transpose()
         .map_err(io::Error::other)?;
-    let file = File::options().write(true).create_new(true).open(path)?;
-    let result = (|| {
-        // Buffer JSON before compression so short serializer writes do not become disk writes
-        let bounded = BoundedSpoolWriter::new(file, maximum_stored_bytes);
-        let encoder = GzEncoder::new(bounded, Compression::new(CASE_COMPRESSION_LEVEL));
-        let mut buffered = BufWriter::with_capacity(RECORD_BUFFER_CAPACITY, encoder);
-        let usage = write_published_case(case, scope, ordinal, &mut buffered, memory)?;
-        let encoder = buffered
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)?;
-        let mut bounded = encoder.finish()?;
-        bounded.flush()?;
-        Ok((
-            usage,
-            CompressedSpool {
-                total_bytes: bounded.total_bytes,
-                stored_bytes: bounded.stored_bytes,
-            },
-        ))
-    })();
-    if result.is_err() {
-        // Keep the original typed failure while the caller discards the staging directory
-        let _ = fs::remove_file(path);
-    }
-    result
+    // Buffer both sides of the compressor so tiny JSON writes never reach the file
+    let member = MemberWriter {
+        writer: BufWriter::with_capacity(RECORD_BUFFER_CAPACITY, file),
+        available,
+        total_bytes: 0,
+    };
+    let encoder = GzEncoder::new(member, Compression::new(CASE_COMPRESSION_LEVEL));
+    let mut buffered = BufWriter::with_capacity(RECORD_BUFFER_CAPACITY, encoder);
+    let usage = match case {
+        EvidenceInput::Resident(resident) => {
+            write_published_case(resident, scope, ordinal, &mut buffered, memory)?
+        }
+        EvidenceInput::Stored(graph) => {
+            graph.write_published_case(scope, ordinal, &mut buffered, memory)?
+        }
+    };
+    let encoder = buffered
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    let mut member = encoder.finish()?;
+    member.flush()?;
+    Ok((usage, member.total_bytes))
 }
 
-fn evidence_add(value: u64, increment: u64) -> Result<u64, Box<dyn Error>> {
+fn evidence_add(value: u64, increment: u64) -> io::Result<u64> {
     value
         .checked_add(increment)
-        .ok_or_else(|| "evidence coverage count overflow".into())
+        .ok_or_else(|| io::Error::other("evidence coverage count overflow"))
 }
 
-struct CompressedSpool {
+struct MemberWriter<'a> {
+    writer: BufWriter<&'a mut File>,
+    available: u64,
     total_bytes: u64,
-    stored_bytes: u64,
 }
 
-struct BoundedSpoolWriter {
-    writer: BufWriter<File>,
-    maximum_stored_bytes: u64,
-    total_bytes: u64,
-    stored_bytes: u64,
-    truncated: bool,
-}
-
-impl BoundedSpoolWriter {
-    fn new(file: File, maximum_stored_bytes: u64) -> Self {
-        Self {
-            writer: BufWriter::with_capacity(RECORD_BUFFER_CAPACITY, file),
-            maximum_stored_bytes,
-            total_bytes: 0,
-            stored_bytes: 0,
-            truncated: false,
-        }
-    }
-}
-
-impl Write for BoundedSpoolWriter {
+impl Write for MemberWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let length = u64::try_from(bytes.len())
             .map_err(|_| io::Error::other("compressed chunk length exceeds u64"))?;
-        let next_total = self
-            .total_bytes
-            .checked_add(length)
-            .ok_or_else(|| io::Error::other("compressed member length overflow"))?;
-
-        if !self.truncated {
-            let available = self.maximum_stored_bytes.saturating_sub(self.stored_bytes);
-            if length <= available {
-                self.writer.write_all(bytes)?;
-                self.stored_bytes = self
-                    .stored_bytes
-                    .checked_add(length)
-                    .ok_or_else(|| io::Error::other("compressed spool length overflow"))?;
-            } else {
-                // Discard this and later chunks once the physical budget cannot hold the member
-                self.truncated = true;
-            }
+        let end = evidence_add(self.total_bytes, length)?;
+        if end <= self.available {
+            self.writer.write_all(bytes)?;
         }
-
-        self.total_bytes = next_total;
+        // Continue measuring omitted members exactly. A storage error above
+        // always escapes, even when a later chunk would exceed the policy
+        self.total_bytes = end;
         Ok(bytes.len())
     }
 

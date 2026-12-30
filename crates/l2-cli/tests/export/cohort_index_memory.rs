@@ -20,6 +20,8 @@ fn collect_cohort(
     )?;
     super::collect_cohort_artifacts(
         &mut artifacts,
+        crate::export::evidence::EvidenceInput::Resident(&cohort.result.case),
+        None,
         cohort,
         Some("cohort-case"),
         &json!({"kind": "cohort"}),
@@ -137,6 +139,8 @@ fn unsorted_duplicate_lookups_keep_the_last_witness_and_exact_flow_context() -> 
     let budget = MemoryBudget::new(2 * 1024 * 1024);
     super::collect_cohort_artifacts(
         &mut artifacts,
+        crate::export::evidence::EvidenceInput::Resident(&cohort.result.case),
+        None,
         &cohort,
         Some("cohort-case"),
         &json!({"kind": "cohort"}),

@@ -1,4 +1,4 @@
-use super::{RecoveryCaseKind, RecoveryContext, recover, recovery_key};
+use super::{RecoveryCaseKind, RecoveryContext, recovery_key};
 use crate::arguments::RecoveryOptions;
 use l2_workbench::job::{
     CacheFallbackKind, CacheStage, Counter, Job,
@@ -6,6 +6,15 @@ use l2_workbench::job::{
 };
 use std::error::Error;
 use support::{assert_cases_equal, case_and_scope, open_cache, previous_recovery_key};
+
+fn recover(
+    case: &mut l2_workbench::evidence::Case,
+    kind: RecoveryCaseKind,
+    scope: &serde_json::Value,
+    context: &RecoveryContext<'_>,
+) -> super::Result<super::CachedRecovery> {
+    super::recover(case, kind, None, scope, context, &std::env::temp_dir())
+}
 
 #[path = "recovery_cache/compatibility.rs"]
 mod compatibility;

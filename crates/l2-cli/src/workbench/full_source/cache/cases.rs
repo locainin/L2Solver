@@ -2,9 +2,10 @@
 
 use super::super::invalid;
 use super::{
-    IndexedAnalysisContext, NATIVE_CASE_VERSION, Result, count_cache_hit, count_cache_miss,
-    source_identity,
+    IndexedAnalysisContext, LEGACY_NATIVE_CASE_VERSION, NATIVE_CASE_VERSION, Result,
+    count_cache_hit, count_cache_miss, source_identity,
 };
+use crate::case_snapshot::{self, database};
 use l2_workbench::{
     evidence::{CaseSnapshotLimits, CaseSnapshotUsage, MAX_CASE_JSON_BYTES},
     investigation::BuildResult,
@@ -25,7 +26,8 @@ const NATIVE_CASE_STAGE: &str = "native_case";
 struct NativeCaseMetadata {
     complete: bool,
     case_storage_format: u32,
-    case_snapshot_usage: CaseSnapshotUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    case_snapshot_usage: Option<CaseSnapshotUsage>,
 }
 
 /// Analyze a flow while reusing its complete native evidence case when available
@@ -53,27 +55,30 @@ pub fn investigate_flow(
         "flow_ids": [flow_id],
         "limits": limits,
     });
+    let version = if store.paged_cases_enabled() {
+        NATIVE_CASE_VERSION
+    } else {
+        LEGACY_NATIVE_CASE_VERSION
+    };
     let key = StageKey::new(
         NATIVE_CASE_STAGE,
-        NATIVE_CASE_VERSION,
-        format!("l2-native-case-v{NATIVE_CASE_VERSION}"),
+        version,
+        format!("l2-native-case-v{version}"),
         &policy,
         &source,
         &[],
     )?;
     match cache.lookup(&key, CacheReadPolicy::CompleteOnly) {
-        Ok(Some(entry)) => {
-            match load_cached_case(&entry, source_id, store.memory_budget(), cache.max_bytes()) {
-                Ok(result) => {
-                    if let Some(job) = context.job {
-                        job.check_cancelled()?;
-                    }
-                    count_cache_hit(context.job)?;
-                    return Ok(result);
+        Ok(Some(entry)) => match load_cached_case(&entry, source_id, store, cache.max_bytes()) {
+            Ok(result) => {
+                if let Some(job) = context.job {
+                    job.check_cancelled()?;
                 }
-                Err(error) => cache_failure(context, CacheFallbackKind::InvalidEntry, error)?,
+                count_cache_hit(context.job)?;
+                return Ok(result);
             }
-        }
+            Err(error) => cache_failure(context, CacheFallbackKind::InvalidEntry, error)?,
+        },
         Ok(None) => {}
         Err(error) => cache_failure(context, CacheFallbackKind::LookupFailed, error.into())?,
     }
@@ -92,19 +97,33 @@ pub fn investigate_flow(
 fn load_cached_case(
     entry: &CacheEntry,
     source_id: &str,
-    memory: Option<&MemoryBudget>,
+    store: &Store,
     maximum_storage_bytes: u64,
 ) -> Result<BuildResult> {
     let metadata = NativeCaseMetadata::deserialize(entry.metadata())?;
-    if metadata.case_storage_format != crate::case_snapshot::STORAGE_FORMAT {
-        return Err(invalid("cached native Case snapshot format is unsupported"));
-    }
-    let case = crate::case_snapshot::read(
-        entry,
-        metadata.case_snapshot_usage,
-        snapshot_limits(maximum_storage_bytes)?,
-        memory,
-    )?;
+    let memory = store.memory_budget();
+    // Only the caller can authorize a larger graph, regardless of any cache fields
+    let case = match (metadata.case_storage_format, metadata.case_snapshot_usage) {
+        (case_snapshot::STORAGE_FORMAT, Some(usage)) => {
+            let mut case = case_snapshot::read(
+                entry,
+                usage,
+                snapshot_limits(maximum_storage_bytes)?,
+                memory,
+            )?;
+            if store.paged_cases_enabled() {
+                case.enable_paged_relationships();
+            }
+            case
+        }
+        (database::STORAGE_FORMAT, None)
+            if store.paged_cases_enabled()
+                && entry.metadata().get("case_snapshot_usage").is_none() =>
+        {
+            database::restore_native(entry.directory(), maximum_storage_bytes, memory)?
+        }
+        _ => return Err(invalid("cached native Case snapshot format is unsupported")),
+    };
     if !matches!(case.sources(), [source] if source.id == source_id) {
         return Err(invalid("cached native Case belongs to a different source"));
     }
@@ -121,16 +140,22 @@ fn store_cached_case(
     memory: Option<&MemoryBudget>,
 ) -> Result<()> {
     let lease = cache.lease(key)?;
-    let usage = crate::case_snapshot::write(
-        &lease,
-        &result.case,
-        snapshot_limits(cache.max_bytes())?,
-        memory,
-    )?;
+    let (case_storage_format, case_snapshot_usage) = if result.case.requires_disk_graph() {
+        database::save(lease.directory(), &result.case, memory)?;
+        (database::STORAGE_FORMAT, None)
+    } else {
+        let usage = case_snapshot::write(
+            &lease,
+            &result.case,
+            snapshot_limits(cache.max_bytes())?,
+            memory,
+        )?;
+        (case_snapshot::STORAGE_FORMAT, Some(usage))
+    };
     let metadata = NativeCaseMetadata {
         complete: result.complete,
-        case_storage_format: crate::case_snapshot::STORAGE_FORMAT,
-        case_snapshot_usage: usage,
+        case_storage_format,
+        case_snapshot_usage,
     };
     drop(lease.commit(StageStatus::Complete, serde_json::to_value(metadata)?)?);
     Ok(())
@@ -167,3 +192,7 @@ fn snapshot_limits(maximum_storage_bytes: u64) -> Result<CaseSnapshotLimits> {
         u64::try_from(MAX_CASE_JSON_BYTES)?,
     ))
 }
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[path = "../../../../tests/workbench/full_source/cache/paged.rs"]
+mod paged_tests;

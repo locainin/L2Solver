@@ -566,3 +566,20 @@ fn kernel_pressure_followed_by_simulated_eacces_blocks_admission() -> TestResult
     println!("kernel_pressure_verified=1");
     Ok(())
 }
+
+#[test]
+fn tiny_case_forecast_leaves_room_for_resident_pages() -> TestResult {
+    let memory = MemoryBudget::new(64 * MIB);
+    let case = Case::with_memory_budget(&memory)?;
+    let growth = startup_growth(&case)?;
+    for (resident, expected) in [(32 * MIB, true), (57 * MIB, false)] {
+        memory.observe_system_memory(Some(SystemMemorySnapshot {
+            process_rss_bytes: resident,
+            process_peak_rss_bytes: resident,
+            cgroup: None,
+        }))?;
+        let snapshot = memory.snapshot()?;
+        assert_eq!(check_pressure(&snapshot, growth).is_ok(), expected);
+    }
+    Ok(())
+}

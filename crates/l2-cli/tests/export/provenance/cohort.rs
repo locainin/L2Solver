@@ -30,6 +30,8 @@ fn cohort_artifact_lookup_is_built_once_for_multiple_artifacts() -> Result<(), B
     COHORT_ARTIFACT_LOOKUP_BUILDS.with(|builds| builds.set(0));
     collect_cohort_artifacts(
         &mut artifacts,
+        crate::export::evidence::EvidenceInput::Resident(&cohort.result.case),
+        None,
         &cohort,
         Some("cohort-case"),
         &json!({"kind": "cohort"}),

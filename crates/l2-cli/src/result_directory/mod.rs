@@ -9,6 +9,7 @@ mod reuse;
 mod stamp;
 
 pub use handle::{ResultDirectory, ResultIdentity, ResultKind, ReusedResult};
+pub use manifest::verify_extract;
 pub use publish::PublicationProgressError;
 
 #[cfg(test)]
