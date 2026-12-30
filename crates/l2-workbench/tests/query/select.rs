@@ -37,7 +37,7 @@ fn packet_filters_supported_evidence_nodes() -> Result<(), Box<dyn Error>> {
         "dport=443",
         "packet=1..1",
     ])?;
-    let matches = select(&case, &selector);
+    let matches = select(&case, &selector)?;
 
     assert!(matches.iter().any(|item| item.node_id == packet));
     assert!(matches.iter().any(|item| item.node_id == evidence));
@@ -82,7 +82,7 @@ fn status_kind_without_other_packets() -> Result<(), Box<dyn Error>> {
         "status=hypothesis",
     ])?;
 
-    assert_eq!(select(&case, &selector).len(), 0);
+    assert_eq!(select(&case, &selector)?.len(), 0);
 
     let selector = Selector::parse(&[
         "src=192.0.2.0/24",
@@ -90,7 +90,7 @@ fn status_kind_without_other_packets() -> Result<(), Box<dyn Error>> {
         "vlan=37",
         "kind=packet",
     ])?;
-    assert_eq!(select(&case, &selector).len(), 1);
+    assert_eq!(select(&case, &selector)?.len(), 1);
     Ok(())
 }
 
@@ -119,7 +119,7 @@ fn raw_packet_unverified_address_details() -> Result<(), Box<dyn Error>> {
     )?;
 
     let selector = Selector::parse(&["dst=198.51.100.21/32", "proto=tcp", "packet=100..100"])?;
-    let matches = select(&case, &selector);
+    let matches = select(&case, &selector)?;
 
     let selected = matches.first().ok_or("matching packet was not selected")?;
     assert_eq!(matches.len(), 1);
@@ -140,7 +140,7 @@ fn non_ethernet_types_not_ethernet() -> Result<(), Box<dyn Error>> {
     )?;
     let selector = Selector::parse(&["dst=198.51.100.20/32", "proto=tcp"])?;
 
-    let matches = select(&case, &selector);
+    let matches = select(&case, &selector)?;
 
     assert_eq!(matches.len(), 0);
     Ok(())
@@ -170,8 +170,8 @@ fn vlan_filters_tags_auxiliary_metadata() -> Result<(), Box<dyn Error>> {
     let wire_tag = Selector::parse(&["vlan=5"])?;
     let auxiliary_tag = Selector::parse(&["vlan=7"])?;
 
-    assert_eq!(select(&case, &forged_scope).len(), 0);
-    let wire_match = select(&case, &wire_tag);
+    assert_eq!(select(&case, &forged_scope)?.len(), 0);
+    let wire_match = select(&case, &wire_tag)?;
     assert_eq!(wire_match.len(), 1);
     let wire_match = wire_match.first().ok_or("wire VLAN match missing")?;
     assert_eq!(
@@ -182,7 +182,7 @@ fn vlan_filters_tags_auxiliary_metadata() -> Result<(), Box<dyn Error>> {
             source: l2_workbench::query::VlanEvidenceSource::InBandBytes,
         }]
     );
-    let auxiliary_match = select(&case, &auxiliary_tag);
+    let auxiliary_match = select(&case, &auxiliary_tag)?;
     assert_eq!(auxiliary_match.len(), 1);
     let auxiliary_match = auxiliary_match
         .first()
@@ -208,7 +208,7 @@ fn udp_port_retained_transport_header() -> Result<(), Box<dyn Error>> {
     ))])?;
     let selector = Selector::parse(&["proto=udp", "dport=53"])?;
 
-    let matches = select(&case, &selector);
+    let matches = select(&case, &selector)?;
 
     assert_eq!(matches.len(), 1);
     assert_eq!(
@@ -231,7 +231,7 @@ fn query_match_serializes_provenance_fields() -> Result<(), Box<dyn Error>> {
         0x02,
     ))])?;
     let selector = Selector::parse(&["proto=tcp"])?;
-    let selected = select(&case, &selector);
+    let selected = select(&case, &selector)?;
     let first = selected.first().ok_or("packet match missing")?;
 
     let encoded = serde_json::to_value(first)?;
@@ -264,7 +264,7 @@ fn arp_icmp_decoded_packet_headers() -> Result<(), Box<dyn Error>> {
         ("proto=1", 2),
         ("proto=58", 3),
     ] {
-        let selected = select(&case, &Selector::parse(&[filter])?);
+        let selected = select(&case, &Selector::parse(&[filter])?)?;
         assert_eq!(selected.len(), 1, "{filter}");
         let matched = selected.first().ok_or("selected packet missing")?;
         assert_eq!(matched.packet_numbers, [packet_number], "{filter}");
@@ -275,7 +275,7 @@ fn arp_icmp_decoded_packet_headers() -> Result<(), Box<dyn Error>> {
         "field.arp.src.proto_ipv4=192.0.2.10",
         "field.eth.type=0x0806",
     ])?;
-    let arp_matches = select(&case, &arp_fields);
+    let arp_matches = select(&case, &arp_fields)?;
     assert_eq!(arp_matches.len(), 1);
     assert_eq!(
         arp_matches
@@ -285,7 +285,7 @@ fn arp_icmp_decoded_packet_headers() -> Result<(), Box<dyn Error>> {
         [1]
     );
     let icmpv6_field = Selector::parse(&["field.icmpv6.type=128"])?;
-    let icmpv6_matches = select(&case, &icmpv6_field);
+    let icmpv6_matches = select(&case, &icmpv6_field)?;
     assert_eq!(icmpv6_matches.len(), 1);
     assert_eq!(
         icmpv6_matches
@@ -305,7 +305,7 @@ fn exact_ip_retained_packet_facts() -> Result<(), Box<dyn Error>> {
     ])?;
     let selector = Selector::parse(&["src=192.0.2.10", "time=12..12", "field.ip.proto=1"])?;
 
-    let selected = select(&case, &selector);
+    let selected = select(&case, &selector)?;
 
     assert_eq!(selected.len(), 1);
     assert_eq!(
@@ -316,7 +316,7 @@ fn exact_ip_retained_packet_facts() -> Result<(), Box<dyn Error>> {
         [1]
     );
     assert!(
-        select(&case, &Selector::parse(&["time=22..22"])?)
+        select(&case, &Selector::parse(&["time=22..22"])?)?
             .iter()
             .any(|item| item.packet_numbers == [2])
     );
@@ -326,7 +326,7 @@ fn exact_ip_retained_packet_facts() -> Result<(), Box<dyn Error>> {
         8,
     ))])?;
     assert_eq!(
-        select(&untimed, &Selector::parse(&["time=0..2147483647"])?).len(),
+        select(&untimed, &Selector::parse(&["time=0..2147483647"])?)?.len(),
         0
     );
     Ok(())
@@ -341,7 +341,7 @@ fn fragmented_icmp_not_message_types() -> Result<(), Box<dyn std::error::Error>>
         .copy_from_slice(&1_u16.to_be_bytes());
     let case = case_with_packets(vec![PacketSpec::new(fragment)])?;
 
-    let selected = select(&case, &Selector::parse(&["field.icmp.type=8"])?);
+    let selected = select(&case, &Selector::parse(&["field.icmp.type=8"])?)?;
 
     assert_eq!(selected.len(), 0);
     Ok(())

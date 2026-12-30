@@ -92,7 +92,7 @@ fn assert_late_png_structure(
         .find(|blob| blob.id == structure_blob_id)
         .ok_or("late PNG structure bytes are missing")?;
     assert_eq!(structure_blob.bytes, body);
-    assert!(expansion.case().edges().iter().any(|edge| {
+    assert!(expansion.case().edges()?.iter().any(|edge| {
         edge.from == body_node
             && edge.to == structure.id
             && edge.relation == "parsed_as"

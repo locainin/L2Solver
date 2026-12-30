@@ -72,7 +72,10 @@ pub(super) fn assert_cases_equal(left: &Case, right: &Case) {
     assert_eq!(left.sources(), right.sources());
     assert_eq!(left.blobs(), right.blobs());
     assert_eq!(left.nodes(), right.nodes());
-    assert_eq!(left.edges(), right.edges());
+    assert_eq!(
+        left.edges().expect("read fixture relationships"),
+        right.edges().expect("read fixture relationships")
+    );
     assert_eq!(left.limitations(), right.limitations());
 }
 

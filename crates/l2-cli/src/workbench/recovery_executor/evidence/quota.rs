@@ -2,10 +2,8 @@ use super::super::{
     Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission, RecoveryTask,
 };
 use l2_workbench::{
-    evidence::{
-        Case, EvidenceError, MAX_BLOBS, MAX_EDGES, MAX_LIMITATIONS, MAX_NODES,
-        MAX_TOTAL_DETAILS_BYTES, MAX_TOTAL_SOURCE_RANGES,
-    },
+    evidence::{Case, EvidenceError, MAX_LIMITATIONS},
+    job::MemoryError,
     recovery::{
         RecoveryCandidateState, RecoveryError, RecoveryResource, RecoveryResult,
         classify_case_evidence_quota,
@@ -22,6 +20,31 @@ pub(in crate::workbench::recovery_executor) struct CaseEvidenceStop {
 }
 
 impl CaseEvidenceStop {
+    fn from_error(case: &Case, error: &EvidenceError) -> Option<Self> {
+        // Rollback releases partial graph writes. The rejected reservation
+        // records the real peak demand, including concurrent workers
+        if let EvidenceError::Memory(MemoryError::Limit {
+            limit,
+            used,
+            requested,
+        }) = error
+        {
+            return Some(Self {
+                resource: RecoveryResource::MemoryBytes,
+                limit: usize::try_from(*limit).ok()?,
+                used: usize::try_from(*used).ok()?,
+                requested: usize::try_from(*requested).ok()?,
+            });
+        }
+        let (resource, limit, used) = case_evidence_quota(case, error)?;
+        Some(Self {
+            resource,
+            limit,
+            used,
+            requested: 1,
+        })
+    }
+
     fn from_omission(omission: &RecoveryOmission) -> Option<Self> {
         let RecoveryOmission::ResourceExhausted {
             resource,
@@ -78,7 +101,7 @@ fn current_case_usage(case: &Case, resource: RecoveryResource) -> Option<usize> 
         RecoveryResource::EvidenceSourceRanges => Some(usage.source_ranges),
         RecoveryResource::EvidenceLimitations => Some(case.limitations().len()),
         RecoveryResource::EvidenceNodes => Some(case.nodes().len()),
-        RecoveryResource::EvidenceEdges => Some(case.edges().len()),
+        RecoveryResource::EvidenceEdges => Some(case.relationship_usage()),
         _ => None,
     }
 }
@@ -109,27 +132,27 @@ pub(in crate::workbench::recovery_executor) fn saturated_case_evidence(
     let candidates = [
         (
             RecoveryResource::EvidenceNodes,
-            MAX_NODES,
+            case.node_limit(),
             case.nodes().len(),
         ),
         (
             RecoveryResource::EvidenceEdges,
-            MAX_EDGES,
-            case.edges().len(),
+            case.relationship_limit(),
+            case.relationship_usage(),
         ),
         (
             RecoveryResource::EvidenceBlobs,
-            MAX_BLOBS,
+            case.blob_count_limit(),
             case.blobs().len(),
         ),
         (
             RecoveryResource::EvidenceTotalDetailsBytes,
-            MAX_TOTAL_DETAILS_BYTES,
+            case.details_limit(),
             usage.details_bytes,
         ),
         (
             RecoveryResource::EvidenceSourceRanges,
-            MAX_TOTAL_SOURCE_RANGES,
+            case.source_range_limit(),
             usage.source_ranges,
         ),
         (
@@ -212,16 +235,13 @@ impl Executor<'_> {
         let RecoveryExecutionError::Evidence(evidence_error) = error else {
             return Err(error);
         };
-        let Some((resource, limit, used)) = case_evidence_quota(self.case, &evidence_error) else {
+        let Some(stop) = CaseEvidenceStop::from_error(self.case, &evidence_error) else {
             return Err(RecoveryExecutionError::Evidence(evidence_error));
         };
-        let stop = CaseEvidenceStop {
-            resource,
-            limit,
-            used,
-            requested: 1,
-        };
         self.stop_candidate_for_case_evidence(candidate_id, stop, true)?;
+        // The previous committed checkpoint can retry this candidate. A
+        // transient refusal must never replace it or seed a reusable result
+        self.memory_limited |= stop.resource == RecoveryResource::MemoryBytes;
         Ok(stop)
     }
 }

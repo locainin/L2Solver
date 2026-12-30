@@ -34,7 +34,7 @@ fn recovered_udp_candidate_supplies_header() -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|node| node.kind == "udp_payload")
         .ok_or("missing UDP payload")?;
-    assert!(case.edges().iter().any(|edge| edge.from == candidate.id
+    assert!(case.edges()?.iter().any(|edge| edge.from == candidate.id
         && edge.to == payload.id
         && edge.relation == "derived_from"));
     assert_eq!(candidate.ranges.len(), 2);
@@ -69,7 +69,7 @@ fn recovered_udp_length_exact_provenance() -> Result<(), Box<dyn Error>> {
         Some((Some(2), 1))
     );
     assert!(
-        case.edges()
+        case.edges()?
             .iter()
             .any(|edge| edge.to == trailing.id && edge.relation == "derived_from")
     );

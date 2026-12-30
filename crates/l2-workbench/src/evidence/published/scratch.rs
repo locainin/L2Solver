@@ -6,7 +6,12 @@ use std::{
     io,
 };
 
+// Reuse an admitted high-water mark for sibling JSON fields only. Large objects
+// release their leases promptly so one receipt cannot monopolize the job budget
+const REUSABLE_BYTES: u64 = 64 * 1024;
+
 pub(super) struct Scratch {
+    live: Cell<u64>,
     lease: RefCell<Option<MemoryLease>>,
     failure: Cell<Option<MemoryError>>,
 }
@@ -18,6 +23,7 @@ impl Scratch {
             .transpose()
             .map_err(io::Error::other)?;
         Ok(Self {
+            live: Cell::new(0),
             lease: RefCell::new(lease),
             failure: Cell::new(None),
         })
@@ -28,7 +34,14 @@ impl Scratch {
         Ok(Charge {
             scratch: self,
             bytes,
+            reusable: false,
         })
+    }
+
+    pub(super) fn claim_field(&self, bytes: u64) -> io::Result<Charge<'_>> {
+        let mut charge = self.claim(bytes)?;
+        charge.reusable = true;
+        Ok(charge)
     }
 
     pub(super) fn grow(&self, bytes: u64) -> io::Result<()> {
@@ -36,24 +49,33 @@ impl Scratch {
         let Some(lease) = lease.as_mut() else {
             return Ok(());
         };
-        let total = lease
-            .bytes()
+        let total = self
+            .live
+            .get()
             .checked_add(bytes)
             .ok_or_else(|| io::Error::other("publication scratch count overflow"))?;
-        match lease.try_resize(total) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.failure.set(Some(error));
-                Err(io::Error::other(error))
-            }
+        if total > lease.bytes()
+            && let Err(error) = lease.try_resize(total)
+        {
+            self.failure.set(Some(error));
+            return Err(io::Error::other(error));
         }
+        self.live.set(total);
+        Ok(())
     }
 
-    fn release(&self, bytes: u64) {
+    fn release(&self, bytes: u64, reusable: bool) {
         let mut lease = self.lease.borrow_mut();
-        if let Some(lease) = lease.as_mut()
-            && let Err(error) = lease.try_resize(lease.bytes() - bytes)
-        {
+        let Some(lease) = lease.as_mut() else {
+            return;
+        };
+        let live = self.live.get() - bytes;
+        self.live.set(live);
+        // The enclosing parser charge flushes spare capacity on success or error
+        if reusable && live != 0 && lease.bytes() - live <= REUSABLE_BYTES {
+            return;
+        }
+        if let Err(error) = lease.try_resize(live) {
             self.failure.set(Some(error));
         }
     }
@@ -77,6 +99,7 @@ impl Scratch {
 pub(super) struct Charge<'a> {
     scratch: &'a Scratch,
     bytes: u64,
+    reusable: bool,
 }
 
 impl Charge<'_> {
@@ -92,6 +115,6 @@ impl Charge<'_> {
 
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
-        self.scratch.release(self.bytes);
+        self.scratch.release(self.bytes, self.reusable);
     }
 }

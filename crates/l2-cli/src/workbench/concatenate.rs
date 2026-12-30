@@ -33,7 +33,7 @@ pub(super) fn run(args: &ConcatenateArgs, output: &mut impl Write) -> Result<boo
     let mut case = load(&args.case)?;
     if args.nodes.len()
         > MAX_EDGES
-            .saturating_sub(case.edges().len())
+            .saturating_sub(case.edge_count())
             .saturating_sub(1)
     {
         return Err("concatenation parts exceed the remaining evidence relationship budget".into());

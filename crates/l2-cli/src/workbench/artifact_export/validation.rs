@@ -158,6 +158,24 @@ impl<'a> SelectionWorkCache<'a> {
         }
     }
 
+    // Reuse the existing validation pass without decompressing during publication
+    pub(super) fn zip_report(
+        &self,
+        blob_id: &'a str,
+    ) -> Option<&l2_workbench::artifact::zip::ZipArtifactReport> {
+        let key = (
+            blob_id,
+            validation_cache_label(ArtifactValidationFormat::Zip),
+        );
+        match &self.validation_by_blob_format.get(&key)?.outcome {
+            ArtifactValidationOutcome::Validated {
+                structure: l2_workbench::artifact::ArtifactStructure::Zip(report),
+                ..
+            } => Some(report),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_plain_text(&mut self, blob_id: &'a str, bytes: &'a [u8]) -> bool {
         if let Some(is_text) = self.text_by_blob.get(blob_id) {
             return *is_text;

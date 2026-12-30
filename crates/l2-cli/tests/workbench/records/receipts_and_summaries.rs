@@ -65,7 +65,7 @@ fn command_complete_objects_explains_incomplete() -> TestResult {
     }));
     assert!(
         result
-            .edges()
+            .edges()?
             .iter()
             .any(|e| e.from == input && e.to == object.id && e.relation == "assembled_from")
     );
@@ -119,14 +119,14 @@ fn command_prefix_without_complete_objects() -> TestResult {
         receipt.pointer("/assembly/groups/0/complete"),
         Some(&json!(false))
     );
-    assert!(result.edges().iter().any(|e| {
+    assert!(result.edges()?.iter().any(|e| {
         e.to == issue.id
             && e.reason
                 .contains("No operator-supplied terminal sequence establishes an end")
     }));
     assert!(
         result
-            .edges()
+            .edges()?
             .iter()
             .any(|e| e.from == input && e.to == candidate.id && e.relation == "candidate_from")
     );

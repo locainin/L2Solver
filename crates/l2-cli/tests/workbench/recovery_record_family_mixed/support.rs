@@ -98,11 +98,13 @@ pub(super) fn assert_exact_case_equality(actual: &Case, expected: &Case) -> Test
         )
         .into());
     }
-    if let Some(index) = first_difference(actual.edges(), expected.edges()) {
+    let actual_edges = actual.edges()?;
+    let expected_edges = expected.edges()?;
+    if let Some(index) = first_difference(&actual_edges, &expected_edges) {
         return Err(format!(
             "edge {index} differs: actual={:?}, expected={:?}",
-            actual.edges().get(index),
-            expected.edges().get(index)
+            actual_edges.get(index),
+            expected_edges.get(index)
         )
         .into());
     }

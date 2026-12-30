@@ -69,7 +69,7 @@ impl CaseIndex {
         memory: Option<&MemoryBudget>,
     ) -> Result<Self, RecoveryExecutionError> {
         if cursor.node_count > case.nodes().len()
-            || cursor.edge_count > case.edges().len()
+            || cursor.edge_count > case.edge_count()
             || !cursor.scan_ledger.is_valid_checkpoint()?
         {
             return Err(RecoveryError::InvalidCheckpoint.into());
@@ -155,7 +155,7 @@ impl CaseIndex {
         case: &Case,
         collect_seeds: bool,
     ) -> Result<(usize, Vec<(u64, String)>), RecoveryExecutionError> {
-        if self.node_count > case.nodes().len() || self.edge_count > case.edges().len() {
+        if self.node_count > case.nodes().len() || self.edge_count > case.edge_count() {
             return Err(RecoveryError::InvariantFailure.into());
         }
 
@@ -167,11 +167,11 @@ impl CaseIndex {
         }
         let mut work = self.index_new_nodes(case, collect_seeds, &mut seeds, case.nodes().len())?;
         work = work
-            .checked_add(self.index_new_edges(case, case.edges().len())?)
+            .checked_add(self.index_new_edges(case, case.edge_count())?)
             .ok_or(RecoveryError::InvariantFailure)?;
 
         self.node_count = case.nodes().len();
-        self.edge_count = case.edges().len();
+        self.edge_count = case.edge_count();
         let roots = if collect_seeds {
             let (roots, sort_work) = sort_root_seeds(&seeds)?;
             work = work
@@ -253,7 +253,7 @@ impl CaseIndex {
         end: usize,
     ) -> Result<usize, RecoveryExecutionError> {
         let mut work = 0_usize;
-        for edge in case.edges().iter().take(end).skip(self.edge_count) {
+        for edge in case.edges()?.iter().take(end).skip(self.edge_count) {
             work = work
                 .checked_add(edge.relation.len())
                 .and_then(|total| total.checked_add(edge.reason.len()))

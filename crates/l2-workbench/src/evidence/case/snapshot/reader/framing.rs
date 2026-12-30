@@ -2,16 +2,17 @@
 
 use super::super::super::super::{FLOW_SELECTION_KIND, receipt_verification};
 use super::super::super::{
-    EvidenceError, MAX_BLOBS, MAX_EDGES, MAX_LIMITATIONS, MAX_NODE_DETAILS_BYTES,
-    MAX_NODE_KIND_BYTES, MAX_NODES, MAX_REASON_BYTES, MAX_RELATION_BYTES, MAX_SOURCES,
-    MAX_TOTAL_DETAILS_BYTES, MAX_TOTAL_SOURCE_RANGES, SCHEMA_VERSION, memory, validate_content_id,
-    validate_import_source_label, validate_label, validate_text,
+    EvidenceError, MAX_BLOBS, MAX_EDGES, MAX_LIMITATIONS, MAX_LOGICAL_EDGES,
+    MAX_NODE_DETAILS_BYTES, MAX_NODE_KIND_BYTES, MAX_NODES, MAX_REASON_BYTES, MAX_RELATION_BYTES,
+    MAX_SOURCES, MAX_TOTAL_DETAILS_BYTES, MAX_TOTAL_SOURCE_RANGES, SCHEMA_VERSION, memory,
+    validate_content_id, validate_import_source_label, validate_label, validate_text,
 };
 use super::super::{
     CaseSnapshotLimits,
     format::{
-        MAX_SNAPSHOT_RECORD_BYTES, RangeCount, RawEdge, RawNode, RawSnapshotRecord, RawSource,
-        SNAPSHOT_BUFFER_CAPACITY, SNAPSHOT_FORMAT_VERSION, SnapshotHeader,
+        GROUPED_SNAPSHOT_VERSION, MAX_SNAPSHOT_RECORD_BYTES, RangeCount, RawEdge, RawNode,
+        RawSnapshotRecord, RawSource, SNAPSHOT_BUFFER_CAPACITY, SNAPSHOT_FORMAT_VERSION,
+        SnapshotHeader,
     },
     io::{case_too_large, read_error},
 };
@@ -129,9 +130,11 @@ pub(super) fn validate_header(
     header: &SnapshotHeader,
     limits: CaseSnapshotLimits,
 ) -> Result<SnapshotCounts, EvidenceError> {
-    if header.format_version != SNAPSHOT_FORMAT_VERSION {
-        return Err(EvidenceError::InvalidJson);
-    }
+    let edge_limit = match header.format_version {
+        SNAPSHOT_FORMAT_VERSION => MAX_EDGES,
+        GROUPED_SNAPSHOT_VERSION => MAX_LOGICAL_EDGES,
+        _ => return Err(EvidenceError::InvalidJson),
+    };
     if header.schema_version != SCHEMA_VERSION {
         return Err(EvidenceError::UnsupportedSchema {
             found: header.schema_version,
@@ -146,7 +149,7 @@ pub(super) fn validate_header(
     let sources = checked_count(header.source_count, MAX_SOURCES, "sources")?;
     let blobs = checked_count(header.blob_count, MAX_BLOBS, "blobs")?;
     let nodes = checked_count(header.node_count, MAX_NODES, "nodes")?;
-    let edges = checked_count(header.edge_count, MAX_EDGES, "edges")?;
+    let edges = checked_count(header.edge_count, edge_limit, "edges")?;
     let limitations = checked_count(header.limitation_count, MAX_LIMITATIONS, "limitations")?;
     if header.blob_pack_bytes > limits.maximum_storage_bytes {
         return Err(case_too_large(

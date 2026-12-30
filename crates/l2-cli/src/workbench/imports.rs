@@ -97,7 +97,7 @@ fn link_import_relationships(
         }
     }
     let mut pairs = BTreeSet::new();
-    let available = l2_workbench::evidence::MAX_EDGES - case.edges().len();
+    let available = l2_workbench::evidence::MAX_EDGES - case.edge_slots();
     // Preserve direct object provenance before adding optional cross-source correlations
     let retained_signature_nodes = signature_nodes.len().min(available);
     let signature_relationships_omitted = retained_signature_nodes != signature_nodes.len();

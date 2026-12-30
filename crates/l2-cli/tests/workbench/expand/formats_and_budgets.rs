@@ -53,7 +53,7 @@ fn expand_recovers_trailer_der_values() -> TestResult {
         .find(|n| n.kind == "der_value" && n.details.get("tag_number") == Some(&json!(4)))
         .ok_or("missing DER octet string")?;
     assert_eq!(blob_bytes(&result, octets)?, b"abc");
-    assert_contains_member_edge(&result, input, member.id);
+    assert_contains_member_edge(&result, input, member.id)?;
     Ok(())
 }
 

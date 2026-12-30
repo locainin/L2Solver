@@ -1,6 +1,8 @@
 //! Core Case data structures, limits, constructors, and read-only accessors
 
-use super::{Blob, Edge, EvidenceError, Node, Source, memory, transaction};
+use super::{
+    Blob, EdgeLinks, EdgeRows, EvidenceError, Node, RetainedEdge, Source, memory, transaction,
+};
 use crate::job::MemoryBudget;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,16 +26,17 @@ pub const MAX_BLOB_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BLOBS: usize = MAX_NODES + MAX_SOURCES;
 /// Maximum number of observation and derivation nodes
 pub const MAX_NODES: usize = 65_536;
-/// Maximum number of directed evidence relationships
+/// Maximum number of edge storage slots and legacy scalar edges
 pub const MAX_EDGES: usize = 131_072;
 /// Maximum encoded JSON details for one node
 pub const MAX_NODE_DETAILS_BYTES: usize = 4 * 1024;
 /// Maximum UTF-8 bytes in a retained evidence-node kind
 pub const MAX_NODE_KIND_BYTES: usize = 64;
-/// Maximum encoded JSON details across all nodes
+/// Maximum aggregate encoded node details in legacy Cases and stream snapshots
 pub const MAX_TOTAL_DETAILS_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum source ranges retained by one node
-/// One reconstructed run can reference every observation in its source range
+/// Maximum source ranges retained by one ordinary observation node
+///
+/// A dechunked body with a separate range receipt uses the case-wide bound
 pub const MAX_NODE_RANGES: usize = crate::tcp_range::MAX_OBSERVATIONS;
 /// Maximum source ranges retained by one case
 pub const MAX_TOTAL_SOURCE_RANGES: usize = 131_072;
@@ -59,7 +62,7 @@ pub struct CaseResourceLimits {
 }
 
 impl CaseResourceLimits {
-    const fn is_unlimited(&self) -> bool {
+    pub(super) const fn is_unlimited(&self) -> bool {
         self.blob_bytes.is_none()
     }
 }
@@ -70,7 +73,7 @@ impl CaseResourceLimits {
 /// `Case::validate` independently recomputes the totals and rejects inconsistent counters
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CaseResourceUsage {
-    /// Bytes in distinct retained blobs, counting each deduplicated blob once
+    /// Bytes in distinct retained blobs, including their external report payloads
     pub blob_bytes: usize,
     /// Compact JSON encoded byte length of all retained node details
     pub details_bytes: usize,
@@ -79,40 +82,30 @@ pub struct CaseResourceUsage {
 }
 
 /// A validated, content-addressed evidence graph with bounded retained data
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Case {
     pub(in crate::evidence) schema_version: u32,
     pub(in crate::evidence) collection_complete: bool,
-    #[serde(skip_serializing_if = "CaseResourceLimits::is_unlimited")]
     pub(in crate::evidence) resource_limits: CaseResourceLimits,
     pub(in crate::evidence) sources: Vec<Source>,
     pub(in crate::evidence) blobs: Vec<Blob>,
     pub(in crate::evidence) nodes: Vec<Node>,
-    pub(in crate::evidence) edges: Vec<Edge>,
+    pub(in crate::evidence) edges: EdgeRows,
     pub(in crate::evidence) limitations: Vec<String>,
-    #[serde(skip)]
     pub(in crate::evidence) blob_bytes: usize,
-    #[serde(skip)]
+    pub(in crate::evidence) payloads: super::payloads::Payloads,
+    // Original JSON length less the resident blob length across distinct packed reports
+    pub(in crate::evidence) receipt_savings: usize,
     pub(in crate::evidence) details_bytes: usize,
-    #[serde(skip)]
     pub(super) blob_index: HashMap<String, usize>,
-    #[serde(skip)]
-    pub(super) edge_index: HashMap<EdgeIndexKey, usize>,
-    #[serde(skip)]
+    pub(super) edge_index: HashMap<EdgeIndexKey, u32>,
     pub(super) edge_links: Vec<EdgeLinks>,
-    #[serde(skip)]
     pub(super) edge_hash: RandomState,
-    #[serde(skip)]
     pub(super) source_index: HashMap<String, usize>,
-    #[serde(skip)]
     pub(super) range_count: usize,
     // A stable token lets recovery work stay tied to this exact graph
-    #[serde(skip)]
     pub(super) identity: Arc<()>,
-    #[serde(skip)]
     pub(super) transaction_checkpoints: Vec<transaction::CaseCheckpoint>,
-    #[serde(skip)]
     pub(super) memory: Option<memory::CaseMemory>,
 }
 
@@ -124,9 +117,16 @@ impl PartialEq for Case {
             && self.sources == other.sources
             && self.blobs == other.blobs
             && self.nodes == other.nodes
-            && self.edges == other.edges
+            && self.edge_count() == other.edge_count()
+            && (std::ptr::eq(self, other)
+                || self
+                    .edge_pages(0, None)
+                    .zip(other.edge_pages(0, None))
+                    .all(|pair| matches!(pair, (Ok(a), Ok(b)) if a == b)))
             && self.limitations == other.limitations
             && self.blob_bytes == other.blob_bytes
+            && self.payloads.rows == other.payloads.rows
+            && self.receipt_savings == other.receipt_savings
             && self.details_bytes == other.details_bytes
             && self.blob_index == other.blob_index
             && self.source_index == other.source_index
@@ -143,21 +143,7 @@ impl Default for Case {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) struct EdgeIndexKey {
-    pub(super) from: u64,
-    pub(super) to: u64,
-    pub(super) relation_hash: u64,
-    pub(super) reason_hash: u64,
-    pub(super) status: u8,
-    pub(super) exact: bool,
-}
-
-// Position plus one preserves zero as the end of each collision chain
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct EdgeLinks {
-    pub(super) coarse: usize,
-    pub(super) exact: usize,
-}
+pub(super) struct EdgeIndexKey(pub(super) u32);
 
 /// Opaque identity token for one exact retained Case instance
 #[derive(Clone, Debug)]
@@ -172,6 +158,67 @@ impl CaseIdentity {
 }
 
 impl Case {
+    /// The largest mutable graph admitted by the 64-bit extraction plan
+    ///
+    /// This bounds the number of active identities. It never reserves their
+    /// storage up front, and does not limit the streaming graph reader
+    pub const MAX_PAGED_NODES: usize = 1 << 20;
+    /// Every distinct blob must be referenced by a node or source
+    pub const MAX_PAGED_BLOBS: usize = Self::MAX_PAGED_NODES + MAX_SOURCES;
+    /// Upper bound on all source mappings in a mutable paged graph
+    pub const MAX_PAGED_RANGES: usize = 10_000_000;
+    /// Combined upper bound under the per-node detail limit
+    pub const MAX_PAGED_DETAILS_BYTES: usize =
+        Self::MAX_PAGED_NODES.saturating_mul(MAX_NODE_DETAILS_BYTES);
+
+    // The caller opts into disk storage. Persisted fields cannot raise limits
+    pub(in crate::evidence) const fn is_paged(&self) -> bool {
+        cfg!(target_pointer_width = "64")
+            && matches!(self.edges.policy, super::edges::RelationshipPolicy::Paged)
+    }
+
+    /// Number of node identities accepted under the current storage policy
+    #[must_use]
+    pub const fn node_limit(&self) -> usize {
+        if self.is_paged() {
+            Self::MAX_PAGED_NODES
+        } else {
+            MAX_NODES
+        }
+    }
+
+    /// The largest number of distinct blobs the nodes and sources can reference
+    #[must_use]
+    pub const fn blob_count_limit(&self) -> usize {
+        if self.is_paged() {
+            Self::MAX_PAGED_BLOBS
+        } else {
+            MAX_BLOBS
+        }
+    }
+
+    /// Aggregate range limit, independent of the per-node mapping limit
+    #[must_use]
+    pub const fn source_range_limit(&self) -> usize {
+        if self.is_paged() {
+            Self::MAX_PAGED_RANGES
+        } else {
+            MAX_TOTAL_SOURCE_RANGES
+        }
+    }
+
+    /// Aggregate detail bytes admissible under the active storage policy
+    #[must_use]
+    pub const fn details_limit(&self) -> usize {
+        // On paged workspaces only the per-node bound and actual memory admission
+        // constrain detail growth. The product is an upper bound, never a reservation
+        if self.is_paged() {
+            Self::MAX_PAGED_DETAILS_BYTES
+        } else {
+            MAX_TOTAL_DETAILS_BYTES
+        }
+    }
+
     /// Create an empty case using the current schema
     #[must_use]
     pub fn new() -> Self {
@@ -182,9 +229,11 @@ impl Case {
             sources: Vec::new(),
             blobs: Vec::new(),
             nodes: Vec::new(),
-            edges: Vec::new(),
+            edges: EdgeRows::default(),
             limitations: Vec::new(),
             blob_bytes: 0,
+            payloads: super::payloads::Payloads::default(),
+            receipt_savings: 0,
             details_bytes: 0,
             blob_index: HashMap::new(),
             edge_index: HashMap::new(),
@@ -241,7 +290,7 @@ impl Case {
     /// Make an independent Case copy, reserving a separate charge when memory admission is active
     ///
     /// # Errors
-    /// Returns an admission error when the copy cannot fit in the shared budget
+    /// Returns an error if copying fails verification, storage or shared memory admission
     pub fn try_clone(&self) -> Result<Self, EvidenceError> {
         // A cloned graph can diverge and must have its own live charge
         let memory = self
@@ -256,9 +305,11 @@ impl Case {
             sources: self.sources.clone(),
             blobs: self.blobs.clone(),
             nodes: self.nodes.clone(),
-            edges: self.edges.clone(),
+            edges: self.edges.try_clone()?,
             limitations: self.limitations.clone(),
             blob_bytes: self.blob_bytes,
+            payloads: self.copy_payloads()?,
+            receipt_savings: self.receipt_savings,
             details_bytes: self.details_bytes,
             blob_index: self.blob_index.clone(),
             edge_index: self.edge_index.clone(),
@@ -322,7 +373,7 @@ impl Case {
     #[must_use]
     pub const fn resource_usage(&self) -> CaseResourceUsage {
         CaseResourceUsage {
-            blob_bytes: self.blob_bytes,
+            blob_bytes: self.blob_bytes.saturating_add(self.payloads.bytes()),
             details_bytes: self.details_bytes,
             source_ranges: self.range_count,
         }
@@ -358,10 +409,34 @@ impl Case {
         &self.nodes
     }
 
-    /// Return evidence edges in their stable insertion order
-    #[must_use]
-    pub fn edges(&self) -> &[Edge] {
-        &self.edges
+    /// Materialize all relationships in insertion order, borrowing a resident slice when possible
+    ///
+    /// Prefer [`Case::edge_pages`] for bounded reads of large Cases
+    ///
+    /// # Errors
+    /// Returns an error if the relationship store cannot be read or the allocation fails
+    pub fn edges(&self) -> Result<std::borrow::Cow<'_, [RetainedEdge]>, EvidenceError> {
+        self.edges.read(0..self.edge_count())
+    }
+
+    /// Stop at the first matching relationship, loading at most one page at a time
+    ///
+    /// # Errors
+    /// Returns an error if the relationship store cannot be read
+    pub fn any_edge(
+        &self,
+        mut matches: impl FnMut(&RetainedEdge) -> bool,
+    ) -> Result<bool, EvidenceError> {
+        for page in self.edge_pages(0, None) {
+            if page
+                .map_err(|_| EvidenceError::RelationshipStorage)?
+                .iter()
+                .any(&mut matches)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Return an opaque token used to bind retained work to this exact case instance

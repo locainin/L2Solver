@@ -74,7 +74,7 @@ fn probe_records_rejection() -> Result<(), Box<dyn Error>> {
         .find(|node| node.kind == "artifact_parse_issue")
         .ok_or("parse issue node is missing")?;
     assert_eq!(issue.details.get("parent_node"), Some(&json!(root)));
-    assert!(service.case().edges().iter().any(|edge| {
+    assert!(service.case().edges()?.iter().any(|edge| {
         edge.from == root
             && edge.to == issue.id
             && edge.relation == "failed_to_parse"
@@ -108,7 +108,7 @@ fn probe_continues_after_corruption() -> Result<(), Box<dyn Error>> {
         })
         .ok_or("valid candidate was not expanded after the rejected candidate")?;
     assert!(expanded.created_nodes.contains(&structure.id));
-    assert!(service.case().edges().iter().any(|edge| {
+    assert!(service.case().edges()?.iter().any(|edge| {
         edge.from == valid_root && edge.to == structure.id && edge.relation == "parsed_as"
     }));
     Ok(())
@@ -227,9 +227,8 @@ fn created_nodes_keep_provenance() -> Result<(), Box<dyn Error>> {
     assert!(outcome.created_nodes.contains(&structure.id));
     assert_eq!(structure.blob.as_deref(), Some(input_blob.as_str()));
     assert_eq!(structure.details.get("input_node"), Some(&json!(root)));
-    let parsed_as = service
-        .case()
-        .edges()
+    let edges = service.case().edges()?;
+    let parsed_as = edges
         .iter()
         .find(|edge| edge.from == root && edge.to == structure.id && edge.relation == "parsed_as")
         .ok_or("input-to-structure provenance edge is missing")?;

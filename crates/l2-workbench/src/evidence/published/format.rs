@@ -13,7 +13,11 @@ use super::details_budget::count_details;
 pub(super) const LEGACY_VERSION: u32 = 3;
 pub(super) const COMPACT_VERSION: u32 = 4;
 pub(super) const INDEX_VERSION: u32 = 5;
-pub(super) const VERSION: u32 = 6;
+pub(super) const RUN_VERSION: u32 = 6;
+pub(super) const GROUPED_VERSION: u32 = 7;
+pub(super) const VERSION: u32 = 8;
+// The writer splits long runs at page boundaries, bounding expansion per record
+pub(super) const PAGE: usize = 1024;
 pub(super) const MAX_STRINGS: usize = 4096;
 pub(super) const MAX_DICTIONARY_BYTES: usize = 512 * 1024;
 
@@ -24,7 +28,7 @@ pub(super) struct HeaderRef<'a> {
     pub(super) ordinal: u64,
     pub(super) scope: &'a Value,
     pub(super) metadata: &'a super::canonical::Metadata,
-    pub(super) strings: &'a [&'a str],
+    pub(super) strings: &'a [String],
     pub(super) counts: Counts,
 }
 
@@ -360,7 +364,9 @@ fn deserialize_ranges<'de, D>(deserializer: D) -> Result<Vec<Range>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    super::super::bounded::deserialize_vec::<D, _, { super::super::MAX_NODE_RANGES }>(deserializer)
+    super::super::bounded::deserialize_vec::<D, _, { super::super::MAX_TOTAL_SOURCE_RANGES }>(
+        deserializer,
+    )
 }
 
 #[derive(Deserialize)]

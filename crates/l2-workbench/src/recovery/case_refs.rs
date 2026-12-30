@@ -162,12 +162,15 @@ pub(super) fn validate_derived_inputs(
 ) -> Result<(), super::RecoveryError> {
     for node_id in node_ids {
         let _ = evidence_blob(case, *node_id)?;
-        if !case.has_edge(
-            *node_id,
-            parent_result_node_id,
-            "derived_from",
-            EvidenceStatus::Observed,
-        ) {
+        if !case
+            .has_edge(
+                *node_id,
+                parent_result_node_id,
+                "derived_from",
+                EvidenceStatus::Observed,
+            )
+            .map_err(|_| super::RecoveryError::RelationshipStorage)?
+        {
             return Err(super::RecoveryError::UnlinkedDerivedInput {
                 parent_candidate_id: parent_id,
                 child_node_id: *node_id,
@@ -185,12 +188,15 @@ pub(super) fn validate_validated_inputs(
 ) -> Result<(), super::RecoveryError> {
     for node_id in node_ids {
         let _ = evidence_blob(case, *node_id)?;
-        if !case.has_edge(
-            *node_id,
-            validation_node_id,
-            "validated_range",
-            EvidenceStatus::Observed,
-        ) {
+        if !case
+            .has_edge(
+                *node_id,
+                validation_node_id,
+                "validated_range",
+                EvidenceStatus::Observed,
+            )
+            .map_err(|_| super::RecoveryError::RelationshipStorage)?
+        {
             return Err(super::RecoveryError::UnlinkedValidatedInput {
                 parent_candidate_id: parent_id,
                 child_node_id: *node_id,
@@ -225,12 +231,14 @@ pub(super) fn validated_origin_aliases(
         for origin in parent_input.origin_node_ids() {
             let origin_blob = evidence_blob(case, *origin)?;
             if origin_blob.id != exact_blob.id
-                || !case.has_edge(
-                    validation_node_id,
-                    *origin,
-                    "recovery_result",
-                    EvidenceStatus::ConstraintSatisfied,
-                )
+                || !case
+                    .has_edge(
+                        validation_node_id,
+                        *origin,
+                        "recovery_result",
+                        EvidenceStatus::ConstraintSatisfied,
+                    )
+                    .map_err(|_| super::RecoveryError::RelationshipStorage)?
             {
                 return Err(super::RecoveryError::UnlinkedValidatedInput {
                     parent_candidate_id: parent_id,
@@ -327,7 +335,8 @@ fn missing_result_origins_for_origins(
     let mut seen = HashSet::new();
     let mut missing = Vec::new();
     for origin_node_id in origin_node_ids {
-        if seen.insert(origin_node_id) && !result_linked_to_origin(case, contract, origin_node_id) {
+        if seen.insert(origin_node_id) && !result_linked_to_origin(case, contract, origin_node_id)?
+        {
             missing.push(origin_node_id);
         }
     }
@@ -360,13 +369,14 @@ fn result_linked_to_origin(
     case: &Case,
     contract: RecoveryResultEvidenceContract,
     origin_node_id: u64,
-) -> bool {
+) -> Result<bool, super::RecoveryError> {
     case.has_edge(
         contract.node_id,
         origin_node_id,
         contract.relation,
         contract.status,
     )
+    .map_err(|_| super::RecoveryError::RelationshipStorage)
 }
 
 #[cfg(test)]

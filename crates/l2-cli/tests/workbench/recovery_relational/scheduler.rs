@@ -527,11 +527,15 @@ fn assert_normal_outputs(case: &Case, stored: &[StoredSample], expected: &[Vec<u
                     .as_deref()
                     .and_then(|id| case.blob(id))
                     .is_some_and(|blob| &blob.bytes == plaintext)
-                && case.edges().iter().any(|edge| {
-                    edge.from == node.id
-                        && edge.to == sample.node_id
-                        && edge.relation == "derived_from"
-                })
+                && case
+                    .edges()
+                    .expect("read fixture relationships")
+                    .iter()
+                    .any(|edge| {
+                        edge.from == node.id
+                            && edge.to == sample.node_id
+                            && edge.relation == "derived_from"
+                    })
         });
         assert!(
             output.is_some(),

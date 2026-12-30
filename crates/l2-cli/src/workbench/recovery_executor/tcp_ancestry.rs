@@ -1,6 +1,6 @@
 //! Resolve TCP ancestry only when its recorded parent links are unique
 
-use l2_workbench::evidence::{Case, Edge, EvidenceStatus, Node};
+use l2_workbench::evidence::{Case, EvidenceStatus, Node, RetainedEdge};
 use std::collections::HashMap;
 
 #[cfg(test)]
@@ -37,7 +37,7 @@ pub(super) struct TcpAncestryIndex {
 impl TcpAncestryIndex {
     pub(super) fn index_edge_in_case(
         &mut self,
-        edge: &Edge,
+        edge: &RetainedEdge,
         case: &Case,
     ) -> Result<(), std::collections::TryReserveError> {
         if edge.relation != "contains" {
@@ -51,7 +51,7 @@ impl TcpAncestryIndex {
 
     pub(super) fn index_edge(
         &mut self,
-        edge: &Edge,
+        edge: &RetainedEdge,
         nodes: &HashMap<u64, &Node>,
     ) -> Result<(), std::collections::TryReserveError> {
         if edge.relation != "contains" {
@@ -90,10 +90,16 @@ impl TcpAncestryIndex {
     pub(super) fn index_case(
         case: &Case,
         nodes: &HashMap<u64, &Node>,
-    ) -> Result<Self, std::collections::TryReserveError> {
+    ) -> Result<Self, super::RecoveryExecutionError> {
         let mut index = Self::default();
-        for edge in case.edges() {
-            index.index_edge(edge, nodes)?;
+        for edge in case.edges()?.iter() {
+            index.index_edge(edge, nodes).map_err(|e| {
+                super::case_input::operational(
+                    super::RecoveryStage::FramingDiscovery,
+                    "TCP ancestry allocation failed",
+                    e,
+                )
+            })?;
         }
         Ok(index)
     }

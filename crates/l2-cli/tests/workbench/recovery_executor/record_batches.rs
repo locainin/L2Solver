@@ -438,7 +438,7 @@ pub(super) fn decoding_receipt_for_output(
     case: &Case,
     output_node: u64,
 ) -> Result<u64, Box<dyn Error>> {
-    case.edges()
+    case.edges()?
         .iter()
         .find(|edge| edge.relation == "produced" && edge.to == output_node)
         .and_then(|edge| {

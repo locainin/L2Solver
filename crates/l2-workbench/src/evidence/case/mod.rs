@@ -6,6 +6,7 @@ use super::{
 };
 
 mod codec;
+mod edges;
 #[cfg(test)]
 #[path = "../../../tests/evidence/case_index.rs"]
 mod index_tests;
@@ -15,6 +16,7 @@ mod mapping;
 pub(super) mod memory;
 mod model;
 mod mutations;
+pub(super) mod payloads;
 mod prefix;
 mod query;
 mod snapshot;
@@ -22,14 +24,17 @@ mod snapshot;
 mod transaction;
 mod validation;
 
-use model::{EdgeIndexKey, EdgeLinks};
-use mutations::copy_blob_bytes;
+use edges::EdgeLinks;
 #[cfg(test)]
-use query::edge_index_key;
+use edges::edge_index_key;
+pub use edges::{EdgeDescription, MAX_LOGICAL_EDGES, MAX_PAGED_EDGES, RetainedEdge};
+pub(super) use edges::{EdgeGroupCounter, EdgeRows, SPILL_AT};
+use model::EdgeIndexKey;
+use mutations::copy_blob_bytes;
 
 pub(super) use integrity::{
-    encoded_details_length, validate_content_id, validate_import_source_label, validate_label,
-    validate_text,
+    encoded_details_length, validate_content_id, validate_extent, validate_import_source_label,
+    validate_label, validate_range_count, validate_source_fields, validate_text,
 };
 pub use mapping::{CheckedByteMappingCursor, clip_byte_mappings, clip_byte_mappings_with_memory};
 pub use model::{

@@ -229,11 +229,13 @@ pub(super) fn assert_tcp_context_ancestry(case: &Case, ctxs: &[TcpContext]) {
         );
         assert!(
             case.edges()
+                .expect("read fixture relationships")
                 .iter()
                 .any(|e| e.from == c.episode && e.to == c.direction && e.relation == "contains")
         );
         assert!(
             case.edges()
+                .expect("read fixture relationships")
                 .iter()
                 .any(|e| e.from == c.direction && e.to == c.run && e.relation == "contains")
         );

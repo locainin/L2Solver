@@ -12,6 +12,34 @@ fn fixture(version: u32) -> TestResult<Vec<u8>> {
     replace(bytes, "header", "/value/version", json!(version))
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn only_paged_publication_accepts_aggregate_details_beyond_legacy_limits() -> TestResult {
+    use l2_workbench::evidence::{MAX_TOTAL_DETAILS_BYTES, PublishedEvidenceLimits};
+
+    // Repeated dictionary values minimize the wire size. The reader must count
+    // each expanded occurrence even when its text is stored only once
+    let mut case = Case::new();
+    case.enable_paged_relationships();
+    let details = json!({"text": "z".repeat(MAX_NODE_DETAILS_BYTES - 11)});
+    for _ in 0..=MAX_TOTAL_DETAILS_BYTES / MAX_NODE_DETAILS_BYTES {
+        node(&mut case, "receipt", details.clone())?;
+    }
+    assert!(case.resource_usage().details_bytes > MAX_TOTAL_DETAILS_BYTES);
+    let encoded = super::assert_roundtrip(&case, &json!({"kind":"details"}), 1)?;
+    let legacy = replace(&encoded, "header", "/value/version", json!(7))?;
+    let limits = PublishedEvidenceLimits::new(64 << 20, 16 << 20);
+    let error = super::decode_bytes(7, &legacy, limits)
+        .err()
+        .ok_or("legacy decoder accepted oversized details")?;
+    assert!(
+        error
+            .to_string()
+            .contains("Case details exceed their limit")
+    );
+    Ok(())
+}
+
 fn wrap_value(version: u32, value: &Value) -> Value {
     if version == 3 {
         json!({"kind":"value","value":value})

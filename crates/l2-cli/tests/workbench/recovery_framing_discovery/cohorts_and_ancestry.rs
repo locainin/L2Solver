@@ -322,7 +322,7 @@ fn assert_gapped_frames_match_runs(case: &Case, src: &str, runs: &[u64]) -> Test
         let in_node = field!(&fr.details, "input_node").as_u64().ok_or("in")?;
         assert!(runs.contains(&in_node));
         let parents: Vec<_> = case
-            .edges()
+            .edges()?
             .iter()
             .filter(|e| e.to == fr.id && e.relation == "candidate_framed_as")
             .map(|e| e.from)

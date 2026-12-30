@@ -1,10 +1,10 @@
 use super::{TestResult, bytes_node, edge, node, range};
 use l2_workbench::{
     evidence::{
-        Case, Edge,
+        Case,
         EvidenceStatus::{Hypothesis, Observed},
         Node, PUBLISHED_EVIDENCE_ENCODING_VERSION as V, PublishedCaseUsage,
-        PublishedEvidenceLimits, Source, decode_published_evidence,
+        PublishedEvidenceLimits, RetainedEdge, Source, decode_published_evidence,
         write_published_case as write_case_with_budget,
     },
     job::{MemoryBudget, MemoryClass, MemoryError},
@@ -102,7 +102,7 @@ struct CanonicalRecord<'a> {
     sources: &'a [Source],
     blobs: Vec<BlobRecord<'a>>,
     nodes: &'a [Node],
-    edges: &'a [Edge],
+    edges: &'a [RetainedEdge],
     limitations: &'a [String],
 }
 
@@ -136,7 +136,7 @@ fn canonical(case: &Case, scope: &Value, ordinal: u64) -> TestResult<(String, Ve
         sources: case.sources(),
         blobs,
         nodes: case.nodes(),
-        edges: case.edges(),
+        edges: &case.edges()?,
         limitations: case.limitations(),
     };
     let mut encoded = serde_json::to_vec(&record)?;

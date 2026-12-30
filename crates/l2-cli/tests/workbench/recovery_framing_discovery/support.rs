@@ -342,7 +342,7 @@ pub(super) fn run_framing(case: &mut Case) -> TestResult<RecoveryExecutionOutcom
 }
 
 pub(super) fn observed_parent(case: &Case, child: u64) -> TestResult<u64> {
-    case.edges()
+    case.edges()?
         .iter()
         .find(|e| e.to == child && e.relation == "contains" && e.status == EvidenceStatus::Observed)
         .map(|e| e.from)
@@ -431,7 +431,7 @@ pub(super) fn assert_materialized_framing_receipt(
         field!(&receipt.details, "selection_basis"),
         &json!({"kind":basis,"report_node":report_node})
     );
-    assert!(case.edges().iter().any(|e| {
+    assert!(case.edges()?.iter().any(|e| {
         e.from == report_node && e.to == *rid && e.relation == "framing_rule_selected_from"
     }));
     assert!(!candidate_origins(cand).contains(&report_node));

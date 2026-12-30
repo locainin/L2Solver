@@ -123,7 +123,7 @@ pub(in crate::workbench::recovery_executor) fn apply_input_limits(
 pub(super) fn index_edges(case: &Case) -> Result<(EdgeIndex, usize), RecoveryExecutionError> {
     let mut index = EdgeIndex::default();
     let mut scan_work = 0_usize;
-    for edge in case.edges() {
+    for edge in case.edges()?.iter() {
         index
             .tcp_ancestry
             .index_edge_in_case(edge, case)

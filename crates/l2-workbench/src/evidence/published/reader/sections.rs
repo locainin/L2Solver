@@ -1,78 +1,32 @@
 //! Ordered published evidence section decoders for sources, blobs, nodes, edges, and limitations
 
 use super::stream::{CanonicalWriter, RecordReader, comma, invalid, json};
+use super::{PublishedEvent, Visitor, blobs::Blobs};
 use crate::evidence::{
-    Edge, MAX_LIMITATION_BYTES, MAX_NODE_DETAILS_BYTES, MAX_NODE_KIND_BYTES, MAX_NODE_RANGES,
-    MAX_REASON_BYTES, MAX_RELATION_BYTES, MAX_TOTAL_DETAILS_BYTES, MAX_TOTAL_SOURCE_RANGES, Node,
-    Source, SourceRange,
-    case::{validate_content_id, validate_label, validate_text},
+    Edge, MAX_LIMITATION_BYTES, MAX_NODE_DETAILS_BYTES, MAX_NODE_KIND_BYTES, MAX_REASON_BYTES,
+    MAX_RELATION_BYTES, MAX_TOTAL_DETAILS_BYTES, MAX_TOTAL_SOURCE_RANGES, Node, Source,
+    SourceRange,
+    case::{
+        EdgeGroupCounter, validate_content_id, validate_label, validate_range_count, validate_text,
+    },
     published::{
         format::{
-            BlobReference, Details, Header, INDEX_VERSION, LEGACY_VERSION, Record, VERSION,
+            Details, GROUPED_VERSION, Header, LEGACY_VERSION, PAGE, RUN_VERSION, Record,
             expand_compact_details,
         },
         runs::{MIN_EDGE_RUN, advance},
     },
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{self, BufRead, Write},
-    rc::Rc,
 };
-
-pub(super) struct Blobs {
-    // Map each blob ID to (index, byte_length) for O(1) lookup and reference marking
-    entries: HashMap<Rc<str>, (usize, usize)>,
-    pub(super) ordered: Vec<Rc<str>>,
-    referenced: Vec<bool>,
-    pub(super) referenced_count: usize,
-}
-
-impl Blobs {
-    fn mark_referenced(&mut self, index: usize) {
-        if let Some(slot) = self.referenced.get_mut(index)
-            && !*slot
-        {
-            *slot = true;
-            self.referenced_count += 1;
-        }
-    }
-
-    fn resolve_reference(
-        &mut self,
-        reference: Option<BlobReference>,
-        version: u32,
-    ) -> io::Result<Option<String>> {
-        match reference {
-            None => Ok(None),
-            Some(BlobReference::Id(id)) => {
-                let &(index, _) = self
-                    .entries
-                    .get(id.as_str())
-                    .ok_or_else(|| invalid("missing node blob"))?;
-                self.mark_referenced(index);
-                Ok(Some(id))
-            }
-            Some(BlobReference::Index(index)) if version >= INDEX_VERSION => {
-                let resolved = self
-                    .ordered
-                    .get(index)
-                    .ok_or_else(|| invalid("missing node blob reference"))?
-                    .to_string();
-                self.mark_referenced(index);
-                Ok(Some(resolved))
-            }
-            Some(BlobReference::Index(_)) => {
-                Err(invalid("node blob reference requires version five"))
-            }
-        }
-    }
-}
 
 pub(super) fn read_sources<R: BufRead, W: Write>(
     reader: &mut RecordReader<R>,
     canonical: &mut CanonicalWriter<'_, W>,
     count: usize,
+    visit: &mut Visitor<'_>,
 ) -> io::Result<Vec<Source>> {
     let mut sources = Vec::with_capacity(count);
     let mut source_ids = HashSet::new();
@@ -96,6 +50,7 @@ pub(super) fn read_sources<R: BufRead, W: Write>(
         }
         comma(canonical, index)?;
         json(canonical, &source)?;
+        visit(PublishedEvent::Source(&source))?;
         sources.push(source);
     }
     Ok(sources)
@@ -106,25 +61,9 @@ pub(super) fn read_blobs<R: BufRead, W: Write>(
     canonical: &mut CanonicalWriter<'_, W>,
     header: &Header,
     sources: &[Source],
+    visit: &mut Visitor<'_>,
 ) -> io::Result<Blobs> {
-    let mut blobs = Blobs {
-        entries: HashMap::new(),
-        ordered: Vec::new(),
-        referenced: Vec::new(),
-        referenced_count: 0,
-    };
-    blobs
-        .entries
-        .try_reserve(header.counts.blobs)
-        .map_err(io::Error::other)?;
-    blobs
-        .ordered
-        .try_reserve_exact(header.counts.blobs)
-        .map_err(io::Error::other)?;
-    blobs
-        .referenced
-        .try_reserve_exact(header.counts.blobs)
-        .map_err(io::Error::other)?;
+    let mut blobs = Blobs::new(header.counts.blobs)?;
     let mut total_blob_bytes = 0_usize;
     for index in 0..header.counts.blobs {
         let Record::Blob(blob) = reader.required()? else {
@@ -144,30 +83,20 @@ pub(super) fn read_blobs<R: BufRead, W: Write>(
         {
             return Err(invalid("evidence blobs exceed declared blob byte limit"));
         }
-        let id = Rc::<str>::from(blob.id.as_str());
-        if blobs
-            .entries
-            .insert(Rc::clone(&id), (index, blob.byte_length))
-            .is_some()
-        {
-            return Err(invalid("duplicate evidence blob"));
-        }
-        // Share the validated ID between ordered and keyed lookups
-        blobs.ordered.push(id);
-        blobs.referenced.push(false);
+        blobs.insert(index, &blob.id, blob.byte_length)?;
         comma(canonical, index)?;
         json(canonical, &blob)?;
+        visit(PublishedEvent::Blob {
+            id: &blob.id,
+            byte_length: blob.byte_length,
+        })?;
     }
     for source in sources {
         if let Some(id) = &source.blob {
-            let &(index, size) = blobs
-                .entries
-                .get(id.as_str())
-                .ok_or_else(|| invalid("missing source blob"))?;
+            let size = blobs.source_length(id)?;
             if id != &source.id || u64::try_from(size).ok() != Some(source.length) {
                 return Err(invalid("source blob identity or size differs"));
             }
-            blobs.mark_referenced(index);
         }
     }
     Ok(blobs)
@@ -179,6 +108,7 @@ pub(super) fn read_nodes<R: BufRead, W: Write>(
     header: &Header,
     sources: &[Source],
     blobs: &mut Blobs,
+    visit: &mut Visitor<'_>,
 ) -> io::Result<()> {
     let mut total_ranges = 0_usize;
     let mut total_details = 0_usize;
@@ -189,11 +119,11 @@ pub(super) fn read_nodes<R: BufRead, W: Write>(
         if u64::try_from(index).ok().and_then(|n| n.checked_add(1)) != Some(record.0) {
             return Err(invalid("noncanonical evidence node ID"));
         }
-        let blob = blobs.resolve_reference(record.2, header.version)?;
+        let (blob, byte_length) = blobs.resolve_reference(record.2, header.version)?;
         total_ranges = total_ranges
             .checked_add(record.3.len())
             .ok_or_else(|| invalid("range count overflow"))?;
-        if record.3.len() > MAX_NODE_RANGES || total_ranges > MAX_TOTAL_SOURCE_RANGES {
+        if header.version <= GROUPED_VERSION && total_ranges > MAX_TOTAL_SOURCE_RANGES {
             return Err(invalid("evidence source range limit exceeded"));
         }
         let mut ranges = Vec::with_capacity(record.3.len());
@@ -235,7 +165,7 @@ pub(super) fn read_nodes<R: BufRead, W: Write>(
         total_details = total_details
             .checked_add(detail_bytes)
             .ok_or_else(|| invalid("evidence detail count overflow"))?;
-        if total_details > MAX_TOTAL_DETAILS_BYTES {
+        if header.version <= GROUPED_VERSION && total_details > MAX_TOTAL_DETAILS_BYTES {
             return Err(invalid("evidence Case details exceed their limit"));
         }
         let node = Node {
@@ -245,9 +175,12 @@ pub(super) fn read_nodes<R: BufRead, W: Write>(
             ranges,
             details,
         };
+        validate_range_count(&node.kind, &node.details, node.ranges.len())
+            .map_err(io::Error::other)?;
         validate_text(&node.kind, MAX_NODE_KIND_BYTES, "node kind").map_err(io::Error::other)?;
         comma(canonical, index)?;
         json(canonical, &node)?;
+        visit(PublishedEvent::Node(&node, byte_length))?;
     }
     Ok(())
 }
@@ -256,8 +189,10 @@ pub(super) fn read_edges<R: BufRead, W: Write>(
     reader: &mut RecordReader<R>,
     canonical: &mut CanonicalWriter<'_, W>,
     header: &Header,
+    visit: &mut Visitor<'_>,
 ) -> io::Result<()> {
     let max_node = u64::try_from(header.counts.nodes).map_err(io::Error::other)?;
+    let mut groups = EdgeGroupCounter::default();
     let mut index = 0;
     while index < header.counts.edges {
         let (mut edge, from_step, to_step, length) = match reader.required()? {
@@ -274,17 +209,18 @@ pub(super) fn read_edges<R: BufRead, W: Write>(
                 1,
             ),
             Record::EdgeRun(record) => {
-                if header.version != VERSION {
+                if header.version < RUN_VERSION {
                     return Err(invalid("edge run requires version six"));
                 }
+                if record.4 > header.counts.edges - index {
+                    return Err(invalid("edge run exceeds declared edge count"));
+                }
                 if record.4 < MIN_EDGE_RUN
+                    || (header.version > GROUPED_VERSION && record.4 > PAGE)
                     || !(-1..=1).contains(&record.2)
                     || !(-1..=1).contains(&record.3)
                 {
                     return Err(invalid("invalid evidence edge run"));
-                }
-                if record.4 > header.counts.edges - index {
-                    return Err(invalid("edge run exceeds declared edge count"));
                 }
                 (
                     Edge {
@@ -317,8 +253,15 @@ pub(super) fn read_edges<R: BufRead, W: Write>(
             .map_err(io::Error::other)?;
         validate_text(&edge.reason, MAX_REASON_BYTES, "edge reason").map_err(io::Error::other)?;
         for offset in 0..length {
+            if header.version == GROUPED_VERSION && header.counts.edges > crate::evidence::MAX_EDGES
+            {
+                groups
+                    .observe(&edge)
+                    .map_err(|_| invalid("evidence edge group limit exceeded"))?;
+            }
             comma(canonical, index)?;
             json(canonical, &edge)?;
+            visit(PublishedEvent::Edge(&edge))?;
             index += 1;
             if offset + 1 < length {
                 edge.from = advance(edge.from, from_step, 1)
@@ -335,6 +278,7 @@ pub(super) fn read_limitations<R: BufRead, W: Write>(
     reader: &mut RecordReader<R>,
     canonical: &mut CanonicalWriter<'_, W>,
     count: usize,
+    visit: &mut Visitor<'_>,
 ) -> io::Result<()> {
     for index in 0..count {
         let Record::Limitation(value) = reader.required()? else {
@@ -343,6 +287,7 @@ pub(super) fn read_limitations<R: BufRead, W: Write>(
         validate_text(&value, MAX_LIMITATION_BYTES, "limitation").map_err(io::Error::other)?;
         comma(canonical, index)?;
         json(canonical, &value)?;
+        visit(PublishedEvent::Limitation(&value))?;
     }
     Ok(())
 }

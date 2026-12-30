@@ -32,7 +32,7 @@ pub(in crate::workbench::recovery_executor) fn collect_plan(
         graph_work,
         case_identity: Some(case.identity()),
         node_high_water_mark: case.nodes().len(),
-        edge_high_water_mark: case.edges().len(),
+        edge_high_water_mark: case.edge_count(),
         blob_high_water_mark: case.blobs().len(),
         ..FramingDiscoveryPlan::default()
     };
@@ -205,7 +205,7 @@ fn case_graph_work(
     })?;
     let mut native_http_evidence = NativeHttpEvidenceIndex::default();
     let mut edge_work = 0_usize;
-    for edge in case.edges() {
+    for edge in case.edges()?.iter() {
         edge_work = edge_work
             .checked_add(edge.relation.len())
             .and_then(|value| value.checked_add(edge.reason.len()))

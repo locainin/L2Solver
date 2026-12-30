@@ -19,7 +19,7 @@ pub(in crate::workbench::recovery_executor) fn add_transaction_edge(
         &edge.relation,
         edge.status,
         &edge.reason,
-    ) {
+    )? {
         return Ok(());
     }
     case.add_edge(edge)?;
@@ -117,15 +117,19 @@ impl Executor<'_> {
         input_node: u64,
     ) -> Result<(), RecoveryExecutionError> {
         let edges = contextual_decoding_view_edges(view_node, receipt_node, input_node);
-        let all_edges_exist = edges.iter().all(|edge| {
-            self.case.contains_exact_edge(
+        let mut all_edges_exist = true;
+        for edge in &edges {
+            if !self.case.contains_exact_edge(
                 edge.from,
                 edge.to,
                 &edge.relation,
                 edge.status,
                 &edge.reason,
-            )
-        });
+            )? {
+                all_edges_exist = false;
+                break;
+            }
+        }
         if all_edges_exist {
             return Ok(());
         }
@@ -154,9 +158,7 @@ impl Executor<'_> {
         candidate_id: RecoveryCandidateId,
         write: impl FnOnce(&mut Case) -> Result<(T, RecoveryResult), RecoveryExecutionError>,
     ) -> Result<T, RecoveryExecutionError> {
-        self.case_transaction_and_finish_with_coordinator(candidate_id, |case, _coordinator| {
-            write(case)
-        })
+        self.case_transaction_and_finish_with_coordinator(candidate_id, |case, _| write(case))
     }
 
     pub(in crate::workbench::recovery_executor) fn case_transaction_and_finish_with_coordinator<
@@ -230,7 +232,7 @@ impl Executor<'_> {
         self.refresh_case_index()?;
         if self
             .case
-            .contains_exact_edge(from, to, relation, status, reason)
+            .contains_exact_edge(from, to, relation, status, reason)?
         {
             return Ok(());
         }

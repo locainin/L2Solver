@@ -8,7 +8,7 @@ use l2_discovery::{
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
+    fmt, io,
     net::IpAddr,
 };
 
@@ -56,7 +56,10 @@ pub struct PacketTimestamp {
 }
 
 /// Decode bounded packet facts from retained packet nodes
-pub fn packet_facts(case: &Case) -> Vec<PacketFacts> {
+///
+/// # Errors
+/// Returns the underlying read error if episode relationships cannot be read
+pub fn packet_facts(case: &Case) -> io::Result<Vec<PacketFacts>> {
     let blobs: HashMap<_, _> = case
         .blobs()
         .iter()
@@ -73,8 +76,9 @@ pub fn packet_facts(case: &Case) -> Vec<PacketFacts> {
         .filter(|node| node.kind == "tcp_episode")
         .map(|node| node.id)
         .collect();
-    let episodes = packet_episodes(case, &episode_nodes);
-    case.nodes()
+    let episodes = packet_episodes(case, &episode_nodes)?;
+    Ok(case
+        .nodes()
         .iter()
         .filter(|node| node.kind == "packet")
         .map(|node| {
@@ -85,7 +89,7 @@ pub fn packet_facts(case: &Case) -> Vec<PacketFacts> {
                 episodes.get(&node.id).copied().flatten(),
             )
         })
-        .collect()
+        .collect())
 }
 
 /// Decode the same source-bound facts from one retained capture frame
@@ -166,17 +170,20 @@ const fn empty_facts(node_id: u64, packet_number: u64) -> PacketFacts {
     }
 }
 
-fn packet_episodes(case: &Case, episode_nodes: &HashSet<u64>) -> HashMap<u64, Option<u64>> {
+fn packet_episodes(
+    case: &Case,
+    episode_nodes: &HashSet<u64>,
+) -> io::Result<HashMap<u64, Option<u64>>> {
     let mut episodes = HashMap::new();
-    for edge in case.edges() {
-        if episode_nodes.contains(&edge.to) {
+    for page in case.edge_pages(0, None) {
+        for edge in page?.iter().filter(|edge| episode_nodes.contains(&edge.to)) {
             episodes
                 .entry(edge.from)
                 .and_modify(|episode| *episode = None)
                 .or_insert(Some(edge.to));
         }
     }
-    episodes
+    Ok(episodes)
 }
 
 fn facts_for_node(

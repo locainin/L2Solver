@@ -307,12 +307,17 @@ fn validate_parents(case: &Case, coordinator: &RecoveryCoordinator) -> Result<()
                     return Err(RecoveryError::InvalidCheckpoint);
                 }
             };
-            if depth != Some(candidate.depth)
-                || !candidate
-                    .origin_node_ids
-                    .iter()
-                    .any(|origin| case.has_edge(*origin, node, relation, EvidenceStatus::Observed))
-            {
+            let mut linked = false;
+            for origin in &candidate.origin_node_ids {
+                if case
+                    .has_edge(*origin, node, relation, EvidenceStatus::Observed)
+                    .map_err(|_| RecoveryError::RelationshipStorage)?
+                {
+                    linked = true;
+                    break;
+                }
+            }
+            if depth != Some(candidate.depth) || !linked {
                 return Err(RecoveryError::InvalidCheckpoint);
             }
         }

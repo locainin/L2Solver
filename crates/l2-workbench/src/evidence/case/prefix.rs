@@ -1,6 +1,6 @@
 //! Bind checkpoint state to the immutable prefix of its original evidence Case
 
-use super::{Blob, Case, CaseResourceLimits, Edge, EvidenceError, Node, Source};
+use super::{Blob, Case, CaseResourceLimits, EvidenceError, Node, Source, codec::EdgePrefix};
 use crate::{job::MemoryLease, serialization::Sha256Writer};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use sha2::{Digest, Sha256};
@@ -44,7 +44,7 @@ struct GraphPrefix<'a> {
     resource_limits: CaseResourceLimits,
     nodes: &'a [Node],
     blobs: BlobDescriptors<'a>,
-    edges: &'a [Edge],
+    edges: EdgePrefix<'a>,
     limitations: &'a [String],
 }
 
@@ -62,6 +62,34 @@ impl Serialize for BlobDescriptors<'_> {
 }
 
 impl Case {
+    // A coordinator checkpoint binds the entire Case, including blob bytes,
+    // source aliases in their original order and the current collection flag
+    pub(crate) fn recovery_checkpoint_digest(&self) -> serde_json::Result<String> {
+        let mut writer = Sha256Writer::new();
+        if self.requires_disk_graph() {
+            // These Cases have no legacy encoding. Domain-separate the ordered
+            // fields and page the full relationship sequence into the same hash
+            writer.update(b"L2Solver recovery Case v1\0");
+            serde_json::to_writer(
+                &mut writer,
+                &(
+                    self.schema_version,
+                    self.collection_complete,
+                    self.resource_limits,
+                    &self.sources,
+                    &self.blobs,
+                    &self.nodes,
+                    EdgePrefix(&self.edges, self.edge_count()),
+                    &self.limitations,
+                ),
+            )?;
+        } else {
+            // Existing checkpoints used the exact Case JSON, including grouped links
+            serde_json::to_writer(&mut writer, self)?;
+        }
+        Ok(writer.finalize_hex())
+    }
+
     /// Capture the ordered original graph prefix without copying retained blob bytes
     ///
     /// # Errors
@@ -221,10 +249,12 @@ impl CasePrefixBinding {
     }
 
     fn graph_digest_for(&self, case: &Case) -> Result<Option<[u8; 32]>, EvidenceError> {
-        let (Some(nodes), Some(blobs), Some(edges), Some(limitations)) = (
+        if self.edges > case.edge_count() {
+            return Ok(None);
+        }
+        let (Some(nodes), Some(blobs), Some(limitations)) = (
             case.nodes.get(..self.nodes),
             case.blobs.get(..self.blobs),
-            case.edges.get(..self.edges),
             case.limitations.get(..self.limitations),
         ) else {
             return Ok(None);
@@ -235,7 +265,7 @@ impl CasePrefixBinding {
             resource_limits: case.resource_limits,
             nodes,
             blobs: BlobDescriptors(blobs),
-            edges,
+            edges: EdgePrefix(&case.edges, self.edges),
             limitations,
         })
         .map(Some)

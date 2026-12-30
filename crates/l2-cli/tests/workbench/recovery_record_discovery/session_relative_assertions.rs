@@ -148,6 +148,7 @@ pub(super) fn accepted_frame_members(
 
 pub(super) fn selected_record_receipt_ids(case: &Case, report_node_id: u64) -> Vec<u64> {
     case.edges()
+        .expect("read fixture relationships")
         .iter()
         .filter(|edge| {
             edge.from == report_node_id && edge.relation == "record_schema_selected_from"
@@ -285,6 +286,7 @@ pub(super) fn assert_decoded_frames_feed_record_parser(case: &Case) {
         matches!(n.kind.as_str(), "record_candidate" | "record_object")
             && case
                 .edges()
+                .expect("read fixture relationships")
                 .iter()
                 .any(|e| e.to == n.id && decoded_frames.contains(&e.from))
     }));

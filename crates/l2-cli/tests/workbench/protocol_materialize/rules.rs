@@ -65,7 +65,7 @@ fn discovered_rule_selection_records_report_provenance() -> Result<(), Box<dyn E
         .find(|node| node.kind == "custom_protocol_framing_receipt")
         .ok_or("framing receipt is missing")?;
     assert_eq!(receipt.details.get("selection_basis"), Some(&basis));
-    assert!(materialized_case.edges().iter().any(|edge| {
+    assert!(materialized_case.edges()?.iter().any(|edge| {
         edge.from == report_id
             && edge.to == receipt.id
             && edge.relation == "framing_rule_selected_from"
@@ -164,7 +164,7 @@ fn fixed_size_frames_expand_zip() -> Result<(), Box<dyn Error>> {
     assert_eq!(second_mapping.range.offset, 1_000);
     assert_eq!(second_mapping.range.length, 8);
 
-    assert!(materialized_case.edges().iter().any(|edge| {
+    assert!(materialized_case.edges()?.iter().any(|edge| {
         edge.from == run_id
             && edge.to == archive_frame.id
             && edge.relation == "candidate_framed_as"

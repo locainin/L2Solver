@@ -111,25 +111,23 @@ impl Executor<'_> {
                 stage: RecoveryStage::TransformDiscovery,
                 source: Box::new(source),
             })?;
-        let registered = self
+        self.refresh_case_index()?;
+        let pending = self
             .transform_proposal_receipts
             .get(&candidate_id)
+            .and_then(|registered| registered.pending_for(transform_receipt))
             .ok_or(RecoveryError::InvariantFailure)?;
-        receipts.extend_from_slice(
-            registered
-                .pending_for(transform_receipt)
-                .ok_or(RecoveryError::InvariantFailure)?,
-        );
-        self.refresh_case_index()?;
-        receipts.retain(|proposal_receipt| {
-            !self.case.contains_exact_edge(
+        for &proposal_receipt in pending {
+            if !self.case.contains_exact_edge(
                 transform_receipt,
-                *proposal_receipt,
+                proposal_receipt,
                 "proposed_by",
                 EvidenceStatus::Unresolved,
                 PROPOSED_BY_REASON,
-            )
-        });
+            )? {
+                receipts.push(proposal_receipt);
+            }
+        }
         Ok(Some(receipts))
     }
 
@@ -296,7 +294,7 @@ impl Executor<'_> {
                     "proposed_by",
                     EvidenceStatus::Unresolved,
                     PROPOSED_BY_REASON,
-                ) {
+                )? {
                     self.extend_proposal_link_omission(omission_index)?;
                 }
                 return Ok(());

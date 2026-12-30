@@ -59,7 +59,7 @@ pub(super) fn assert_schema_selected_from_gate(
     report_node_id: u64,
 ) -> TestResult<()> {
     let selected_report_ids = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| edge.to == receipt_node_id && edge.relation == "record_schema_selected_from")
         .map(|edge| edge.from)
@@ -177,7 +177,7 @@ fn assert_candidate_preserves_frame_ancestry(
     frame_ids: &[u64],
 ) -> TestResult<()> {
     let candidate_frame_ids = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| edge.to == candidate.id && edge.relation == "candidate_from")
         .map(|edge| edge.from)
@@ -188,7 +188,7 @@ fn assert_candidate_preserves_frame_ancestry(
         .collect::<BTreeSet<_>>();
     require(
         candidate_frame_ids == frame_ids.iter().copied().collect()
-            && case.edges().iter().any(|edge| {
+            && case.edges()?.iter().any(|edge| {
                 edge.from == output.id
                     && edge.to == candidate.id
                     && edge.relation == "validated_record_assembly"
@@ -226,7 +226,7 @@ fn assert_candidate_has_exact_validation(
         })
         .ok_or_else(|| evidence_error("record candidate lacks exact whole-range PNG validation"))?;
     require(
-        case.edges().iter().any(|edge| {
+        case.edges()?.iter().any(|edge| {
             edge.from == candidate.id
                 && edge.to == validation.id
                 && edge.relation == "validated_range"

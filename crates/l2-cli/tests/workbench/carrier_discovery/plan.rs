@@ -73,6 +73,64 @@ fn carrier_plan_source_mapping_replays() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn carrier_plan_counts_distinct_episodes_across_pages() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let fixture = save_case_with_packets(directory.path(), &[b"abcd", b"efgh"])?;
+    let [first, second] = fixture.node_ids.as_slice() else {
+        return Err("expected two selected packets".into());
+    };
+    let mut case = Case::from_json(&fs::read(&fixture.case_path)?)?;
+    let mut link = case
+        .edges()?
+        .first()
+        .map(Edge::from)
+        .ok_or("missing session")?;
+    let first_episode = link.to;
+    for _ in 0..1_024 {
+        case.add_edge(link.clone())?;
+    }
+    // The same episode is an additional distinct assignment for the second packet
+    link.from = *second;
+    case.add_edge(link)?;
+    let source = fixture.source_paths.first().ok_or("missing capture")?;
+    let output = run(
+        &[
+            "carrier-plan",
+            "-",
+            "--node",
+            &first.to_string(),
+            "--node",
+            &second.to_string(),
+            "--view",
+            "payload",
+            "--source",
+            path_arg(source)?,
+        ],
+        &case.to_json()?,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        plan.pointer("/samples/0/event_id"),
+        Some(&json!(format!("tcp_episode:{first_episode}")))
+    );
+    assert_eq!(plan.pointer("/samples/0/ambiguity"), Some(&json!("none")));
+    assert_eq!(
+        plan.pointer("/samples/1/event_id"),
+        Some(&json!(format!("ambiguous_episode_membership:{second}")))
+    );
+    assert_eq!(
+        plan.pointer("/samples/1/ambiguity"),
+        Some(&json!("multiple_candidates"))
+    );
+    Ok(())
+}
+
+#[test]
 fn carrier_plan_without_publishing() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let fixture = save_case_with_packets(directory.path(), &[b"abcd"])?;

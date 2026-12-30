@@ -1,7 +1,7 @@
 use super::collect::graph_work_overflow;
 use crate::workbench::recovery_executor::{RecoveryError, RecoveryExecutionError};
 use l2_workbench::{
-    evidence::{Case, CaseIdentity, Edge, EvidenceStatus},
+    evidence::{Case, CaseIdentity, EvidenceStatus, RetainedEdge},
     protocol::{ByteRange as StreamRange, Direction, MessageContext},
 };
 use std::collections::{BTreeMap, HashMap};
@@ -74,7 +74,7 @@ impl FramingDiscoveryPlan {
         case: &Case,
     ) -> Result<(), RecoveryExecutionError> {
         if self.node_high_water_mark > case.nodes().len()
-            || self.edge_high_water_mark > case.edges().len()
+            || self.edge_high_water_mark > case.edge_count()
             || self.blob_high_water_mark > case.blobs().len()
         {
             return Err(RecoveryError::InvalidCheckpoint.into());
@@ -113,7 +113,10 @@ impl FramingDiscoveryPlan {
             return false;
         }
 
-        let Some(appended_edges) = case.edges().get(self.edge_high_water_mark..) else {
+        let Ok(edges) = case.edges() else {
+            return false;
+        };
+        let Some(appended_edges) = edges.get(self.edge_high_water_mark..) else {
             return false;
         };
         !appended_edges
@@ -170,7 +173,7 @@ pub(in crate::workbench::recovery_executor) struct NativeHttpCoverage {
 
 fn appended_edge_changes_framing_inputs(
     case: &Case,
-    edge: &Edge,
+    edge: &RetainedEdge,
     node_high_water_mark: usize,
 ) -> bool {
     let parent = case.node(edge.from);

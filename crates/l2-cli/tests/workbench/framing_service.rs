@@ -54,7 +54,7 @@ fn returns_created_frames() -> Result<(), Box<dyn Error>> {
         );
         assert!(frame.details.get("framing_rule").is_none());
         assert!(frame.details.get("selection_basis").is_none());
-        assert!(case.edges().iter().any(|edge| {
+        assert!(case.edges()?.iter().any(|edge| {
             edge.from == outcome.receipt_node
                 && edge.to == *frame_id
                 && edge.relation == "materialized"
@@ -151,7 +151,7 @@ fn discovered_selection_is_related_to_report_without_making_it_a_byte_parent()
         .ok_or("receipt blob is not retained")?;
     let receipt_json: serde_json::Value = serde_json::from_slice(&receipt_blob.bytes)?;
     assert_eq!(receipt_json.get("selection_basis"), Some(&basis));
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == report
             && edge.to == outcome.receipt_node
             && edge.relation == "framing_rule_selected_from"
@@ -165,7 +165,7 @@ fn discovered_selection_is_related_to_report_without_making_it_a_byte_parent()
             .ok_or("materialized frame is missing")?;
         assert!(frame.details.get("selection_basis").is_none());
         assert!(frame.details.get("framing_rule").is_none());
-        assert!(case.edges().iter().any(|edge| {
+        assert!(case.edges()?.iter().any(|edge| {
             edge.from == outcome.receipt_node
                 && edge.to == *frame_id
                 && edge.relation == "materialized"
@@ -173,7 +173,7 @@ fn discovered_selection_is_related_to_report_without_making_it_a_byte_parent()
         assert_eq!(frame.details.get("input_node"), Some(&json!(input)));
         assert!(
             !case
-                .edges()
+                .edges()?
                 .iter()
                 .any(|edge| { edge.from == report && edge.to == *frame_id })
         );
@@ -224,7 +224,7 @@ fn caller_and_discovered_basis_keeps_report_as_selection_provenance_only()
         .ok_or("receipt blob is not retained")?;
     let receipt_json: serde_json::Value = serde_json::from_slice(&receipt_blob.bytes)?;
     assert_eq!(receipt_json.get("selection_basis"), Some(&encoded_basis));
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == report
             && edge.to == receipt.id
             && edge.relation == "framing_rule_selected_from"
@@ -237,14 +237,14 @@ fn caller_and_discovered_basis_keeps_report_as_selection_provenance_only()
             .ok_or("materialized frame is missing")?;
         assert!(frame.details.get("selection_basis").is_none());
         assert!(frame.details.get("framing_rule").is_none());
-        assert!(case.edges().iter().any(|edge| {
+        assert!(case.edges()?.iter().any(|edge| {
             edge.from == outcome.receipt_node
                 && edge.to == frame_id
                 && edge.relation == "materialized"
         }));
         assert_eq!(frame.details.get("input_node"), Some(&json!(input)));
         assert!(
-            case.edges()
+            case.edges()?
                 .iter()
                 .all(|edge| edge.from != report || edge.to != frame_id)
         );
@@ -331,8 +331,8 @@ fn add_compact_discovery_report(case: &mut Case) -> Result<u64, Box<dyn Error>> 
 
 fn fill_edges_to(case: &mut Case, from: u64, edge_count: usize) -> Result<(), Box<dyn Error>> {
     let target = case.add_node("quota_target", None, Vec::new(), json!({}))?;
-    while case.edges().len() < edge_count {
-        let index = case.edges().len();
+    while case.edge_count() < edge_count {
+        let index = case.edge_count();
         case.add_edge(Edge {
             from,
             to: target,

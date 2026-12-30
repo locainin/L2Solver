@@ -69,9 +69,9 @@ fn writes_recovered_artifacts() -> TestResult {
         "zip_member",
         archive_structure,
     )?;
-    assert_observed_edge(&case, archive_input, archive_structure, "parsed_as");
-    assert_observed_edge(&case, der_input, der_structure, "parsed_as");
-    assert_observed_edge(&case, archive_input, member, "contains_member");
+    assert_observed_edge(&case, archive_input, archive_structure, "parsed_as")?;
+    assert_observed_edge(&case, der_input, der_structure, "parsed_as")?;
+    assert_observed_edge(&case, archive_input, member, "contains_member")?;
     assert!(fs::read_to_string(res.dest.join("manifest.json"))?.contains("logs/session Ω.log"));
     Ok(())
 }
@@ -104,8 +104,8 @@ fn record_objects_keep_validation_evidence() -> TestResult {
             ("validation_evidence_node", json!(der_struct)),
         ],
     );
-    assert_observed_edge(&case, zip_input, zip_struct, "parsed_as");
-    assert_observed_edge(&case, der_input, der_struct, "parsed_as");
+    assert_observed_edge(&case, zip_input, zip_struct, "parsed_as")?;
+    assert_observed_edge(&case, der_input, der_struct, "parsed_as")?;
     Ok(())
 }
 
@@ -260,8 +260,8 @@ fn validated_png_and_trailer_exported() -> TestResult {
         Some(&json!(sid))
     );
     assert!(String::from_utf8(res.output.stdout)?.contains("Exported 2 recovered artifact files"));
-    assert_observed_edge(&expanded, input, sid, "parsed_as");
-    assert_observed_edge(&expanded, sid, tid, "followed_by");
+    assert_observed_edge(&expanded, input, sid, "parsed_as")?;
+    assert_observed_edge(&expanded, sid, tid, "followed_by")?;
     Ok(())
 }
 

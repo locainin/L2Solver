@@ -6,6 +6,8 @@ use std::{error::Error, fmt};
 /// Error returned for invalid candidate references or unsupported result evidence
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryError {
+    /// Retained relationships could not be read or verified
+    RelationshipStorage,
     /// The requested evidence node is not present in the supplied Case
     UnknownEvidenceNode { node_id: u64 },
     /// The node has no retained byte blob
@@ -70,6 +72,9 @@ pub enum RecoveryError {
 impl fmt::Display for RecoveryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RelationshipStorage => {
+                formatter.write_str("could not read evidence relationships")
+            }
             Self::UnknownEvidenceNode { node_id } => {
                 write!(formatter, "recovery evidence node {node_id} does not exist")
             }

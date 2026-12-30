@@ -200,7 +200,7 @@ fn automatic_framing_materialization_reaches_the_record_discovery_barrier() -> T
         assert!(!frame_ids.is_empty());
         assert!(frame_ids.is_subset(&materialized_frames));
         for frame_id in frame_ids {
-            assert!(case.edges().iter().any(|edge| {
+            assert!(case.edges()?.iter().any(|edge| {
                 edge.to == frame_id
                     && edge.relation == "materialized"
                     && case.nodes().iter().any(|node| {

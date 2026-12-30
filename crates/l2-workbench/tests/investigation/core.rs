@@ -75,7 +75,7 @@ fn investigation_recovers_body_and_chunked_mapping_receipts() -> TestResult {
     assert!(
         result
             .case
-            .edges()
+            .edges()?
             .iter()
             .any(|e| e.to == body.id && e.relation == "derived_from")
     );
@@ -93,9 +93,8 @@ fn investigation_recovers_body_and_chunked_mapping_receipts() -> TestResult {
         .iter()
         .find(|n| n.kind == "http_body")
         .ok_or("missing body")?;
-    let mapping_edge = result
-        .case
-        .edges()
+    let edges = result.case.edges()?;
+    let mapping_edge = edges
         .iter()
         .find(|e| e.from == body.id && e.relation == "mapped_by")
         .ok_or("missing byte mapping receipt")?;

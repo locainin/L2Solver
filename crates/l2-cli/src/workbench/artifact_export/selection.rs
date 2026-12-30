@@ -9,12 +9,13 @@ use super::{
         add_validated_png_structures,
     },
 };
+use crate::workbench::artifact_export::ArtifactGraph;
 use l2_workbench::artifact::ArtifactValidator;
 use l2_workbench::artifact::{
     AnalysisBoundary, AnalysisFormat, ArtifactValidationState, FileRange, ValidationSummary,
 };
-use l2_workbench::evidence::{Case, Node};
-use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryError, MemoryLease};
+use l2_workbench::evidence::Node;
+use l2_workbench::job::{MemoryBudget, MemoryClass, MemoryLease};
 use std::{collections::HashMap, error::Error, ops::Deref};
 
 /// One exact byte object selected for export, with every retained source reference
@@ -23,6 +24,7 @@ pub struct SelectedArtifact<'a> {
     content_sha256: &'a str,
     file_name: String,
     provenance: Vec<ArtifactProvenance>,
+    zip_integrity: Option<ZipIntegrity>,
 }
 
 /// Selected artifacts and the charge for their retained names and provenance
@@ -71,7 +73,75 @@ struct AnalyzerExportValidation {
     validation: StructuralValidation,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ZipIntegrity {
+    pub(crate) payload_sha256: String,
+    pub(crate) prefix_bytes: usize,
+    pub(crate) verified: usize,
+    pub(crate) failed: usize,
+    pub(crate) crc_mismatches: usize,
+    pub(crate) unchecked: usize,
+}
+
+impl ZipIntegrity {
+    fn for_archive(
+        report: &l2_workbench::artifact::zip::ZipArtifactReport,
+        bytes: &[u8],
+        retained: &mut Option<MemoryLease>,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        use l2_workbench::artifact::zip::{ZipArtifactOmissionReason, ZipEntryDataFailure};
+        let Some(prefix) = report.prefix_bytes else {
+            return Ok(None);
+        };
+        let prefix_bytes = usize::try_from(prefix)?;
+        // Keep the full artifact identity separate. Only identical suffixes share a group
+        let payload_sha256 = if prefix_bytes == 0 {
+            crate::retained_memory::copy_optional(&report.archive_sha256, retained)?
+        } else {
+            let suffix = bytes.get(prefix_bytes..).ok_or("invalid ZIP prefix")?;
+            crate::retained_memory::copy_optional(&l2_workbench::sha256(suffix), retained)?
+        };
+        let mut failed = 0;
+        let mut crc_mismatches = 0;
+        for omission in &report.omissions {
+            if let ZipArtifactOmissionReason::EntryDataFailure { failure, .. } = omission.reason {
+                failed += omission.count;
+                if failure == ZipEntryDataFailure::CrcMismatch {
+                    crc_mismatches += omission.count;
+                }
+            }
+        }
+        Ok(Some(Self {
+            payload_sha256,
+            prefix_bytes,
+            verified: report.extracted_entry_count,
+            failed,
+            crc_mismatches,
+            unchecked: report
+                .omitted_entry_count
+                .checked_sub(failed)
+                .ok_or("invalid ZIP member counts")?,
+        }))
+    }
+}
+
 impl SelectedArtifact<'_> {
+    pub(crate) fn selection_details(
+        &self,
+        origin: &ArtifactProvenance,
+    ) -> Result<serde_json::Value, Box<dyn Error>> {
+        let mut details = serde_json::to_value(origin)?;
+        if origin.validated_as() == Some("zip_structure")
+            && let Some(check) = &self.zip_integrity
+        {
+            details
+                .as_object_mut()
+                .ok_or("invalid ZIP origin")?
+                .insert("zip_integrity".into(), serde_json::to_value(check)?);
+        }
+        Ok(details)
+    }
+
     pub const fn bytes(&self) -> &[u8] {
         self.bytes
     }
@@ -97,7 +167,7 @@ pub(super) struct ExportSpec {
 
 /// Choose complete export objects and group only byte-for-byte duplicates
 pub fn select_artifacts<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     memory: Option<&MemoryBudget>,
 ) -> Result<SelectedArtifacts<'a>, Box<dyn Error>> {
     let mut work = SelectionWorkCache::new(memory);
@@ -106,7 +176,7 @@ pub fn select_artifacts<'a>(
 
 /// Reuse trusted analyzer validation when publishing the same case blobs
 pub fn select_artifacts_with_analyzer_receipts<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     receipts: &[AnalyzerValidationReceipt<'_>],
     memory: Option<&MemoryBudget>,
 ) -> Result<SelectedArtifacts<'a>, Box<dyn Error>> {
@@ -116,14 +186,14 @@ pub fn select_artifacts_with_analyzer_receipts<'a>(
 
 #[cfg(test)]
 pub(super) fn select_artifacts_with_cache<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     work: &mut SelectionWorkCache<'a>,
 ) -> Result<SelectedArtifacts<'a>, Box<dyn Error>> {
     select_artifacts_with_receipts_and_cache(case, &[], work, None)
 }
 
 fn select_artifacts_with_receipts_and_cache<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     receipts: &[AnalyzerValidationReceipt<'_>],
     work: &mut SelectionWorkCache<'a>,
     memory: Option<&MemoryBudget>,
@@ -201,6 +271,11 @@ fn select_artifacts_with_receipts_and_cache<'a>(
             content_sha256,
             file_name,
             provenance: origins,
+            zip_integrity: work
+                .zip_report(blob_id)
+                .map(|report| ZipIntegrity::for_archive(report, bytes, &mut retained))
+                .transpose()?
+                .flatten(),
         });
     }
     Ok(SelectedArtifacts {
@@ -221,10 +296,10 @@ fn analyzer_receipts_by_node<'a, 'digest>(
 }
 
 fn export_specs<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     analysis_receipts: &HashMap<u64, &AnalyzerValidationReceipt<'_>>,
     validation: &mut SelectionValidation<'_, 'a>,
-) -> Result<HashMap<u64, ExportSpec>, MemoryError> {
+) -> Result<HashMap<u64, ExportSpec>, Box<dyn Error>> {
     let signature_extensions = record_signature_extensions(case, validation)?;
     let mut specs = direct_export_specs(case, &signature_extensions, analysis_receipts, validation);
     add_validated_inputs(case, validation, &mut specs)?;
@@ -234,7 +309,7 @@ fn export_specs<'a>(
 }
 
 fn direct_export_specs<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     signature_extensions: &HashMap<u64, SignatureExtension>,
     analysis_receipts: &HashMap<u64, &AnalyzerValidationReceipt<'_>>,
     validation: &mut SelectionValidation<'_, 'a>,
@@ -296,7 +371,7 @@ fn direct_export_specs<'a>(
 }
 
 fn analyzer_export_validation(
-    case: &Case,
+    case: &dyn ArtifactGraph,
     node: &Node,
     receipt: &AnalyzerValidationReceipt<'_>,
 ) -> Option<AnalyzerExportValidation> {
@@ -334,7 +409,7 @@ fn analyzer_export_validation(
     })
 }
 
-pub(super) fn node_bytes<'a>(case: &'a Case, node: &Node) -> Option<&'a [u8]> {
+pub(super) fn node_bytes<'a>(case: &'a dyn ArtifactGraph, node: &Node) -> Option<&'a [u8]> {
     node.blob
         .as_deref()
         .and_then(|blob_id| case.blob(blob_id))

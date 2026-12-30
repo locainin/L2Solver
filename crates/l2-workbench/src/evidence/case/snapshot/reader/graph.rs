@@ -83,7 +83,7 @@ impl Case {
         );
         let compressed_capacity = compressed_graph.capacity();
         adjust_snapshot_buffers(&mut buffers, compressed_capacity, SNAPSHOT_BUFFER_CAPACITY)?;
-        let (case, graph_storage_limit, graph_decoded_bytes, blob_pack_bytes) = {
+        let (mut case, graph_storage_limit, graph_decoded_bytes, blob_pack_bytes) = {
             let mut reader = SnapshotGraphReader::new(
                 &mut compressed_graph,
                 limits.maximum_decoded_bytes,
@@ -141,6 +141,7 @@ impl Case {
         }
         // Check blob digests once after the entire restored graph is available
         case.validate()?;
+        case.restore_receipt_savings()?;
         Ok((
             case,
             CaseSnapshotUsage {
@@ -377,13 +378,6 @@ impl<'a, G: Read> SnapshotGraphReader<'a, G> {
             preflight_edge(raw)?;
             let edge =
                 serde_json::from_str::<Edge>(raw.get()).map_err(|_| EvidenceError::InvalidJson)?;
-            if case.memory.is_none() {
-                case.edges
-                    .try_reserve(1)
-                    .map_err(|_| EvidenceError::AllocationFailed {
-                        field: "snapshot edges",
-                    })?;
-            }
             case.add_edge(edge)?;
         }
         Ok(())
@@ -398,24 +392,7 @@ impl<'a, G: Read> SnapshotGraphReader<'a, G> {
             let RawLimitation(limitation) = serde_json::from_str::<RawLimitation>(raw.get())
                 .map_err(|_| EvidenceError::InvalidJson)?;
             validate_text(limitation.as_ref(), MAX_LIMITATION_BYTES, "limitation")?;
-            if case.memory.is_some() {
-                memory::grow_vec(&mut case.memory, &mut case.limitations)?;
-                if let Some(memory) = &mut case.memory {
-                    memory.reserve_graph(limitation.len())?;
-                }
-                let value = limitation.into_owned();
-                if let Some(memory) = &mut case.memory {
-                    memory.reserve_graph(value.capacity() - value.len())?;
-                }
-                case.limitations.push(value);
-                continue;
-            }
-            case.limitations
-                .try_reserve(1)
-                .map_err(|_| EvidenceError::AllocationFailed {
-                    field: "snapshot limitations",
-                })?;
-            case.limitations.push(limitation.into_owned());
+            case.restore_limitation(limitation)?;
         }
         Ok(())
     }
@@ -437,29 +414,7 @@ fn read_snapshot_blob(
     length: usize,
     next_total: usize,
 ) -> Result<(), EvidenceError> {
-    if case.memory.is_some() {
-        case.prepare_blob_graph()?;
-        case.reserve_blob_graph(&id)?;
-        if let Some(memory) = &mut case.memory {
-            memory.reserve_graph(id.capacity() - id.len())?;
-        }
-        case.reserve_blob_memory(length)?;
-    } else {
-        case.blobs
-            .try_reserve(1)
-            .map_err(|_| EvidenceError::AllocationFailed {
-                field: "snapshot blobs",
-            })?;
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| EvidenceError::AllocationFailed {
-            field: "snapshot blob bytes",
-        })?;
-    if case.memory.is_some() {
-        case.reserve_blob_memory(bytes.capacity() - length)?;
-    }
+    let mut bytes = case.restore_blob_buffer(&id, length)?;
     bytes.resize(length, 0);
     reader
         .read_exact(&mut bytes)

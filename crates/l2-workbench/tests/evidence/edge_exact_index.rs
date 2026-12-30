@@ -12,7 +12,7 @@ fn supports(from: u64, to: u64, status: EvidenceStatus, reason: &str) -> Edge {
     edge(from, to, "supports", status, reason)
 }
 
-fn contains(case: &Case, item: &Edge) -> bool {
+fn contains(case: &Case, item: &Edge) -> Result<bool, EvidenceError> {
     case.contains_exact_edge(
         item.from,
         item.to,
@@ -37,21 +37,23 @@ fn exact_edge_index_distinguishes_fields_and_restores_nested_rollbacks() -> Test
     }
 
     assert!(
-        contains(&case, &observed) && contains(&case, &alternate) && contains(&case, &hypothesis)
+        contains(&case, &observed)?
+            && contains(&case, &alternate)?
+            && contains(&case, &hypothesis)?
     );
     assert!(!contains(
         &case,
         &supports(first, second, Observed, "unknown")
-    ));
+    )?);
     assert!(!contains(
         &case,
         &supports(second, first, Observed, "first reason")
-    ));
+    )?);
     assert!(!contains(
         &case,
         &edge(first, second, "contradicts", Observed, "first reason")
-    ));
-    assert_eq!(case.edges().len(), 4);
+    )?);
+    assert_eq!(case.edge_count(), 4);
 
     let temporary = supports(first, second, Observed, "temporary");
     let nested = supports(first, second, Hypothesis, "nested");
@@ -60,18 +62,18 @@ fn exact_edge_index_distinguishes_fields_and_restores_nested_rollbacks() -> Test
         c.add_edge(temporary.clone())?;
         let inner = c.transaction(|c| {
             c.add_edge(nested.clone())?;
-            assert!(contains(c, &nested));
+            assert!(contains(c, &nested)?);
             Err::<(), _>(EvidenceError::InvalidJson)
         });
         assert_eq!(inner, Err(EvidenceError::InvalidJson));
-        assert!(!contains(c, &nested) && contains(c, &temporary));
+        assert!(!contains(c, &nested)? && contains(c, &temporary)?);
         Err::<(), _>(EvidenceError::InvalidJson)
     });
     assert_eq!(res, Err(EvidenceError::InvalidJson));
     assert!(
-        contains(&case, &observed) && !contains(&case, &temporary) && !contains(&case, &nested)
+        contains(&case, &observed)? && !contains(&case, &temporary)? && !contains(&case, &nested)?
     );
-    assert_eq!(case.edges().len(), 4);
+    assert_eq!(case.edge_count(), 4);
     Ok(())
 }
 
@@ -88,13 +90,13 @@ fn exact_edge_index_rebuilds_on_restore_and_stays_intact_on_denied_growth() -> T
     case.add_edge(supports(first, second, Observed, "alternate"))?;
 
     for copy in [case.try_clone()?, Case::from_json(&case.to_json()?)?] {
-        assert!(contains(&copy, &retained) && copy == case);
+        assert!(contains(&copy, &retained)? && copy == case);
     }
     let limits = snapshot_limits();
     let (graph, blobs) = encode_snapshot(&case, limits)?;
     let (restored, _) =
         Case::from_snapshot_with_memory(graph.as_slice(), blobs.as_slice(), limits, &budget)?;
-    assert!(contains(&restored, &retained) && restored == case);
+    assert!(contains(&restored, &retained)? && restored == case);
     drop(restored);
 
     let used = budget.snapshot()?.used_bytes;
@@ -102,7 +104,7 @@ fn exact_edge_index_rebuilds_on_restore_and_stays_intact_on_denied_growth() -> T
     let before = case.to_json()?;
     let denied = supports(first, second, Observed, "new reason");
     assert_mem_limit(&case.add_edge(denied.clone()));
-    assert!(contains(&case, &retained) && !contains(&case, &denied));
+    assert!(contains(&case, &retained)? && !contains(&case, &denied)?);
     assert_eq!(case.to_json()?, before);
     drop((blocker, case));
     assert_eq!(budget.snapshot()?.used_bytes, 0);

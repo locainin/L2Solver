@@ -241,17 +241,19 @@ fn native_http_coverage_eligibility_for_derived_framing() -> TestResult {
         let orig = BTreeSet::from([c.run]);
         let (_, rc) = merged_base64_transform(&case, &out.candidates, &enc, &pt, &orig)?;
         if fully_covered {
-            let decoded =
-                case.nodes()
-                    .iter()
-                    .find(|n| {
-                        n.kind == "decoding_output"
-                            && node_blob_bytes(&case, n) == Some(pt.as_slice())
-                            && case.edges().iter().any(|e| {
-                                e.from == n.id && e.to == rc && e.relation == "derived_from"
-                            })
-                    })
-                    .ok_or("decoded")?;
+            let decoded = case
+                .nodes()
+                .iter()
+                .find(|n| {
+                    n.kind == "decoding_output"
+                        && node_blob_bytes(&case, n) == Some(pt.as_slice())
+                        && case
+                            .edges()
+                            .expect("read fixture relationships")
+                            .iter()
+                            .any(|e| e.from == n.id && e.to == rc && e.relation == "derived_from")
+                })
+                .ok_or("decoded")?;
             assert!(out.candidates.iter().all(|cand| {
                 cand.task() != &RecoveryTask::FramingDiscovery
                     || cand
@@ -355,6 +357,7 @@ fn context_edge_quota_exhaustion_keeps_transform_and_records_omission() -> TestR
             && executor
                 .case
                 .edges()
+                .expect("read fixture relationships")
                 .iter()
                 .any(|e| e.from == n.id && e.to == *rc && e.relation == "derived_from")
     }));
@@ -366,7 +369,7 @@ fn context_edge_quota_exhaustion_keeps_transform_and_records_omission() -> TestR
                 != Some(*rc)
             || source_input(n) != Some(ctx.run)
     }));
-    let edges_after = executor.case.edges().len();
+    let edges_after = executor.case.edge_count();
     assert!(executor.omissions.iter().any(|o| matches!(
         o,
         RecoveryOmission::ResourceExhausted { task: RecoveryTask::Transform(r), input_node_ids, resource: RecoveryResource::EvidenceEdges, limit, used, requested }

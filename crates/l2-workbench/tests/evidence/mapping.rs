@@ -152,7 +152,7 @@ fn mapped_bytes_receipts_json_validation_and_quota_atomicity() -> TestResult {
     let id = case.add_mapped_bytes_node("recovered", b"AB", &mapping, json!({}))?;
     assert_eq!(case.nodes().len(), 2);
     assert_eq!(
-        case.edges()
+        case.edges()?
             .first()
             .map(|e| (e.from, e.to, e.relation.as_str())),
         Some((id, id + 1, "mapped_by"))

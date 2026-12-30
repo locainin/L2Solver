@@ -24,7 +24,7 @@ fn terminal_proposal_link_quota_is_aggregated_without_retrying_late_receipts()
         executor.case,
         transform_receipt,
         first_report
-    ));
+    )?);
     fill_edge_budget(&mut executor, input_node)?;
 
     executor.associate_proposal(candidate_id, second_report)?;
@@ -43,8 +43,8 @@ fn terminal_proposal_link_quota_is_aggregated_without_retrying_late_receipts()
         &executor,
         transform_receipt,
         [first_report, second_report, third_report, fourth_report],
-    );
-    assert_eq!(executor.case.edges().len(), MAX_EDGES);
+    )?;
+    assert_eq!(executor.case.edge_count(), MAX_EDGES);
 
     executor.link_transform_proposals(candidate_id, transform_receipt)?;
     assert_aggregate_link_omission(&executor, input_node, 3)?;
@@ -175,7 +175,7 @@ fn link_report(
 }
 
 fn fill_edge_budget(executor: &mut Executor<'_>, input_node: u64) -> Result<(), Box<dyn Error>> {
-    let remaining_edges = MAX_EDGES.saturating_sub(executor.case.edges().len());
+    let remaining_edges = MAX_EDGES.saturating_sub(executor.case.edge_count());
     for _ in 0..remaining_edges {
         executor.case.add_edge(Edge {
             from: input_node,
@@ -225,7 +225,11 @@ fn assert_aggregate_link_omission(
     Ok(())
 }
 
-fn assert_proposal_link_prefix(executor: &Executor<'_>, transform_receipt: u64, reports: [u64; 4]) {
+fn assert_proposal_link_prefix(
+    executor: &Executor<'_>,
+    transform_receipt: u64,
+    reports: [u64; 4],
+) -> Result<(), Box<dyn Error>> {
     let [first, second, third, fourth] = reports;
     for (report, expected) in [
         (first, true),
@@ -234,10 +238,11 @@ fn assert_proposal_link_prefix(executor: &Executor<'_>, transform_receipt: u64, 
         (fourth, false),
     ] {
         assert_eq!(
-            has_proposal_edge(executor.case, transform_receipt, report),
+            has_proposal_edge(executor.case, transform_receipt, report)?,
             expected
         );
     }
+    Ok(())
 }
 
 fn report_node(case: &mut Case, content: &[u8]) -> Result<u64, Box<dyn Error>> {
@@ -249,14 +254,14 @@ fn report_node(case: &mut Case, content: &[u8]) -> Result<u64, Box<dyn Error>> {
     )?)
 }
 
-fn has_proposal_edge(case: &Case, from: u64, to: u64) -> bool {
-    case.edges().iter().any(|edge| {
+fn has_proposal_edge(case: &Case, from: u64, to: u64) -> Result<bool, Box<dyn Error>> {
+    Ok(case.edges()?.iter().any(|edge| {
         edge.from == from
             && edge.to == to
             && edge.relation == "proposed_by"
             && edge.status == EvidenceStatus::Unresolved
             && edge.reason == PROPOSED_BY_REASON
-    })
+    }))
 }
 
 fn test_executor<'a>(

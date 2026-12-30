@@ -9,7 +9,7 @@
 #[path = "../../../tests/evidence/case_memory_internal.rs"]
 mod tests;
 
-use super::{Case, Edge, EvidenceError, SourceRange};
+use super::{Case, EdgeDescription, EvidenceError, SourceRange};
 use crate::job::{
     LeaseAllocError, MemoryBudget, MemoryClass, MemoryError, MemoryLease, MemoryWorkingSet,
 };
@@ -125,6 +125,18 @@ fn add_strings<'a>(
         bytes = add(bytes, text.capacity())?;
     }
     Ok(bytes)
+}
+
+fn reserve_rows<T>(
+    ledger: &mut MemoryLease,
+    rows: &mut Vec<T>,
+    count: usize,
+    limit: usize,
+) -> Result<(), EvidenceError> {
+    let wanted = count.saturating_add((count / 32).min(64)).min(limit);
+    ledger
+        .grow_vec_exact(rows, wanted)
+        .map_err(|error| map_lease_error(error, "workspace graph rows"))
 }
 
 /// Grow a Case vector while both old and new backing buffers remain charged
@@ -250,8 +262,12 @@ pub(in crate::evidence) fn node_payload(
     add(bytes, value_bytes(details)?)
 }
 
-pub(super) fn edge_payload(edge: &Edge) -> Result<usize, EvidenceError> {
-    add(edge.relation.capacity(), edge.reason.capacity())
+pub(super) fn edge_payload(edge: &EdgeDescription) -> Result<usize, EvidenceError> {
+    // The shared source has one strong and one weak Arc counter per group
+    add(
+        size_of::<EdgeDescription>() + 2 * size_of::<usize>(),
+        add(edge.relation.capacity(), edge.reason.capacity())?,
+    )
 }
 
 pub(super) fn value_bytes(value: &Value) -> Result<usize, EvidenceError> {
@@ -285,16 +301,34 @@ fn json_object_nodes(entries: usize) -> Result<usize, EvidenceError> {
         .ok_or_else(overflow)
 }
 
+pub(super) fn resident_edge_bytes(case: &Case) -> Result<usize, EvidenceError> {
+    let mut bytes = [
+        array_bytes::<super::RetainedEdge>(case.edges.resident.capacity())?,
+        array_bytes::<super::EdgeLinks>(case.edge_links.capacity())?,
+        map_bytes::<super::EdgeIndexKey, u32>(case.edge_index.capacity())?,
+    ]
+    .into_iter()
+    .try_fold(0_usize, add)?;
+    for (edge, links) in case.edges.resident.iter().zip(&case.edge_links) {
+        if links.offset() == 0 {
+            bytes = add(bytes, edge_payload(edge)?)?;
+        }
+    }
+    Ok(bytes)
+}
+
 pub(super) fn graph_bytes(case: &Case) -> Result<usize, EvidenceError> {
     let containers = [
         array_bytes::<super::Source>(case.sources.capacity())?,
         map_bytes::<String, usize>(case.source_index.capacity())?,
         array_bytes::<super::Blob>(case.blobs.capacity())?,
+        array_bytes::<(usize, usize)>(case.payloads.rows.capacity())?,
         map_bytes::<String, usize>(case.blob_index.capacity())?,
         array_bytes::<super::Node>(case.nodes.capacity())?,
-        array_bytes::<super::Edge>(case.edges.capacity())?,
-        array_bytes::<super::EdgeLinks>(case.edge_links.capacity())?,
-        map_bytes::<super::EdgeIndexKey, usize>(case.edge_index.capacity())?,
+        match case.edges.store_bytes() {
+            Some(bytes) => bytes,
+            None => resident_edge_bytes(case)?,
+        },
         array_bytes::<String>(case.limitations.capacity())?,
         array_bytes::<super::transaction::CaseCheckpoint>(case.transaction_checkpoints.capacity())?,
     ];
@@ -316,9 +350,6 @@ pub(super) fn graph_bytes(case: &Case) -> Result<usize, EvidenceError> {
                 &node.details,
             )?,
         )?;
-    }
-    for edge in &case.edges {
-        bytes = add(bytes, edge_payload(edge)?)?;
     }
     bytes = add_strings(bytes, &case.limitations)?;
     for checkpoint in &case.transaction_checkpoints {
@@ -396,6 +427,22 @@ impl Case {
         memory.use_working_set(work.budget())?;
         self.memory = Some(memory);
         Ok(())
+    }
+
+    // Called only after graph counts have passed both policy and physical row checks
+    // Leave a short continuation so the first new node does not copy the whole prefix
+    pub(in crate::evidence) fn reserve_workspace_rows(
+        &mut self,
+        nodes: usize,
+        blobs: usize,
+    ) -> Result<(), EvidenceError> {
+        let node_limit = self.node_limit();
+        let blob_limit = self.blob_count_limit();
+        if let Some(memory) = &mut self.memory {
+            reserve_rows(&mut memory.graph, &mut self.nodes, nodes, node_limit)?;
+            reserve_rows(&mut memory.graph, &mut self.blobs, blobs, blob_limit)?;
+        }
+        grow_map_for(&mut self.memory, &mut self.blob_index, blobs)
     }
 
     pub(super) fn prepare_blob_graph(&mut self) -> Result<(), EvidenceError> {

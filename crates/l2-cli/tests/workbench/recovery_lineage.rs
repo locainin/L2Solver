@@ -37,7 +37,7 @@ fn contextual_transform_view_edge_quota_rolls_back_with_typed_omission() -> Test
         result.is_ok(),
         "view quota is reported as an omission: {result:?}"
     );
-    assert_eq!(executor.case.edges().len(), MAX_EDGES - 1);
+    assert_eq!(executor.case.edge_count(), MAX_EDGES - 1);
     assert_eq!(*executor.case, before);
     assert!(executor.case.nodes().iter().all(|node| {
         node.kind != "decoding_output"
@@ -143,7 +143,7 @@ fn finished_shared_transform_fixture() -> TestResult<SharedTransformFixture> {
             evidence_node_id: receipt_node,
         },
     )?;
-    for _ in case.edges().len()..MAX_EDGES - 1 {
+    for _ in case.edge_count()..MAX_EDGES - 1 {
         case.add_edge(Edge {
             from: input_node,
             to: input_node,

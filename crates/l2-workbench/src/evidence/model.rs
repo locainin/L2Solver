@@ -115,7 +115,7 @@ pub struct Edge {
 }
 
 /// Explicit evidential state for an observation or interpretation
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceStatus {
     /// The relation was directly observed in the retained input
@@ -141,7 +141,7 @@ fn deserialize_node_ranges<'de, D>(deserializer: D) -> Result<Vec<SourceRange>, 
 where
     D: serde::Deserializer<'de>,
 {
-    super::bounded::deserialize_vec::<D, SourceRange, { super::case::MAX_NODE_RANGES }>(
+    super::bounded::deserialize_vec::<D, SourceRange, { super::case::MAX_TOTAL_SOURCE_RANGES }>(
         deserializer,
     )
 }

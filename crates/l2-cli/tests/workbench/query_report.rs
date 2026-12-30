@@ -300,6 +300,74 @@ fn byte_limit_keeps_omission_visible() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn paged_relations_respect_exact_match_budget() -> Result<(), Box<dyn Error>> {
+    let mut case = Case::new();
+    let large = case.add_node("candidate", None, Vec::new(), json!({}))?;
+    let small = case.add_node("candidate", None, Vec::new(), json!({}))?;
+    let witness = case.add_node("witness", None, Vec::new(), json!({}))?;
+    let incoming = Edge {
+        from: witness,
+        to: small,
+        relation: "supports".to_owned(),
+        status: EvidenceStatus::Observed,
+        reason: "escaped \"quoted\" text".to_owned(),
+    };
+    let outgoing = Edge {
+        from: small,
+        to: witness,
+        status: EvidenceStatus::ConstraintFailed,
+        ..incoming.clone()
+    };
+    case.add_edge(incoming.clone())?;
+    // Keep both the order and multiplicity of links across a relationship page boundary
+    for _ in 0..1_024 {
+        case.add_edge(Edge {
+            to: large,
+            ..incoming.clone()
+        })?;
+    }
+    case.add_edge(outgoing.clone())?;
+    case.add_edge(incoming.clone())?;
+    let input = case.to_json()?;
+    let query = |budget: usize| -> Result<Value, Box<dyn Error>> {
+        let output = run(
+            &[
+                "query",
+                "-",
+                "--filter",
+                "kind=candidate",
+                "--format",
+                "json",
+                "--limit",
+                "1",
+                "--max-report-bytes",
+                &budget.to_string(),
+            ],
+            &input,
+        )?;
+        assert_eq!(output.status.code(), Some(3));
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let report = query(4096)?;
+    assert_eq!(report.get("matched_nodes"), Some(&json!(2)));
+    assert_eq!(report.get("omitted_matches"), Some(&json!(1)));
+    let shown = report.pointer("/matches/0").ok_or("missing small match")?;
+    assert_eq!(shown.get("node_id"), Some(&json!(small)));
+    assert_eq!(
+        shown.get("statuses"),
+        Some(&json!(["observed", "constraint_failed"]))
+    );
+    assert_eq!(
+        shown.get("relations"),
+        Some(&json!([incoming, outgoing, incoming]))
+    );
+    let size = serde_json::to_vec(shown)?.len();
+    assert_eq!(query(size)?.pointer("/matches/0"), Some(shown));
+    assert_eq!(query(size - 1)?.get("omitted_matches"), Some(&json!(2)));
+    Ok(())
+}
+
+#[test]
 fn query_exports_many_matches() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
     for value in 0..5_000 {

@@ -7,7 +7,7 @@ use serde::{
     ser::{SerializeMap, SerializeSeq},
 };
 use serde_json::value::RawValue;
-use std::{fmt, io, marker::PhantomData};
+use std::{borrow::Cow, fmt, io, marker::PhantomData};
 
 // Match the default serde_json recursion boundary for previously accepted receipts
 pub(super) const MAX_DEPTH: usize = 128;
@@ -129,11 +129,26 @@ pub(super) fn serialize_scalar<S: Serializer>(
     scratch: &Scratch,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let bytes = raw.get().as_bytes();
-    if bytes.first() == Some(&b'"') && !bytes.contains(&b'\\') {
-        // Borrow ordinary strings instead of copying every receipt value
-        let value: &str = serde_json::from_str(raw.get()).map_err(serde::ser::Error::custom)?;
-        return value.serialize(serializer);
+    let literal = raw.get();
+    let bytes = literal.as_bytes();
+    // RawValue has already validated JSON token boundaries, control characters
+    // and UTF-8. Reparse only values requiring unescaping or numeric conversion
+    match literal {
+        "true" => return serializer.serialize_bool(true),
+        "false" => return serializer.serialize_bool(false),
+        "null" => return serializer.serialize_unit(),
+        _ => {}
+    }
+    if let Some(text) = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && !text.contains('\\')
+    {
+        return serializer.serialize_str(text);
+    }
+    // Keep negative zero, floating point and out-of-range integer handling in Serde
+    if bytes.first().is_some_and(u8::is_ascii_digit)
+        && let Ok(value) = literal.parse::<u64>()
+    {
+        return serializer.serialize_u64(value);
     }
     if bytes
         .first()
@@ -145,50 +160,45 @@ pub(super) fn serialize_scalar<S: Serializer>(
         return value.serialize(serializer);
     }
     // Reserve for the parser buffer before decoding escaped strings
-    let _charge = if bytes.first() == Some(&b'"') {
-        let length = u64::try_from(bytes.len()).map_err(serde::ser::Error::custom)?;
-        let cost = length
-            .checked_mul(2)
-            .and_then(|value| value.checked_add(256))
-            .ok_or_else(|| serde::ser::Error::custom("receipt string size overflow"))?;
-        Some(scratch.claim(cost).map_err(serde::ser::Error::custom)?)
-    } else {
-        None
-    };
-    let mut input = serde_json::Deserializer::from_str(raw.get());
+    let length = u64::try_from(bytes.len()).map_err(serde::ser::Error::custom)?;
+    let cost = length
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(256))
+        .ok_or_else(|| serde::ser::Error::custom("receipt string size overflow"))?;
+    let _charge = scratch
+        .claim_field(cost)
+        .map_err(serde::ser::Error::custom)?;
+    let mut input = serde_json::Deserializer::from_str(literal);
     let output = input
-        .deserialize_any(ScalarWriter { serializer })
+        .deserialize_str(EscapedString { serializer })
         .map_err(serde::ser::Error::custom)?;
     input.end().map_err(serde::ser::Error::custom)?;
     Ok(output)
 }
 
-struct ScalarWriter<S> {
+struct EscapedString<S> {
     serializer: S,
 }
 
-impl<S: Serializer> Visitor<'_> for ScalarWriter<S> {
+impl<S: Serializer> Visitor<'_> for EscapedString<S> {
     type Value = S::Ok;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON scalar")
-    }
-
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-        self.serializer.serialize_bool(value).map_err(E::custom)
+        formatter.write_str("a JSON string")
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
         self.serializer.serialize_str(value).map_err(E::custom)
     }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        self.serializer.serialize_unit().map_err(E::custom)
-    }
 }
 
+// Plain keys can point into the validated receipt. Escaped keys still require
+// decoding before ordering and duplicate resolution
+#[derive(serde::Deserialize)]
+struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
 pub(super) struct RawObject<'a> {
-    fields: Vec<(String, &'a RawValue)>,
+    fields: Vec<(Cow<'a, str>, &'a RawValue)>,
     // Fields are dropped before their accounting lease
     _charge: Charge<'a>,
 }
@@ -196,7 +206,7 @@ pub(super) struct RawObject<'a> {
 impl<'a> RawObject<'a> {
     pub(super) fn parse(raw: &'a RawValue, scratch: &'a Scratch) -> io::Result<Self> {
         // Charge incrementally while serde_json scans direct entries once, avoiding O(D*N) pre-scans
-        let mut charge = scratch.claim(256)?;
+        let mut charge = scratch.claim_field(256)?;
         let mut deserializer = serde_json::Deserializer::from_str(raw.get());
         let mut fields = deserializer
             .deserialize_map(ObjectVisitor {
@@ -234,22 +244,22 @@ impl<'a> RawObject<'a> {
     pub(super) fn unique(&self) -> impl Iterator<Item = (&str, &'a RawValue)> {
         self.fields
             .iter()
-            .map(|(key, value)| (key.as_str(), *value))
+            .map(|(key, value)| (key.as_ref(), *value))
     }
 }
 
 struct ObjectVisitor<'a, 'c> {
-    fields: Vec<(String, &'a RawValue)>,
+    fields: Vec<(Cow<'a, str>, &'a RawValue)>,
     charge: &'c mut Charge<'a>,
     marker: PhantomData<&'a RawValue>,
 }
 impl<'de: 'a, 'a> Visitor<'de> for ObjectVisitor<'a, '_> {
-    type Value = Vec<(String, &'a RawValue)>;
+    type Value = Vec<(Cow<'a, str>, &'a RawValue)>;
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a receipt object")
     }
     fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> Result<Self::Value, M::Error> {
-        while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+        while let Some((Key(key), value)) = map.next_entry::<Key<'_>, &'de RawValue>()? {
             let entry_cost = u64::try_from(key.len())
                 .ok()
                 .and_then(|len| len.checked_mul(3))
@@ -286,3 +296,7 @@ impl<'de, S: SerializeSeq> Visitor<'de> for ArrayWriter<'_, S> {
         self.output.end().map_err(de::Error::custom)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/evidence/published/canonical_json.rs"]
+mod tests;

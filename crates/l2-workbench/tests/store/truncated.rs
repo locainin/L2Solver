@@ -83,7 +83,7 @@ fn truncated_tcp_and_header_keep_flow_without_complete_body() -> TestResult {
         Some(4)
     );
     let episode = find_node(&res2.case, "tcp_episode")?;
-    assert!(res2.case.edges().iter().any(|e| e.from == packet.id
+    assert!(res2.case.edges()?.iter().any(|e| e.from == packet.id
         && e.to == episode.id
         && e.status == EvidenceStatus::Unresolved));
     Ok(())

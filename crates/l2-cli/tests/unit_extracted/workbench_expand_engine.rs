@@ -29,6 +29,6 @@ fn duplicate_blob_skips_memory_clone_before_dedup() -> Result<(), Box<dyn Error>
         root: false,
     })?;
     assert!(result.is_none());
-    assert!(case.has_edge(second, first, "same_bytes_as", EvidenceStatus::Observed));
+    assert!(case.has_edge(second, first, "same_bytes_as", EvidenceStatus::Observed)?);
     Ok(())
 }

@@ -16,6 +16,7 @@ pub(super) fn recover_in_order(
     let node_keys = semantic_node_keys(&case)?;
     let mut edges = case
         .edges()
+        .expect("read fixture relationships")
         .iter()
         .filter_map(|edge| {
             Some(format!(
@@ -207,6 +208,7 @@ pub(super) fn framing_receipt_for_view(case: &Case, view_id: u64) -> Option<u64>
         .get("source_input_node")?
         .as_u64()?;
     case.edges()
+        .expect("read fixture relationships")
         .iter()
         .filter(|edge| edge.from == source_input && edge.relation == "derived_from")
         .find_map(|edge| {

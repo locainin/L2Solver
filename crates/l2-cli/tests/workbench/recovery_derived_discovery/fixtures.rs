@@ -220,6 +220,7 @@ pub(super) fn merged_base64_transform(
                 && node_blob_bytes(case, n) == Some(plaintext)
                 && case
                     .edges()
+                    .expect("read fixture relationships")
                     .iter()
                     .any(|e| e.from == n.id && e.to == *receipt && e.relation == "derived_from")
         });
@@ -266,16 +267,20 @@ pub(super) fn frames_for_one_view(case: &Case, view_id: u64) -> Vec<&Node> {
         .filter(|n| {
             n.kind == "custom_protocol_frame"
                 && n.details.get("input_node").and_then(Value::as_u64) == Some(view_id)
-                && case.edges().iter().any(|e| {
-                    e.to == n.id
-                        && e.relation == "materialized"
-                        && case.node(e.from).is_some_and(|r| {
-                            r.details.get("framing_rule").is_some_and(|rule| {
-                                rule.get("kind").and_then(Value::as_str) == Some("delimiter")
-                                    && rule.get("byte").and_then(Value::as_u64) == Some(0xff)
+                && case
+                    .edges()
+                    .expect("read fixture relationships")
+                    .iter()
+                    .any(|e| {
+                        e.to == n.id
+                            && e.relation == "materialized"
+                            && case.node(e.from).is_some_and(|r| {
+                                r.details.get("framing_rule").is_some_and(|rule| {
+                                    rule.get("kind").and_then(Value::as_str) == Some("delimiter")
+                                        && rule.get("byte").and_then(Value::as_u64) == Some(0xff)
+                                })
                             })
-                        })
-                })
+                    })
         })
         .collect()
 }

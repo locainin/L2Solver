@@ -235,7 +235,7 @@ fn assert_relational_output_link(
     output_node_id: u64,
 ) -> TestResult<()> {
     require(
-        case.edges().iter().any(|edge| {
+        case.edges()?.iter().any(|edge| {
             edge.from == report_node_id
                 && edge.to == output_node_id
                 && edge.relation == "supports_relational_output"
@@ -294,7 +294,7 @@ fn assert_frame_identity(
         session_orders.push(required_u64(&frame.details, "session_order")?);
 
         let frame_runs = case
-            .edges()
+            .edges()?
             .iter()
             .filter(|edge| edge.from == *frame_id && edge.relation == "decoded_from")
             .map(|edge| edge.to)

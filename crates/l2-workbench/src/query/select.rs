@@ -2,9 +2,12 @@ use super::{
     Selector,
     packet::{PacketFacts, packet_facts},
 };
-use crate::evidence::{Case, Edge, EvidenceStatus, Node, SourceRange};
+use crate::evidence::{Case, EvidenceStatus, Node, SourceRange};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    io,
+};
 
 /// Evidence source for a VLAN filter match
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -45,24 +48,18 @@ pub struct QueryMatch {
 }
 
 /// Select evidence using explicit node, packet, and graph-edge filters
-#[must_use]
-pub fn select(case: &Case, selector: &Selector) -> Vec<QueryMatch> {
-    let facts = packet_facts(case);
-    let packets = PacketIndex::new(&facts);
-    let edge_index = edge_index(case);
-    let protocol = selector.protocol.as_deref().map(CompiledProtocol::parse);
-    case.nodes()
+///
+/// # Errors
+/// Returns the underlying read error if a relationship page cannot be read
+pub fn select(case: &Case, selector: &Selector) -> io::Result<Vec<QueryMatch>> {
+    let facts = packet_facts(case)?;
+    let packets = PacketIndex::new(&facts, selector);
+    let mut support = edge_support(case, selector, &packets)?;
+    Ok(case
+        .nodes()
         .iter()
-        .filter_map(|node| {
-            select_node(
-                node,
-                selector,
-                protocol,
-                &packets,
-                edge_index.get(&node.id).map_or(&[], Vec::as_slice),
-            )
-        })
-        .collect()
+        .filter_map(|node| select_node(node, selector, &packets, support.remove(&node.id)?))
+        .collect())
 }
 
 #[derive(Clone, Copy)]
@@ -92,10 +89,16 @@ struct PacketIndex<'a> {
 }
 
 impl<'a> PacketIndex<'a> {
-    fn new(facts: &'a [PacketFacts]) -> Self {
-        let nodes = facts.iter().map(|fact| (fact.node_id, fact)).collect();
+    fn new(facts: &'a [PacketFacts], selector: &Selector) -> Self {
+        let protocol = selector.protocol.as_deref().map(CompiledProtocol::parse);
+        let mut nodes = HashMap::new();
         let mut references: HashMap<_, Vec<_>> = HashMap::new();
-        for fact in facts {
+        // Evaluate filters once per packet, regardless of its graph fan-out
+        for fact in facts
+            .iter()
+            .filter(|fact| packet_matches(fact, selector, protocol))
+        {
+            nodes.insert(fact.node_id, fact);
             if let Some(source) = fact.source_id.as_deref() {
                 references
                     .entry((source, fact.packet_number))
@@ -106,12 +109,11 @@ impl<'a> PacketIndex<'a> {
         Self { nodes, references }
     }
 
-    fn supporting_nodes(&self, node: &Node, edges: &[&Edge]) -> BTreeSet<u64> {
+    fn supporting_nodes(&self, node: &Node, mut candidates: BTreeSet<u64>) -> BTreeSet<u64> {
         // A packet is selected using its own bytes, never a neighboring packet's facts
-        if self.nodes.contains_key(&node.id) {
+        if node.kind == "packet" {
             return BTreeSet::from([node.id]);
         }
-        let mut candidates = BTreeSet::new();
         for range in &node.ranges {
             if let Some(packet) = range.packet
                 && let Some(facts) = self.references.get(&(range.source.as_str(), packet))
@@ -119,70 +121,76 @@ impl<'a> PacketIndex<'a> {
                 candidates.extend(facts.iter().map(|fact| fact.node_id));
             }
         }
-        // Only direct packet links and explicit ranges count as support; graph reachability is not proof
-        for edge in edges {
-            let other = if edge.from == node.id {
-                edge.to
-            } else {
-                edge.from
-            };
-            if self.nodes.contains_key(&other) {
-                candidates.insert(other);
-            }
-        }
         candidates
     }
 }
 
-fn edge_index(case: &Case) -> HashMap<u64, Vec<&Edge>> {
-    let mut index = HashMap::new();
-    for edge in case.edges() {
-        index.entry(edge.from).or_insert_with(Vec::new).push(edge);
-        index.entry(edge.to).or_insert_with(Vec::new).push(edge);
+#[derive(Default)]
+struct Support {
+    packets: BTreeSet<u64>,
+    statuses: Vec<EvidenceStatus>,
+}
+
+fn edge_support(
+    case: &Case,
+    selector: &Selector,
+    packets: &PacketIndex<'_>,
+) -> io::Result<HashMap<u64, Support>> {
+    let mut support: HashMap<_, _> = case
+        .nodes()
+        .iter()
+        .filter(|node| selector.kind.as_ref().is_none_or(|kind| kind == &node.kind))
+        .map(|node| (node.id, Support::default()))
+        .collect();
+    // Only direct packet links and explicit ranges support a match. Repeated
+    // edges must preserve status order without retaining each relationship
+    for page in case.edge_pages(0, None) {
+        for edge in page?.iter() {
+            for (id, other) in [(edge.from, edge.to), (edge.to, edge.from)] {
+                if let Some(row) = support.get_mut(&id) {
+                    push_status(&mut row.statuses, edge.status);
+                    if packets.nodes.contains_key(&other)
+                        && case.node(id).is_some_and(|node| node.kind != "packet")
+                    {
+                        row.packets.insert(other);
+                    }
+                }
+            }
+        }
     }
-    index
+    Ok(support)
 }
 
 fn select_node(
     node: &Node,
     selector: &Selector,
-    protocol: Option<CompiledProtocol<'_>>,
     packets: &PacketIndex<'_>,
-    edges: &[&Edge],
+    support: Support,
 ) -> Option<QueryMatch> {
+    let Support {
+        packets: linked,
+        statuses,
+    } = support;
+    // A status selects a saved relation, independently of which supporting packet matched
     if selector
-        .kind
-        .as_ref()
-        .is_some_and(|kind| kind != &node.kind)
+        .status
+        .is_some_and(|wanted| !statuses.contains(&wanted))
     {
         return None;
     }
-    let mut statuses = Vec::new();
     let mut matched_packets = BTreeSet::new();
     let mut packet_ranges = Vec::new();
     let mut seen_packet_ranges = HashSet::new();
     let mut vlan_evidence = Vec::new();
     let mut seen_vlan = HashSet::new();
-    for id in packets.supporting_nodes(node, edges) {
-        if let Some(facts) = packets.nodes.get(&id)
-            && packet_matches(facts, selector, protocol)
-        {
+    for id in packets.supporting_nodes(node, linked) {
+        if let Some(facts) = packets.nodes.get(&id) {
             matched_packets.insert(facts.packet_number);
             extend_range_refs(&mut packet_ranges, &mut seen_packet_ranges, &facts.ranges);
             record_vlan_evidence(&mut vlan_evidence, &mut seen_vlan, facts, selector);
         }
     }
     if selector.has_network_filter() && matched_packets.is_empty() {
-        return None;
-    }
-    // A status selects a saved relation, independently of which supporting packet matched
-    for edge in edges {
-        push_status(&mut statuses, edge.status);
-    }
-    if selector
-        .status
-        .is_some_and(|wanted| !statuses.contains(&wanted))
-    {
         return None;
     }
     let mut source_ranges = node.ranges.clone();

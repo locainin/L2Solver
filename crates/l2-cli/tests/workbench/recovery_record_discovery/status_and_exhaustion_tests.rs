@@ -101,6 +101,7 @@ fn record_discovery_combined_selection_basis_retains_report_receipt_path() -> Te
     let rnode = report_node(record_candidate(&out, &sess.frame_nodes)?)?;
     let rep = decode_report(&case, rnode)?;
     assert_report_frame_references(&case, &rep, rnode, &sess.frame_nodes)?;
+    let relationships = case.edges()?;
     let exp_basis = json!({"kind":"caller_and_discovered","report_node":sel_rep});
     assert!(
         rep.pointer("/input_frame_refs")
@@ -112,7 +113,7 @@ fn record_discovery_combined_selection_basis_retains_report_receipt_path() -> Te
                     .and_then(|a| a.first())
                     .and_then(Value::as_u64)
                     .is_some_and(|fid| {
-                        case.edges().iter().any(|e| {
+                        relationships.iter().any(|e| {
                             e.to == fid
                                 && e.relation == "materialized"
                                 && case.node(e.from).is_some_and(|rc| {
@@ -123,8 +124,7 @@ fn record_discovery_combined_selection_basis_retains_report_receipt_path() -> Te
             })
     );
     for r in sess.receipt_nodes {
-        let edges: Vec<_> = case
-            .edges()
+        let edges: Vec<_> = relationships
             .iter()
             .filter(|e| e.to == r && e.relation == "framing_rule_selected_from")
             .collect();

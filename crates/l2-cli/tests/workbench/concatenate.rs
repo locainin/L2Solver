@@ -49,7 +49,7 @@ fn concatenate_explicit_repeats_output_ranges() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(
         result
-            .edges()
+            .edges()?
             .iter()
             .filter(|edge| edge.to == object.id && edge.relation == "concatenated_into")
             .count(),

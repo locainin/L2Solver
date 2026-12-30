@@ -352,7 +352,7 @@ fn equivalent_transform_keeps_proposal_receipts_for_each_origin() -> Result<(), 
         return Err("merged transform did not retain a completed receipt".into());
     };
     let associated_receipts = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| {
             edge.from == *transform_receipt

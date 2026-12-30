@@ -415,7 +415,7 @@ fn final_zip_member_uses_indexed_entry_lookup_with_the_same_export_metadata()
         &members_by_archive,
         &report,
         &mut specs,
-    );
+    )?;
 
     assert_eq!(specs.len(), report.entries.len());
     let selected = specs
@@ -496,9 +496,9 @@ fn synthetic_zip_report(
         .map(Vec::len)
         .sum();
     Ok(ZipArtifactReport {
-        prefix_bytes: Some(0),
         archive_sha256: String::new(),
         archive_size: 0,
+        prefix_bytes: Some(0),
         depth: 0,
         entry_count: entries.len(),
         extracted_entry_count: entries.len(),

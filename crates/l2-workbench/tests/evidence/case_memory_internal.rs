@@ -155,3 +155,26 @@ fn retained_case_charges_match_graph_after_mutation_clone_and_rollback() -> Resu
     assert_eq!(restored, case);
     assert_charges_match_case(&restored)
 }
+
+#[test]
+fn validation_tracks_each_blob_with_one_bit() -> Result<(), EvidenceError> {
+    use crate::evidence::case::validation::BlobReferences;
+    let budget = MemoryBudget::new(2);
+    let memory = CaseMemory::new(&budget)?;
+    let mut seen = BlobReferences::new(9, Some(&memory))?;
+    for index in [0, 7, 8, 7] {
+        seen.insert(index)?;
+    }
+    assert_eq!(seen.len(), 3);
+    assert!(seen.insert(9).is_err());
+    assert_eq!(
+        budget.snapshot().map_err(EvidenceError::Memory)?.used_bytes,
+        2
+    );
+    drop(seen);
+    assert_eq!(
+        budget.snapshot().map_err(EvidenceError::Memory)?.used_bytes,
+        0
+    );
+    Ok(())
+}

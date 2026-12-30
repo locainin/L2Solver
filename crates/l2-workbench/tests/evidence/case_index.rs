@@ -31,15 +31,23 @@ fn edge_index_tracks_large_relation_sets_and_statuses() -> Result<(), EvidenceEr
         EvidenceStatus::Hypothesis,
         "status is part of the relation identity",
     ))?;
-    assert_eq!(case.edge_index.len(), 2 * 65_537);
-    assert!(case.has_edge(from, to, "relation-65535", EvidenceStatus::Observed));
-    assert!(case.has_edge(from, to, "relation-65535", EvidenceStatus::Hypothesis));
+    for value in 0..65_536 {
+        assert!(case.contains_exact_edge(
+            from,
+            to,
+            &format!("relation-{value}"),
+            EvidenceStatus::Observed,
+            "large relation index"
+        )?);
+    }
+    assert!(case.has_edge(from, to, "relation-65535", EvidenceStatus::Observed)?);
+    assert!(case.has_edge(from, to, "relation-65535", EvidenceStatus::Hypothesis)?);
     assert!(!case.has_edge(
         from,
         to,
         "relation-65535",
         EvidenceStatus::ConstraintSatisfied
-    ));
+    )?);
     Ok(())
 }
 
@@ -78,8 +86,14 @@ fn exact_and_coarse_edge_lookups_resolve_hash_collisions() -> Result<(), Evidenc
         "supports",
         EvidenceStatus::Observed,
         "first reason"
-    ));
-    assert!(!exact.contains_exact_edge(from, to, "supports", EvidenceStatus::Observed, "missing"));
+    )?);
+    assert!(!exact.contains_exact_edge(
+        from,
+        to,
+        "supports",
+        EvidenceStatus::Observed,
+        "missing"
+    )?);
 
     let mut coarse = Case::new();
     let from = coarse.add_node("from", None, Vec::new(), serde_json::json!({}))?;
@@ -107,14 +121,14 @@ fn exact_and_coarse_edge_lookups_resolve_hash_collisions() -> Result<(), Evidenc
         .edge_links
         .get_mut(1)
         .ok_or(EvidenceError::InvalidJson)?
-        .coarse = 0;
-    assert!(!coarse.has_edge(from, to, "parsed_as", EvidenceStatus::Observed));
+        .coarse_and_offset = 0;
+    assert!(!coarse.has_edge(from, to, "parsed_as", EvidenceStatus::Observed)?);
     coarse
         .edge_links
         .get_mut(1)
         .ok_or(EvidenceError::InvalidJson)?
-        .coarse = 1;
-    assert!(coarse.has_edge(from, to, "parsed_as", EvidenceStatus::Observed));
+        .coarse_and_offset = 1;
+    assert!(coarse.has_edge(from, to, "parsed_as", EvidenceStatus::Observed)?);
     Ok(())
 }
 
@@ -154,4 +168,105 @@ fn inconsistent_cached_totals_are_fatal_not_quota_omissions()
     )?;
     ranges.range_count += 1;
     assert_fatal_inconsistent(&ranges, "source ranges")
+}
+
+#[test]
+fn unique_links_use_one_index_entry_and_repeated_reasons_survive_rollback()
+-> Result<(), EvidenceError> {
+    let mut case = Case::new();
+    let from = case.add_node("from", None, Vec::new(), serde_json::json!({}))?;
+    let to = case.add_node("to", None, Vec::new(), serde_json::json!({}))?;
+    let make = |reason: &str| make_edge(from, to, "supports", EvidenceStatus::Observed, reason);
+    case.add_edge(make("first"))?;
+    assert_eq!(case.edge_index.len(), 1);
+    case.add_edge(make("second"))?;
+    let failed: Result<(), EvidenceError> = case.transaction(|case| {
+        case.add_edge(make("first"))?;
+        case.add_edge(make("third"))?;
+        assert!(case.edge_index.len() <= case.edge_count());
+        for reason in ["first", "second", "third"] {
+            assert!(case.contains_exact_edge(
+                from,
+                to,
+                "supports",
+                EvidenceStatus::Observed,
+                reason
+            )?);
+        }
+        Err(EvidenceError::InvalidJson)
+    });
+    assert!(failed.is_err());
+    assert_eq!(case.edge_index.len(), 2);
+    for reason in ["first", "second"] {
+        assert!(case.contains_exact_edge(
+            from,
+            to,
+            "supports",
+            EvidenceStatus::Observed,
+            reason
+        )?);
+    }
+    assert!(!case.contains_exact_edge(from, to, "supports", EvidenceStatus::Observed, "third")?);
+    case.validate()
+}
+
+#[test]
+fn large_live_case_bounds_edges_and_preserves_a_rolled_back_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::job::MemoryBudget;
+    let budget = MemoryBudget::new(6 << 20);
+    let mut case = Case::with_memory_budget(&budget)?;
+    let from = case.add_node("from", None, Vec::new(), serde_json::json!({}))?;
+    let to = case.add_node("to", None, Vec::new(), serde_json::json!({}))?;
+    let link = make_edge(from, to, "supports", EvidenceStatus::Observed, "same pair");
+    for _ in 0..16_383 {
+        case.add_edge(link.clone())?;
+    }
+    let prefix = case.checkpoint_prefix()?;
+    let outer = case.transaction(|case| {
+        case.add_edge(link.clone())?;
+        let inner = case.transaction(|case| {
+            case.add_edge(make_edge(
+                to,
+                from,
+                "reverse",
+                EvidenceStatus::Hypothesis,
+                "aborted",
+            ))?;
+            Err::<(), _>(EvidenceError::InvalidSourceRange)
+        });
+        assert_eq!(inner, Err(EvidenceError::InvalidSourceRange));
+        assert!(!case.has_edge(to, from, "reverse", EvidenceStatus::Hypothesis)?);
+        Err::<(), _>(EvidenceError::InvalidJson)
+    });
+    assert_eq!(outer, Err(EvidenceError::InvalidJson));
+    assert_eq!(case.edge_count(), 16_383);
+    for _ in 16_383..66_000 {
+        case.add_edge(link.clone())?;
+    }
+    assert!(prefix.matches(&case)?);
+    assert_eq!((case.edge_count(), case.edge_slots()), (66_000, 66_000));
+    assert!(budget.snapshot()?.used_bytes < 1 << 20);
+    assert!(case.edge_index.is_empty() && case.edge_links.is_empty());
+    assert!(case.contains_exact_edge(
+        from,
+        to,
+        "supports",
+        EvidenceStatus::Observed,
+        "same pair"
+    )?);
+    let mut copy = case.try_clone()?;
+    copy.add_edge(make_edge(
+        to,
+        from,
+        "reverse",
+        EvidenceStatus::Observed,
+        "copy",
+    ))?;
+    assert!(!case.has_edge(to, from, "reverse", EvidenceStatus::Observed)?);
+    assert!(copy.has_edge(to, from, "reverse", EvidenceStatus::Observed)?);
+    assert!(prefix.matches(&copy)?);
+    drop((copy, case, prefix));
+    assert_eq!(budget.snapshot()?.used_bytes, 0);
+    Ok(())
 }

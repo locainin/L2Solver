@@ -54,7 +54,7 @@ fn context_links_validation_and_full_graph_stop_at_edge_quota() -> Result<(), Bo
     let cid = queued(coord.enqueue(&case, first, task.clone())?)?;
     assert_eq!(coord.pop_next()?, Some(cid));
     finish_derived(&mut case, &mut coord, cid, first)?;
-    assert_eq!(case.edges().len(), MAX_EDGES - 1);
+    assert_eq!(case.edge_count(), MAX_EDGES - 1);
     let m2 = coord.enqueue(&case, second, task.clone())?;
     let m3 = coord.enqueue(&case, third, task.clone())?;
     assert!(
@@ -128,7 +128,7 @@ fn validation_receipt_and_full_graph_stop_at_edge_quota() -> Result<(), Box<dyn 
     let nb = case.nodes().len();
     let out = execute(&mut case, &plan, &policy())?;
     assert_eq!(
-        (case.edges().len(), case.nodes().len(), out.complete),
+        (case.edge_count(), case.nodes().len(), out.complete),
         (MAX_EDGES, nb, false)
     );
     assert_eq!(
@@ -426,7 +426,7 @@ fn speculative_transform_edge_quota_is_typed_and_later_candidate_completes()
             result: RecoveryResult::Rejected { .. }
         })
     ));
-    assert_eq!(ex.case.edges().len(), MAX_EDGES);
+    assert_eq!(ex.case.edge_count(), MAX_EDGES);
     Ok(())
 }
 

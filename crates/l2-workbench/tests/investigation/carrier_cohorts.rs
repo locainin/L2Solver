@@ -54,8 +54,8 @@ fn repeated_endpoints_without_peer_addresses() -> Result<(), Box<dyn Error>> {
             .is_some_and(|text| text.contains("candidate"))
     );
 
-    let included_series: Vec<_> = case
-        .edges()
+    let edges = case.edges()?;
+    let included_series: Vec<_> = edges
         .iter()
         .filter(|edge| edge.from == cohort.id && edge.relation == "includes_connection")
         .collect();
@@ -71,8 +71,8 @@ fn repeated_endpoints_without_peer_addresses() -> Result<(), Box<dyn Error>> {
 }
 
 fn assert_episode_witnesses(case: &Case, cohort: &Node) -> Result<(), Box<dyn Error>> {
-    let included_episodes: Vec<_> = case
-        .edges()
+    let edges = case.edges()?;
+    let included_episodes: Vec<_> = edges
         .iter()
         .filter(|edge| edge.from == cohort.id && edge.relation == "contains_candidate_episode")
         .collect();
@@ -102,7 +102,7 @@ fn assert_episode_witnesses(case: &Case, cohort: &Node) -> Result<(), Box<dyn Er
         }));
         // Compare every packet edge so an extra peer or interface fails the check
         let mut actual = case
-            .edges()
+            .edges()?
             .iter()
             .filter(|edge| edge.to == episode.id && edge.relation == "supports")
             .filter_map(|edge| case.node(edge.from))

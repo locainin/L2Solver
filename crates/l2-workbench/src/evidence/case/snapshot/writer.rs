@@ -4,7 +4,10 @@ use super::super::super::record::RecordRef;
 use super::super::{Case, EvidenceError};
 use super::{
     CaseSnapshotLimits, CaseSnapshotUsage,
-    format::{MAX_SNAPSHOT_RECORD_BYTES, SNAPSHOT_FORMAT_VERSION, SnapshotBlobRef, SnapshotHeader},
+    format::{
+        GROUPED_SNAPSHOT_VERSION, MAX_SNAPSHOT_RECORD_BYTES, SNAPSHOT_FORMAT_VERSION,
+        SnapshotBlobRef, SnapshotHeader,
+    },
     io::{
         BoundedRecordBuffer, LimitedWriter, RecordBufferFailure, case_too_large, write_error,
         write_limited,
@@ -33,6 +36,8 @@ impl Case {
         G: Write,
         B: Write,
     {
+        // Reject a Case the legacy reader cannot represent before writing either stream
+        self.require_legacy()?;
         let pack_bytes =
             u64::try_from(self.blob_bytes).map_err(|_| EvidenceError::ArithmeticOverflow {
                 field: "snapshot blob pack",
@@ -101,7 +106,11 @@ impl Case {
 
     fn snapshot_header(&self, pack_bytes: u64) -> Result<SnapshotHeader, EvidenceError> {
         Ok(SnapshotHeader {
-            format_version: SNAPSHOT_FORMAT_VERSION,
+            format_version: if self.edges.len() > super::super::MAX_EDGES {
+                GROUPED_SNAPSHOT_VERSION
+            } else {
+                SNAPSHOT_FORMAT_VERSION
+            },
             schema_version: self.schema_version,
             collection_complete: self.collection_complete,
             resource_limits: self.resource_limits,
@@ -158,16 +167,18 @@ fn write_snapshot_records<W: Write>(
             },
         )?;
     }
-    for edge in &case.edges {
-        write_record(
-            encoder,
-            decoded_bytes,
-            maximum_decoded_bytes,
-            &RecordRef {
-                record: "edge",
-                value: edge,
-            },
-        )?;
+    for page in case.edge_pages(0, None) {
+        for edge in page.map_err(|_| EvidenceError::RelationshipStorage)?.iter() {
+            write_record(
+                encoder,
+                decoded_bytes,
+                maximum_decoded_bytes,
+                &RecordRef {
+                    record: "edge",
+                    value: edge,
+                },
+            )?;
+        }
     }
     for limitation in &case.limitations {
         write_record(

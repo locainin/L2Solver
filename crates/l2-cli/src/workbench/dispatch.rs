@@ -437,7 +437,7 @@ fn inspect(path: &Path, case: &Case, output: &mut impl Write) -> Result<(), Box<
         case.sources().len(),
         case.blobs().len(),
         case.nodes().len(),
-        case.edges().len()
+        case.edge_count()
     )?;
     for source in case.sources() {
         writeln!(

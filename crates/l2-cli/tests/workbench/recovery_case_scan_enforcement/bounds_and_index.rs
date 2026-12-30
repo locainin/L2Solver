@@ -97,7 +97,7 @@ fn case_scan_bounds_use_constant_time_case_usage_and_cover_their_formula() -> Te
     let framed_expected = 2 * usage.details_bytes
         + case.nodes().len() * (64 + std::mem::size_of::<u64>())
         + usage.source_ranges * (CONTENT_ID_BYTES + 4 * std::mem::size_of::<u64>())
-        + case.edges().len()
+        + case.edge_count()
             * (l2_workbench::evidence::MAX_RELATION_BYTES
                 + l2_workbench::evidence::MAX_REASON_BYTES
                 + 3 * std::mem::size_of::<u64>())
@@ -108,7 +108,7 @@ fn case_scan_bounds_use_constant_time_case_usage_and_cover_their_formula() -> Te
         + case.blobs().len() * CONTENT_ID_BYTES
         + usage.blob_bytes
         + case.sources().len() * CONTENT_ID_BYTES
-        + case.edges().len()
+        + case.edge_count()
             * (l2_workbench::evidence::MAX_RELATION_BYTES
                 + l2_workbench::evidence::MAX_REASON_BYTES
                 + 17);
@@ -227,7 +227,7 @@ fn retained_case_index_charges_contextual_view_key_bytes_within_both_bounds() ->
         }),
     )?;
     let suffix_bound =
-        case_index_suffix_scan_bound(case.nodes().len() - 1, case.edges().len(), &case)?;
+        case_index_suffix_scan_bound(case.nodes().len() - 1, case.edge_count(), &case)?;
     let previous_charge = index.scan_ledger.charged();
     index.refresh(&case)?;
     let appended_charge = index
@@ -265,7 +265,7 @@ fn retained_case_index_charges_validated_range_reverse_entries_within_all_bounds
     let second_input = case.add_bytes_node("source", b"second input", Vec::new(), json!({}))?;
     let validation = case.add_node("artifact_validation", None, Vec::new(), json!({}))?;
     let previous_nodes = case.nodes().len();
-    let previous_edges = case.edges().len();
+    let previous_edges = case.edge_count();
     let empty_edge_bound = case_index_scan_bound(&case)?;
     let mut index = super::super::super::CaseIndex::new(&case)?;
     let previous_charge = index.scan_ledger.charged();
@@ -323,9 +323,9 @@ fn retained_case_index_charges_validated_range_reverse_entries_within_all_bounds
         + 3 * std::mem::size_of::<u64>()
         + std::mem::size_of::<usize>();
     let seed_visit = node_visit + MAX_NODE_KIND_BYTES + 2;
-    let seed_sort = MAX_NODES * INDEX_RADIX_PASSES * 2 + INDEX_RADIX_PASSES * 256;
-    let global_expected = MAX_NODES * (node_visit + seed_visit)
-        + MAX_EDGES
+    let seed_sort = MAX_ANALYSIS_NODES * INDEX_RADIX_PASSES * 2 + INDEX_RADIX_PASSES * 256;
+    let global_expected = MAX_ANALYSIS_NODES * (node_visit + seed_visit)
+        + MAX_ANALYSIS_LINKS
             * (MAX_RELATION_BYTES
                 + MAX_REASON_BYTES
                 + 17

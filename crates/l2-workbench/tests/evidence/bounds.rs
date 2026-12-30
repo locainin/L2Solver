@@ -9,6 +9,89 @@ use l2_workbench::{
 use serde_json::{Value, json};
 
 #[test]
+fn legacy_case_encoding_keeps_checkpoint_field_order() -> TestResult {
+    let unlimited = br#"{"schema_version":1,"collection_complete":true,"sources":[],"blobs":[],"nodes":[],"edges":[],"limitations":[]}"#;
+    let limited = br#"{"schema_version":1,"collection_complete":true,"resource_limits":{"blob_bytes":4},"sources":[],"blobs":[],"nodes":[],"edges":[],"limitations":[]}"#;
+    for wire in [unlimited.as_slice(), limited.as_slice()] {
+        let mut case = Case::from_json(wire)?;
+        case.enable_paged_relationships();
+        assert!(!case.requires_disk_graph());
+        assert_eq!(case.to_json()?, wire);
+    }
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn workspace_details_cross_the_legacy_boundary_only_with_admission() -> TestResult {
+    use l2_workbench::{
+        evidence::{CaseSnapshotLimits, DiskGraph, EvidenceError},
+        job::MemoryBudget,
+    };
+
+    let budget = MemoryBudget::new(128 << 20);
+    let mut case = Case::with_memory_budget(&budget)?;
+    let exact = Value::String("x".repeat(MAX_NODE_DETAILS_BYTES - 2));
+    for _ in 0..MAX_TOTAL_DETAILS_BYTES / MAX_NODE_DETAILS_BYTES {
+        node(&mut case, "sample", exact.clone())?;
+    }
+    let charge = budget.snapshot()?.used_bytes;
+    assert!(charge >= u64::try_from(MAX_TOTAL_DETAILS_BYTES)?);
+    assert!(node(&mut case, "legacy", json!({})).is_err());
+    assert_eq!(budget.snapshot()?.used_bytes, charge);
+
+    case.enable_paged_relationships();
+    bytes_node(&mut case, "continued", b"tail", json!({}))?;
+    assert_eq!(
+        case.resource_usage().details_bytes,
+        MAX_TOTAL_DETAILS_BYTES + 2
+    );
+    assert!(budget.snapshot()?.used_bytes > charge);
+    assert!(matches!(
+        node(
+            &mut case,
+            "invalid",
+            json!("x".repeat(MAX_NODE_DETAILS_BYTES))
+        ),
+        Err(EvidenceError::NodeDetailsTooLarge { .. })
+    ));
+    case.validate()?;
+    let prefix = case.checkpoint_prefix()?;
+    assert!(case.to_json().is_err());
+    assert!(serde_json::to_writer(std::io::sink(), &case).is_err());
+    let mut snapshot = Vec::new();
+    let mut pack = Vec::new();
+    assert!(
+        case.write_snapshot(
+            &mut snapshot,
+            &mut pack,
+            CaseSnapshotLimits::new(64 << 20, 64 << 20)
+        )
+        .is_err()
+    );
+    assert!(snapshot.is_empty() && pack.is_empty());
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("case.sqlite");
+    let mut graph = DiskGraph::create(&path)?;
+    graph.transaction(|batch| batch.append_case(&case))?;
+    drop(graph);
+    let graph = DiskGraph::open(&path)?;
+    assert!(graph.restore_case().is_err());
+    let denied = MemoryBudget::new(u64::try_from(MAX_TOTAL_DETAILS_BYTES)?);
+    assert!(
+        graph
+            .restore_case_with_paged_relationships(Some(&denied))
+            .is_err()
+    );
+    assert_eq!(denied.snapshot()?.used_bytes, 0);
+    let restored = graph.restore_workspace_case(Some(&budget), directory)?;
+    assert!(prefix.matches(&restored)?);
+    assert_eq!(restored, case);
+    Ok(())
+}
+
+#[test]
 fn blob_source_and_detail_quotas_reject_without_partial_mutation() -> TestResult {
     let mut case = Case::with_blob_limit(MAX_BLOB_TOTAL_BYTES)?;
     let blob = vec![0x5a; MAX_BLOB_TOTAL_BYTES];
@@ -96,8 +179,8 @@ fn node_and_edge_quotas_leave_case_unchanged() -> TestResult {
     for _ in 0..MAX_EDGES {
         edges_case.add_edge(item.clone())?;
     }
-    let edge_count = edges_case.edges().len();
+    let edge_count = edges_case.edge_count();
     assert!(edges_case.add_edge(item).is_err());
-    assert_eq!(edges_case.edges().len(), edge_count);
+    assert_eq!(edges_case.edge_count(), edge_count);
     Ok(())
 }

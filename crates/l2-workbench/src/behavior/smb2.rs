@@ -92,15 +92,13 @@ fn run_is_eligible(node: &Node) -> bool {
 
 fn mapping_receipts(case: &Case) -> Result<HashMap<u64, Vec<u64>>, Box<dyn Error>> {
     let mut receipts = HashMap::new();
-    for edge in case
-        .edges()
-        .iter()
-        .filter(|edge| edge.relation == "mapped_by")
-    {
-        receipts
-            .entry(edge.from)
-            .or_insert_with(Vec::new)
-            .push(edge.to);
+    for page in case.edge_pages(0, None) {
+        for edge in page?.iter().filter(|edge| edge.relation == "mapped_by") {
+            receipts
+                .entry(edge.from)
+                .or_insert_with(Vec::new)
+                .push(edge.to);
+        }
     }
     if receipts.values().any(|ids: &Vec<u64>| ids.len() > 1) {
         return Err("TCP run has more than one mapping receipt".into());

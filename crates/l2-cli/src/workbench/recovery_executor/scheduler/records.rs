@@ -357,7 +357,7 @@ impl Executor<'_> {
                     input_node_ids: node_ids.to_vec(),
                     resource: RecoveryResource::EvidenceEdges,
                     limit: maximum,
-                    used: self.case.edges().len(),
+                    used: self.case.relationship_usage(),
                     requested: report_nodes.len(),
                 });
                 Ok(())

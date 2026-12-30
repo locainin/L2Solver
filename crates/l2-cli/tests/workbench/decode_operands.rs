@@ -64,7 +64,7 @@ fn retained_node_operand_ranges_provenance() -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|node| node.kind == "decoding_receipt")
         .ok_or("derivation receipt node is missing")?;
-    assert!(referenced_case.edges().iter().any(|edge| {
+    assert!(referenced_case.edges()?.iter().any(|edge| {
         edge.from == provider && edge.to == receipt_node.id && edge.relation == "supplied_operand"
     }));
 
@@ -185,7 +185,7 @@ fn constraint_operand_provenance_provider_edges() -> Result<(), Box<dyn Error>> 
         .find(|node| node.kind == "decoding_receipt")
         .ok_or("derivation receipt node is missing")?;
     for provider in [key, nonce, aad] {
-        assert!(result_case.edges().iter().any(|edge| {
+        assert!(result_case.edges()?.iter().any(|edge| {
             edge.from == provider
                 && edge.to == receipt_node.id
                 && edge.relation == "supplied_operand"
@@ -332,7 +332,7 @@ fn selected_range_survives_slice() -> Result<(), Box<dyn Error>> {
         .collect();
     assert_eq!(receipt_nodes.len(), 2);
     for (provider, receipt_node) in [first, second].into_iter().zip(receipt_nodes) {
-        assert!(result.edges().iter().any(|edge| {
+        assert!(result.edges()?.iter().any(|edge| {
             edge.from == provider
                 && edge.to == receipt_node.id
                 && edge.relation == "supplied_operand"

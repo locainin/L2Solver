@@ -95,7 +95,7 @@ impl Executor<'_> {
         )? {
             return Ok(XorStage::Exhausted);
         }
-        let receipt_bytes = mapping_receipt_bytes(self.case, input_node);
+        let receipt_bytes = mapping_receipt_bytes(self.case, input_node)?;
         if receipt_bytes > MAX_PACKET_MAPPINGS * 1024 {
             self.omit_xor_input(input_node, "xor_mapping_receipt_limit", 1);
             return Ok(XorStage::Skipped);
@@ -143,18 +143,18 @@ impl Executor<'_> {
     }
 }
 
-fn mapping_receipt_bytes(case: &Case, input_node: u64) -> usize {
-    case.edges()
-        .iter()
-        .filter(|edge| edge.from == input_node && edge.relation == "mapped_by")
-        .filter_map(|edge| {
-            case.node(edge.to)
-                .and_then(|node| node.blob.as_deref())
-                .and_then(|id| case.blob(id))
-                .map(|blob| blob.bytes.len())
-        })
-        .max()
-        .unwrap_or(0)
+fn mapping_receipt_bytes(case: &Case, input_node: u64) -> Result<usize, RecoveryExecutionError> {
+    let mut maximum = 0;
+    for target in case.mapping_receipts(input_node)? {
+        if let Some(blob) = case
+            .node(target)
+            .and_then(|node| node.blob.as_deref())
+            .and_then(|id| case.blob(id))
+        {
+            maximum = maximum.max(blob.bytes.len());
+        }
+    }
+    Ok(maximum)
 }
 
 fn mapping_heap_bound(
@@ -166,8 +166,7 @@ fn mapping_heap_bound(
         .len()
         .checked_mul(256)
         .and_then(|bytes| {
-            case.edges()
-                .len()
+            case.edge_count()
                 .checked_mul(256)
                 .and_then(|edges| bytes.checked_add(edges))
         })

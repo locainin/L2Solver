@@ -42,14 +42,16 @@ fn http_elf_source_bound_header() -> Result<(), Box<dyn Error>> {
         Some(&Value::from("zero_based_from_byte_0_of_input_blob"))
     );
     assert_eq!(check.ranges, body.ranges);
-    assert!(has_edge(
-        &result.case,
-        body.id,
-        check.id,
-        "tested_by",
-        EvidenceStatus::Observed
-    ));
-    assert!(!has_relation_from(&result.case, check.id, "mapped_by"));
+    assert!(
+        result
+            .case
+            .has_edge(body.id, check.id, "tested_by", EvidenceStatus::Observed)?
+    );
+    assert!(
+        !result
+            .case
+            .any_edge(|edge| edge.from == check.id && edge.relation == "mapped_by")?
+    );
     Ok(())
 }
 
@@ -137,7 +139,11 @@ fn large_inspector_without_mapping_receipts() -> Result<(), Box<dyn Error>> {
         body.blob.as_deref()
     );
     assert_eq!(check.ranges, body.ranges);
-    assert!(!has_relation_from(&result.case, check.id, "mapped_by"));
+    assert!(
+        !result
+            .case
+            .any_edge(|edge| edge.from == check.id && edge.relation == "mapped_by")?
+    );
     Ok(())
 }
 
@@ -196,16 +202,14 @@ fn http_masked_network_source_range() -> Result<(), Box<dyn Error>> {
         .ok_or("signature range is missing")?;
     assert_eq!(range.length, 12);
     assert_eq!(range.packet, Some(2));
-    assert!(has_edge(
-        &result.case,
+    assert!(result.case.has_edge(
         body.id,
         signature.id,
         "contains_signature",
         EvidenceStatus::Observed
-    ));
-    let edge = result
-        .case
-        .edges()
+    )?);
+    let edges = result.case.edges()?;
+    let edge = edges
         .iter()
         .find(|edge| edge.from == body.id && edge.to == signature.id)
         .ok_or("signature relationship is missing")?;
@@ -289,13 +293,11 @@ fn ftp_data_reuses_blob_header() -> Result<(), Box<dyn Error>> {
         Some(&Value::from(sha256(&elf)))
     );
     assert_eq!(check.ranges, data.ranges);
-    assert!(has_edge(
-        &result.case,
-        data.id,
-        check.id,
-        "tested_by",
-        EvidenceStatus::Observed
-    ));
+    assert!(
+        result
+            .case
+            .has_edge(data.id, check.id, "tested_by", EvidenceStatus::Observed)?
+    );
     Ok(())
 }
 
@@ -382,7 +384,7 @@ fn node<'a>(case: &'a Case, kind: &str) -> Result<&'a Node, Box<dyn Error>> {
 
 fn check_for(case: &Case, input_node: u64) -> Result<&Node, Box<dyn Error>> {
     let check_id = case
-        .edges()
+        .edges()?
         .iter()
         .find(|edge| edge.from == input_node && edge.relation == "tested_by")
         .map(|edge| edge.to)
@@ -413,16 +415,4 @@ fn blob_bytes<'a>(case: &'a Case, node: &Node) -> Result<&'a [u8], Box<dyn Error
         .find(|blob| blob.id == id)
         .map(|blob| blob.bytes.as_slice())
         .ok_or_else(|| "missing byte blob".into())
-}
-
-fn has_edge(case: &Case, from: u64, to: u64, relation: &str, status: EvidenceStatus) -> bool {
-    case.edges().iter().any(|edge| {
-        edge.from == from && edge.to == to && edge.relation == relation && edge.status == status
-    })
-}
-
-fn has_relation_from(case: &Case, from: u64, relation: &str) -> bool {
-    case.edges()
-        .iter()
-        .any(|edge| edge.from == from && edge.relation == relation)
 }

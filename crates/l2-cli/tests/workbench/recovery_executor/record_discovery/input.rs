@@ -61,7 +61,7 @@ fn unrelated_edges_do_not_allocate_record_link_tables_but_still_count_as_scan_wo
     assert_eq!(indexed.receipt_parents_by_frame.capacity(), 0);
     assert_eq!(indexed.selection_report_parents_by_receipt.capacity(), 0);
     assert_eq!(indexed.framing_input_link_counts.capacity(), 0);
-    assert!(work > case.edges().len());
+    assert!(work > case.edge_count());
     Ok(())
 }
 

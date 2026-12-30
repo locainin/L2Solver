@@ -5,21 +5,22 @@ use super::{
     SelectionValidation, StructuralValidation, StructuralValidationStatus, complete_range,
     non_validated_structural_outcome, retain_validation_attempt,
 };
+use crate::workbench::artifact_export::ArtifactGraph;
 use l2_workbench::{
     artifact::{
         ArtifactBoundaryEvidence, ArtifactStructure, ArtifactValidationFormat,
         ArtifactValidationOutcome, DerReport, FileRange,
     },
-    evidence::{Case, EvidenceStatus, Node},
+    evidence::{EvidenceStatus, Node},
     job::MemoryError,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, error::Error, io};
 
 pub(in crate::workbench::artifact_export) fn add_validated_inputs<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     validation: &mut SelectionValidation<'_, 'a>,
     specs: &mut HashMap<u64, ExportSpec>,
-) -> Result<(), MemoryError> {
+) -> Result<(), Box<dyn Error>> {
     for structure in case
         .nodes()
         .iter()
@@ -37,7 +38,7 @@ pub(in crate::workbench::artifact_export) fn add_validated_inputs<'a>(
             structure.id,
             "parsed_as",
             EvidenceStatus::Observed,
-        ) {
+        )? {
             continue;
         }
         let Some(input) = case.node(input_id) else {
@@ -133,10 +134,10 @@ fn detail_range_matches(details: &serde_json::Value, field: &str, expected: File
 }
 
 pub(in crate::workbench::artifact_export) fn add_validated_png_structures<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     validation: &mut SelectionValidation<'_, 'a>,
     specs: &mut HashMap<u64, ExportSpec>,
-) -> Result<(), MemoryError> {
+) -> Result<(), Box<dyn Error>> {
     let trailers_by_structure = png_trailers(case);
     for structure in case
         .nodes()
@@ -155,7 +156,7 @@ pub(in crate::workbench::artifact_export) fn add_validated_png_structures<'a>(
             structure.id,
             "parsed_as",
             EvidenceStatus::Observed,
-        ) || specs.contains_key(&structure.id)
+        )? || specs.contains_key(&structure.id)
         {
             continue;
         }
@@ -209,13 +210,13 @@ pub(in crate::workbench::artifact_export) fn add_validated_png_structures<'a>(
             },
         );
         if let Some(trailers) = trailers_by_structure.get(&structure.id) {
-            add_validated_png_trailers(case, structure, input, input_bytes, trailers, specs);
+            add_validated_png_trailers(case, structure, input, input_bytes, trailers, specs)?;
         }
     }
     Ok(())
 }
 
-fn png_trailers(case: &Case) -> HashMap<u64, Vec<&Node>> {
+fn png_trailers(case: &dyn ArtifactGraph) -> HashMap<u64, Vec<&Node>> {
     let mut trailers_by_structure: HashMap<u64, Vec<&Node>> = HashMap::new();
     for trailer in case
         .nodes()
@@ -237,15 +238,15 @@ fn png_trailers(case: &Case) -> HashMap<u64, Vec<&Node>> {
 }
 
 fn add_validated_png_trailers(
-    case: &Case,
+    case: &dyn ArtifactGraph,
     structure: &Node,
     input: &Node,
     input_bytes: &[u8],
     trailers: &[&Node],
     specs: &mut HashMap<u64, ExportSpec>,
-) {
+) -> io::Result<()> {
     let Some(structure_bytes) = node_bytes(case, structure) else {
-        return;
+        return Ok(());
     };
     for trailer in trailers {
         if !case.has_edge(
@@ -253,7 +254,7 @@ fn add_validated_png_trailers(
             trailer.id,
             "followed_by",
             EvidenceStatus::Observed,
-        ) {
+        )? {
             continue;
         }
         let Some(trailer_bytes) = node_bytes(case, trailer) else {
@@ -282,6 +283,7 @@ fn add_validated_png_trailers(
             },
         );
     }
+    Ok(())
 }
 
 fn has_png_trailing_data_evidence(

@@ -161,6 +161,8 @@ pub enum RecoveryResource {
     EvidenceSourceRanges,
     /// Case-level limitation statements retained
     EvidenceLimitations,
+    /// Live bytes admitted across the job when an evidence transaction was refused
+    MemoryBytes,
     /// Distinct derivation parent links retained across all candidates
     ParentLinks,
     /// Input-position and origin-node context references retained across candidates

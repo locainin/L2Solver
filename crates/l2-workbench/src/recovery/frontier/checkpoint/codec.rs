@@ -4,7 +4,7 @@ use super::{
     format::{self, AssociationRef, CandidateRef, CheckpointRef, InputRef},
     secrets, validate, writer,
 };
-use crate::{evidence::Case, serialization::Sha256Writer};
+use crate::evidence::Case;
 use serde_json::value::RawValue;
 use std::io::Write;
 
@@ -153,8 +153,6 @@ impl RecoveryCoordinator {
 }
 
 fn case_digest(case: &Case) -> Result<String, RecoveryError> {
-    // Stream the graph into the digest instead of retaining another Case encoding
-    let mut writer = Sha256Writer::new();
-    serde_json::to_writer(&mut writer, case).map_err(|_| RecoveryError::InvalidCheckpoint)?;
-    Ok(writer.finalize_hex())
+    case.recovery_checkpoint_digest()
+        .map_err(|_| RecoveryError::RelationshipStorage)
 }

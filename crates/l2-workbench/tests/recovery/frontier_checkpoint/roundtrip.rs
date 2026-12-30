@@ -12,6 +12,53 @@ use l2_workbench::{
 };
 
 #[test]
+fn checkpoint_binds_paged_relationships_past_legacy_slots() -> TestResult {
+    use l2_workbench::evidence::{DiskGraph, Edge, EvidenceStatus, MAX_EDGES};
+
+    let (mut h, input, legacy) = single_queued()?;
+    h.case.enable_paged_relationships();
+    // The backing policy cannot change an already representable checkpoint
+    assert_eq!(capture(&h.coord, &h.case)?, legacy);
+    let saved: serde_json::Value = serde_json::from_slice(&legacy)?;
+    assert_eq!(
+        saved.get("case_sha256"),
+        Some(&serde_json::json!(l2_workbench::sha256(&h.case.to_json()?)))
+    );
+    let receipt = h.node(b"receipt")?;
+    let edge = Edge {
+        from: input,
+        to: receipt,
+        relation: "supports".into(),
+        status: EvidenceStatus::Observed,
+        reason: "retained occurrence".into(),
+    };
+    for _ in 0..MAX_EDGES {
+        h.case.add_edge(edge.clone())?;
+    }
+    let mut altered = h.case.try_clone()?;
+    h.case.add_edge(edge.clone())?;
+    altered.add_edge(Edge {
+        reason: "different final observation".into(),
+        ..edge
+    })?;
+    assert!(h.case.to_json().is_err());
+    let checkpoint = capture(&h.coord, &h.case)?;
+    let root = tempfile::tempdir()?;
+    let mut graph = DiskGraph::create(&root.path().join("checkpoint.sqlite"))?;
+    graph.transaction(|batch| batch.append_case(&h.case))?;
+    let replay = graph.restore_case_with_paged_relationships(None)?;
+    let coordinator = restore(&replay, &checkpoint)?;
+    assert_eq!(capture(&coordinator, &replay)?, checkpoint);
+    // Equal counts and an identical legacy-sized prefix cannot conceal a changed tail
+    assert_eq!(altered.edge_count(), replay.edge_count());
+    assert!(matches!(
+        restore(&altered, &checkpoint),
+        Err(Er::InvalidCheckpoint)
+    ));
+    Ok(())
+}
+
+#[test]
 fn checkpoint_stream_obeys_byte_limit_and_writes_no_secret_bytes() -> TestResult {
     let (h, input, expected) = single_queued()?;
     let mut exact = Vec::new();

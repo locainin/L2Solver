@@ -3,6 +3,10 @@ use core::fmt;
 /// A bounded evidence case, source, reference, or encoding failure
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EvidenceError {
+    /// A retained relationship could not be stored or verified
+    RelationshipStorage,
+    /// A disk-backed report could not be read, written or represented in a legacy Case
+    ReceiptStorage,
     /// A shared live-memory charge could not be admitted
     Memory(crate::job::MemoryError),
     /// The case does not use the current evidence schema
@@ -50,6 +54,12 @@ pub enum EvidenceError {
 impl fmt::Display for EvidenceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ReceiptStorage => {
+                formatter.write_str("could not store or read paged evidence report")
+            }
+            Self::RelationshipStorage => {
+                formatter.write_str("could not store or verify evidence relationships")
+            }
             Self::Memory(error) => write!(formatter, "evidence memory admission failed: {error}"),
             Self::UnsupportedSchema { found, expected } => write!(
                 formatter,

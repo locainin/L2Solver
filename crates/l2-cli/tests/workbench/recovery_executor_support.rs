@@ -186,7 +186,7 @@ pub(in crate::workbench::recovery_executor) fn fill_case_edges_to_quota(
     reason: &str,
 ) -> TestResult {
     let unrelated = case.add_node("unrelated_evidence", None, Vec::new(), json!({}))?;
-    while case.edges().len() < MAX_EDGES {
+    while case.edge_count() < MAX_EDGES {
         add_edge(
             case,
             unrelated,

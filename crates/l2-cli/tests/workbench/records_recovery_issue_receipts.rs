@@ -167,7 +167,7 @@ fn assert_candidate(case: &Case, candidate_id: u64, inputs: [u64; 2]) -> TestRes
         .ok_or("candidate bytes are missing")?;
     assert_eq!(candidate_blob.bytes, b"acd");
     for input in inputs {
-        assert!(case.edges().iter().any(|edge| {
+        assert!(case.edges()?.iter().any(|edge| {
             edge.from == input
                 && edge.to == candidate.id
                 && edge.relation == "candidate_from"
@@ -278,10 +278,10 @@ fn discovered_complete_objects_keep_their_exact_bytes_and_group_links() -> TestR
         .blob(object.blob.as_deref().ok_or("record object has no blob")?)
         .ok_or("record object bytes are missing")?;
     assert_eq!(object_bytes.bytes, b"abcde");
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == source && edge.to == object.id && edge.relation == "assembled_from"
     }));
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == receipt_node.id && edge.to == object.id && edge.relation == "produced"
     }));
     let parsed = receipt(&case, receipt_node.id)?;

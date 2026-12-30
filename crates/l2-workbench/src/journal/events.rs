@@ -38,7 +38,7 @@ impl Journal {
         let options = self.options;
         let tx = self.connection.transaction()?;
         let mut added = 0_u64;
-        let packets = packet_facts(case);
+        let packets = packet_facts(case)?;
         let by_record: BTreeMap<_, _> = packets
             .iter()
             .filter_map(|p| {

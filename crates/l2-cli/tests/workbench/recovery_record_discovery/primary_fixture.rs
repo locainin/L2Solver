@@ -71,6 +71,7 @@ pub(super) fn add_ambiguous_episode_parent(
         add_materialized_session(case, &source, "scope-ambiguous", 30, 0, &stream, framing)?;
     let direction = case
         .edges()
+        .expect("read fixture relationships")
         .iter()
         .find(|edge| edge.from == session.episode_node && edge.relation == "contains")
         .map(|edge| edge.to)
@@ -152,6 +153,7 @@ pub(super) fn assert_report_inputs(
         .iter()
         .map(|frame_id| {
             case.edges()
+                .expect("read fixture relationships")
                 .iter()
                 .find(|edge| {
                     edge.to == *frame_id
@@ -242,11 +244,16 @@ pub(super) fn assert_report_frame_references(
             .iter()
             .find(|node| node.id == *expected_frame && node.kind == "custom_protocol_frame")
             .ok_or("report frame reference does not resolve in its Case graph")?;
-        assert!(case.edges().iter().any(|edge| {
-            edge.from == report_node_id
-                && edge.to == frame.id
-                && edge.relation == "record_discovery_input"
-        }));
+        assert!(
+            case.edges()
+                .expect("read fixture relationships")
+                .iter()
+                .any(|edge| {
+                    edge.from == report_node_id
+                        && edge.to == frame.id
+                        && edge.relation == "record_discovery_input"
+                })
+        );
     }
     Ok(())
 }
@@ -258,6 +265,7 @@ pub(super) fn assert_report_is_evidence_only(
 ) {
     let selected_receipts = case
         .edges()
+        .expect("read fixture relationships")
         .iter()
         .filter(|edge| edge.from == report_node && edge.relation == "record_schema_selected_from")
         .map(|edge| edge.to)
@@ -268,10 +276,16 @@ pub(super) fn assert_report_is_evidence_only(
             .iter()
             .any(|node| node.id == *receipt_id && node.kind == "record_parse_receipt")
     }));
-    assert!(!case.edges().iter().any(|edge| {
-        edge.from == report_node
-            && matches!(edge.relation.as_str(), "derived_from" | "record_assembly")
-    }));
+    assert!(
+        !case
+            .edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == report_node
+                    && matches!(edge.relation.as_str(), "derived_from" | "record_assembly")
+            })
+    );
     assert!(
         outcome
             .candidates

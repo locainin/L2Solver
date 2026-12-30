@@ -84,13 +84,16 @@ impl<R: BufRead> RecordReader<R> {
         }
     }
 
+    pub(super) const fn remaining(&self) -> u64 {
+        self.limits.maximum_stream_bytes.saturating_sub(self.bytes)
+    }
+
     pub(super) fn next(&mut self) -> io::Result<Option<Record>> {
         self.buffer.clear();
         let record_maximum =
             u64::try_from(self.limits.maximum_record_bytes).map_err(io::Error::other)?;
         // Probe at most one byte past the tighter of the record and stream limits
-        let maximum =
-            record_maximum.min(self.limits.maximum_stream_bytes.saturating_sub(self.bytes));
+        let maximum = record_maximum.min(self.remaining());
         let length = (&mut self.input)
             .take(maximum.saturating_add(1))
             .read_until(b'\n', &mut self.buffer)?;

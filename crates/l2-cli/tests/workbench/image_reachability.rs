@@ -141,10 +141,10 @@ fn assert_image_graph(case: &Case, input: u64, receipt_node: u64) -> Result<(), 
         analysis.details.get("unreachable_pixel_count"),
         Some(&serde_json::json!(3))
     );
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == input && edge.to == receipt_node && edge.relation == "tested_by"
     }));
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == receipt_node && edge.to == analysis.id && edge.relation == "describes"
     }));
     let mask = case
@@ -158,7 +158,7 @@ fn assert_image_graph(case: &Case, input: u64, receipt_node: u64) -> Result<(), 
         .and_then(|blob| case.blobs().iter().find(|candidate| candidate.id == blob))
         .ok_or("missing image reachability mask bytes")?;
     assert_eq!(mask_bytes.bytes, b"P4\n5 2\n\x88\x40");
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == receipt_node && edge.to == mask.id && edge.relation == "produced_mask"
     }));
     assert!(

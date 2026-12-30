@@ -88,7 +88,7 @@ fn passive_retr_early_exact_argument() -> Result<(), Box<dyn Error>> {
         data.details.get("opened_before_transfer"),
         Some(&Value::from(true))
     );
-    assert!(result.case.edges().iter().any(|edge| {
+    assert!(result.case.edges()?.iter().any(|edge| {
         edge.from == run_id && edge.to == data.id && edge.relation == "derived_from"
     }));
     Ok(())

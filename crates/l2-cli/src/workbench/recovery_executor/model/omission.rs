@@ -572,6 +572,7 @@ const fn resource_label(resource: RecoveryResource) -> &'static str {
         RecoveryResource::EvidenceTotalDetailsBytes => "evidence details byte",
         RecoveryResource::EvidenceSourceRanges => "evidence source range",
         RecoveryResource::EvidenceLimitations => "evidence limitation",
+        RecoveryResource::MemoryBytes => "live memory byte",
         RecoveryResource::ParentLinks => "parent link",
         RecoveryResource::LineageWork => "lineage and queue-entry work unit",
         RecoveryResource::RecursionDepth => "recursion depth",

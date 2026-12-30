@@ -39,25 +39,25 @@ fn embedded_aliases_reach_child_through_one_canonical_origin_and_receipt()
         .iter()
         .find(|node| node.kind == "embedded_discovery_receipt")
         .ok_or("the embedded discovery receipt was not retained")?;
-    assert!(executor.case.edges().iter().any(|edge| {
+    assert!(executor.case.edges()?.iter().any(|edge| {
         edge.from == first_origin
             && edge.to == child.id
             && edge.relation == "contains_embedded_candidate"
             && edge.status == EvidenceStatus::Observed
     }));
     assert!(
-        !executor.case.edges().iter().any(|edge| {
+        !executor.case.edges()?.iter().any(|edge| {
             edge.from == alias_origin
                 && edge.to == child.id
                 && edge.relation == "contains_embedded_candidate"
         }),
         "same-byte aliases are linked through the receipt without duplicating child edges"
     );
-    assert!(executor.case.edges().iter().any(|edge| {
+    assert!(executor.case.edges()?.iter().any(|edge| {
         edge.from == child.id && edge.to == receipt.id && edge.relation == "derived_from"
     }));
     for origin in [first_origin, alias_origin] {
-        assert!(executor.case.edges().iter().any(|edge| {
+        assert!(executor.case.edges()?.iter().any(|edge| {
             edge.from == receipt.id
                 && edge.to == origin
                 && edge.relation == "derived_from"
@@ -67,7 +67,7 @@ fn embedded_aliases_reach_child_through_one_canonical_origin_and_receipt()
     assert_eq!(
         executor
             .case
-            .edges()
+            .edges()?
             .iter()
             .filter(|edge| {
                 edge.to == child.id && edge.relation == "contains_embedded_candidate"

@@ -7,7 +7,7 @@ use l2_workbench::evidence::{
 };
 use serde_json::{Value, json};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = super::V;
 
 fn add_edge(
     case: &mut Case,
@@ -91,6 +91,18 @@ fn edge_runs_preserve_canonical_bytes_order_status_and_reasons() -> TestResult {
         5
     );
     assert_eq!(decode_v(VERSION, &output)?, expected);
+    let legacy = replace(&output, "header", "/value/version", json!(6))?;
+    assert_eq!(decode_v(6, &legacy)?, expected);
+    let oversized = replace(
+        &legacy,
+        "header",
+        "/value/counts/edges",
+        json!(MAX_EDGES + 1),
+    )?;
+    let error = decode_v(6, &oversized)
+        .err()
+        .ok_or("v6 accepted an oversized header")?;
+    assert!(error.to_string().contains("invalid evidence header"));
     Ok(())
 }
 
@@ -182,5 +194,87 @@ fn edge_runs_obey_expanded_output_limit_and_version_five_compat() -> TestResult 
     let (_, encoded_legacy) = encode_case(&legacy, &scope(), 1)?;
     let v5 = replace(&encoded_legacy, "header", "/value/version", json!(5))?;
     assert_eq!(decode_v(5, &v5)?, expected);
+    Ok(())
+}
+
+#[test]
+fn oversized_duplicate_run_cannot_claim_grouped_capacity() -> TestResult {
+    let mut case = Case::new();
+    let id = node(&mut case, "observation", Value::Null)?;
+    for _ in 0..3 {
+        add_edge(&mut case, id, id, Observed, "duplicate")?;
+    }
+    let (_, encoded) = encode_case(&case, &scope(), 1)?;
+    let count = MAX_EDGES + 1;
+    let expanded = replace(&encoded, "header", "/value/counts/edges", json!(count))?;
+    let expanded = replace(&expanded, "edge_run", "/value/4", json!(count))?;
+    let limits = PublishedEvidenceLimits::new(64 << 20, 1 << 20);
+    let error = decode_bytes(VERSION, &expanded, limits)
+        .err()
+        .ok_or("oversized page was accepted")?;
+    assert!(error.to_string().contains("invalid evidence edge run"));
+    let expanded = replace(&expanded, "header", "/value/version", json!(7))?;
+    let error = decode_bytes(7, &expanded, limits)
+        .err()
+        .ok_or("oversized duplicate run was accepted")?;
+    assert!(error.to_string().contains("edge group limit"), "{error}");
+    let too_many = l2_workbench::evidence::MAX_LOGICAL_EDGES + 1;
+    let expanded = replace(&expanded, "header", "/value/counts/edges", json!(too_many))?;
+    let error = decode_v(7, &expanded)
+        .err()
+        .ok_or("oversized header was accepted")?;
+    assert!(error.to_string().contains("invalid evidence header"));
+    Ok(())
+}
+
+#[test]
+fn visitor_expands_runs_and_marks_only_verified_case_ends() -> TestResult {
+    use l2_workbench::evidence::{PublishedEvent, visit_published_evidence};
+    use std::io;
+
+    let case = fixture()?;
+    let (_, bytes) = encode_case(&case, &scope(), 1)?;
+    let forged = replace(
+        &bytes,
+        "header",
+        "/value/case_id",
+        json!(format!("case-{}", "0".repeat(64))),
+    )?;
+    let mut stream = bytes.clone();
+    stream.extend(replace(&forged, "header", "/value/ordinal", json!(2))?);
+    let mut completed = 0;
+    let mut edges = Vec::new();
+    let result =
+        visit_published_evidence(VERSION, stream.as_slice(), super::DEFAULT_LIMITS, |event| {
+            match event {
+                PublishedEvent::Edge(edge) => edges.push((edge.from, edge.to)),
+                PublishedEvent::End => {
+                    completed += 1;
+                    assert_eq!(edges.len(), 25);
+                    assert_eq!(
+                        edges.get(..4),
+                        Some([(1, 2), (1, 3), (1, 4), (1, 5)].as_slice())
+                    );
+                    edges.clear();
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+    assert!(result.is_err());
+    assert_eq!(completed, 1);
+    assert_eq!(
+        edges.len(),
+        25,
+        "the forged Case fails at identity validation"
+    );
+
+    let result = visit_published_evidence(VERSION, bytes.as_slice(), super::DEFAULT_LIMITS, |_| {
+        Err(io::Error::other("cancelled"))
+    });
+    assert_eq!(
+        result.err().ok_or("callback failure ignored")?.to_string(),
+        "cancelled"
+    );
     Ok(())
 }

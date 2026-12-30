@@ -25,13 +25,21 @@ pub(super) fn successful_frame_transform(
     };
     let decoded = case
         .edges()
+        .expect("read fixture relationships")
         .iter()
         .find(|edge| edge.from == *evidence_node_id && edge.relation == "produced")
         .map(|edge| edge.to)
         .ok_or("valid frame transform output is missing")?;
-    assert!(case.edges().iter().any(|edge| {
-        edge.from == decoded && edge.to == *evidence_node_id && edge.relation == "derived_from"
-    }));
+    assert!(
+        case.edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == decoded
+                    && edge.to == *evidence_node_id
+                    && edge.relation == "derived_from"
+            })
+    );
     Ok((*evidence_node_id, decoded))
 }
 
@@ -115,12 +123,20 @@ pub(super) fn assert_transform_has_no_sibling_frame_link(
     receipt_id: u64,
     frame_id: u64,
 ) {
-    assert!(!case.edges().iter().any(|edge| {
-        edge.from == receipt_id
-            && case.nodes().iter().any(|node| {
-                node.id == edge.to && node.kind == "custom_protocol_frame" && node.id != frame_id
+    assert!(
+        !case
+            .edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == receipt_id
+                    && case.nodes().iter().any(|node| {
+                        node.id == edge.to
+                            && node.kind == "custom_protocol_frame"
+                            && node.id != frame_id
+                    })
             })
-    }));
+    );
 }
 
 #[test]
@@ -199,6 +215,7 @@ fn malformed_frame_output(
         return Err("malformed record frame did not transform successfully".into());
     };
     case.edges()
+        .expect("read fixture relationships")
         .iter()
         .find(|edge| edge.from == *evidence_node_id && edge.relation == "produced")
         .map(|edge| edge.to)
@@ -317,16 +334,27 @@ fn assert_partial_record_candidate(
         .and_then(|input| input.origin_node_ids().first())
         .copied()
         .ok_or("valid sibling input node is missing")?;
-    assert!(case.edges().iter().any(|edge| {
-        edge.from == good_output
-            && edge.to == record_candidate.id
-            && edge.relation == "candidate_from"
-    }));
-    assert!(!case.edges().iter().any(|edge| {
-        edge.from == bad_output
-            && edge.to == record_candidate.id
-            && edge.relation == "candidate_from"
-    }));
+    assert!(
+        case.edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == good_output
+                    && edge.to == record_candidate.id
+                    && edge.relation == "candidate_from"
+            })
+    );
+    assert!(
+        !case
+            .edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == bad_output
+                    && edge.to == record_candidate.id
+                    && edge.relation == "candidate_from"
+            })
+    );
     let candidate_blob = record_candidate
         .blob
         .as_deref()
@@ -451,42 +479,63 @@ fn assert_receipt_input_edges(
     mapped_node: u64,
     rejected_node: u64,
 ) {
-    assert!(case.edges().iter().any(|edge| {
-        edge.from == mapped_node
-            && edge.to == receipt_node_id
-            && edge.relation == "parsed_by"
-            && edge.status == EvidenceStatus::Observed
-    }));
-    assert!(case.edges().iter().any(|edge| {
-        edge.from == rejected_node
-            && edge.to == receipt_node_id
-            && edge.relation == "record_parse_rejected"
-            && edge.status == EvidenceStatus::ConstraintFailed
-    }));
-    assert!(case.edges().iter().any(|edge| {
-        edge.from == mapped_node
-            && edge.relation == "candidate_from"
-            && case.nodes().iter().any(|node| {
-                node.id == edge.to
-                    && node.kind == "record_candidate"
-                    && node
-                        .details
-                        .get("receipt_node")
-                        .and_then(serde_json::Value::as_u64)
-                        == Some(receipt_node_id)
+    assert!(
+        case.edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == mapped_node
+                    && edge.to == receipt_node_id
+                    && edge.relation == "parsed_by"
+                    && edge.status == EvidenceStatus::Observed
             })
-    }));
-    assert!(!case.edges().iter().any(|edge| {
-        edge.from == rejected_node
-            && edge.relation == "candidate_from"
-            && case.nodes().iter().any(|node| {
-                node.id == edge.to
-                    && node.kind == "record_candidate"
-                    && node
-                        .details
-                        .get("receipt_node")
-                        .and_then(serde_json::Value::as_u64)
-                        == Some(receipt_node_id)
+    );
+    assert!(
+        case.edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == rejected_node
+                    && edge.to == receipt_node_id
+                    && edge.relation == "record_parse_rejected"
+                    && edge.status == EvidenceStatus::ConstraintFailed
             })
-    }));
+    );
+    assert!(
+        case.edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == mapped_node
+                    && edge.relation == "candidate_from"
+                    && case.nodes().iter().any(|node| {
+                        node.id == edge.to
+                            && node.kind == "record_candidate"
+                            && node
+                                .details
+                                .get("receipt_node")
+                                .and_then(serde_json::Value::as_u64)
+                                == Some(receipt_node_id)
+                    })
+            })
+    );
+    assert!(
+        !case
+            .edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|edge| {
+                edge.from == rejected_node
+                    && edge.relation == "candidate_from"
+                    && case.nodes().iter().any(|node| {
+                        node.id == edge.to
+                            && node.kind == "record_candidate"
+                            && node
+                                .details
+                                .get("receipt_node")
+                                .and_then(serde_json::Value::as_u64)
+                                == Some(receipt_node_id)
+                    })
+            })
+    );
 }

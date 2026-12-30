@@ -89,7 +89,7 @@ fn cancellation_keeps_deferred_record_assembly_unadmitted() -> TestResult {
     executor.job = Some(JobProgress::new(job));
     let candidates_before = executor.coordinator.candidate_count();
     let nodes_before = executor.case.nodes().len();
-    let edges_before = executor.case.edges().len();
+    let edges_before = executor.case.edge_count();
     let mut evidence_stop = None;
     let mut evidence_stop_reported = false;
 
@@ -106,6 +106,6 @@ fn cancellation_keeps_deferred_record_assembly_unadmitted() -> TestResult {
     assert_eq!(executor.pending_record_assemblies.len(), 1);
     assert_eq!(executor.coordinator.candidate_count(), candidates_before);
     assert_eq!(executor.case.nodes().len(), nodes_before);
-    assert_eq!(executor.case.edges().len(), edges_before);
+    assert_eq!(executor.case.edge_count(), edges_before);
     Ok(())
 }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::workbench::recovery_executor::test_support::node_blob_bytes;
 use l2_workbench::evidence::{ByteMapping, Edge, SourceRange};
 use serde_json::json;
 use std::error::Error;
@@ -211,7 +210,9 @@ fn assert_framing_report_context(case: &Case, source_id: &str, run_id: u64) -> T
         .iter()
         .find(|node| node.kind == "recovery_framing_discovery_report")
         .ok_or("standard recovery omitted the framing report")?;
-    let bytes = node_blob_bytes(case, node).ok_or("framing report blob is missing")?;
+    // Compare the exact retained JSON length, independently of its storage encoding
+    let raw: Box<serde_json::value::RawValue> = case.read_export_receipt(node.id)?;
+    let bytes = raw.get().as_bytes();
     // Every extra field in the persisted receipt consumes the shared evidence quota
     assert_eq!(
         node.details,
@@ -243,14 +244,14 @@ fn assert_materialized_context(case: &Case, episode_id: u64, run_id: u64) -> Tes
                 && node.details.get("input_node") == Some(&json!(run_id))
         })
         .ok_or("standard recovery did not materialize the TCP run")?;
-    let direction_id = direction_parent(case, run_id).ok_or("TCP run has no direction parent")?;
-    assert!(case.edges().iter().any(|edge| {
+    let direction_id = direction_parent(case, run_id)?.ok_or("TCP run has no direction parent")?;
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == run_id
             && edge.to == frame.id
             && edge.relation == "candidate_framed_as"
             && edge.status == EvidenceStatus::Hypothesis
     }));
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == episode_id
             && edge.to == direction_id
             && edge.relation == "contains"
@@ -267,8 +268,8 @@ fn assert_record_report_context(case: &Case, run_id: u64) -> TestResult<()> {
         .iter()
         .find(|node| node.id == frame_node_id && node.kind == "custom_protocol_frame")
         .ok_or("compact record report frame does not resolve")?;
-    let direction_edge = case
-        .edges()
+    let edges = case.edges()?;
+    let direction_edge = edges
         .iter()
         .find(|edge| {
             edge.to == run_id
@@ -280,8 +281,7 @@ fn assert_record_report_context(case: &Case, run_id: u64) -> TestResult<()> {
         })
         .ok_or("TCP run direction ancestry is missing")?;
     assert_eq!(direction_edge.status, EvidenceStatus::Observed);
-    let episode_edge = case
-        .edges()
+    let episode_edge = edges
         .iter()
         .find(|edge| {
             edge.to == direction_edge.from
@@ -303,14 +303,7 @@ fn record_report_frame_for_run(case: &Case, run_id: u64) -> TestResult<(serde_js
         .iter()
         .filter(|node| node.kind == "recovery_record_discovery_report")
     {
-        let report_blob_id = report_node
-            .blob
-            .as_deref()
-            .ok_or("record discovery report has no blob")?;
-        let report_blob = case
-            .blob(report_blob_id)
-            .ok_or("record discovery report blob is missing")?;
-        let report: serde_json::Value = serde_json::from_slice(&report_blob.bytes)?;
+        let report: serde_json::Value = case.read_export_receipt(report_node.id)?;
         let frame_node_id = report
             .get("input_frame_refs")
             .and_then(serde_json::Value::as_array)
@@ -331,9 +324,10 @@ fn record_report_frame_for_run(case: &Case, run_id: u64) -> TestResult<(serde_js
     Err(format!("standard recovery omitted a record report referencing TCP run {run_id}").into())
 }
 
-fn direction_parent(case: &Case, run_id: u64) -> Option<u64> {
-    case.edges()
+fn direction_parent(case: &Case, run_id: u64) -> TestResult<Option<u64>> {
+    Ok(case
+        .edges()?
         .iter()
         .find(|edge| edge.to == run_id && edge.relation == "contains")
-        .map(|edge| edge.from)
+        .map(|edge| edge.from))
 }

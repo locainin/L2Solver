@@ -9,23 +9,28 @@ use super::{
         non_validated_structural_outcome, retain_validation_attempt,
     },
 };
+use crate::workbench::artifact_export::ArtifactGraph;
 use l2_workbench::{
     artifact::{
         ArtifactBoundaryEvidence, ArtifactStructure, ArtifactValidationFormat,
         ArtifactValidationOutcome,
         zip::{ZipArtifactEntry, ZipArtifactEntryMetadata, ZipArtifactReport},
     },
-    evidence::{Case, EvidenceStatus, Node},
+    evidence::{EvidenceStatus, Node},
     job::MemoryError,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    error::Error,
+    io,
+};
 
 pub(super) fn add_validated_archives<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     validation: &mut SelectionValidation<'_, 'a>,
     specs: &mut HashMap<u64, ExportSpec>,
-) -> Result<(), MemoryError> {
-    let structures_by_archive = archive_structures(case);
+) -> Result<(), Box<dyn Error>> {
+    let structures_by_archive = archive_structures(case)?;
     let members_by_archive = archive_members(case);
     for (archive_id, structures) in structures_by_archive {
         let Some(archive) = case.node(archive_id) else {
@@ -85,12 +90,12 @@ pub(super) fn add_validated_archives<'a>(
             &members_by_archive,
             report,
             specs,
-        );
+        )?;
     }
     Ok(())
 }
 
-fn archive_structures(case: &Case) -> BTreeMap<u64, Vec<&Node>> {
+fn archive_structures(case: &dyn ArtifactGraph) -> io::Result<BTreeMap<u64, Vec<&Node>>> {
     // BTreeMap keeps archive validation order deterministic under tight MemoryBudget limits
     let mut structures_by_archive: BTreeMap<u64, Vec<&Node>> = BTreeMap::new();
     for structure in case
@@ -110,7 +115,7 @@ fn archive_structures(case: &Case) -> BTreeMap<u64, Vec<&Node>> {
             structure.id,
             "parsed_as",
             EvidenceStatus::Observed,
-        ) {
+        )? {
             continue;
         }
         let Some(archive) = case.node(archive_id) else {
@@ -124,10 +129,10 @@ fn archive_structures(case: &Case) -> BTreeMap<u64, Vec<&Node>> {
             .or_default()
             .push(structure);
     }
-    structures_by_archive
+    Ok(structures_by_archive)
 }
 
-fn archive_members(case: &Case) -> HashMap<u64, Vec<&Node>> {
+fn archive_members(case: &dyn ArtifactGraph) -> HashMap<u64, Vec<&Node>> {
     let mut members_by_archive: HashMap<u64, Vec<&Node>> = HashMap::new();
     for member in case
         .nodes()
@@ -150,16 +155,16 @@ fn archive_members(case: &Case) -> HashMap<u64, Vec<&Node>> {
 }
 
 pub(super) fn add_validated_archive_members(
-    case: &Case,
+    case: &dyn ArtifactGraph,
     archive_id: u64,
     structures: &[&Node],
     members_by_archive: &HashMap<u64, Vec<&Node>>,
     report: &ZipArtifactReport,
     specs: &mut HashMap<u64, ExportSpec>,
-) {
+) -> io::Result<()> {
     let structure_ids: HashSet<u64> = structures.iter().map(|node| node.id).collect();
     let Some(members) = members_by_archive.get(&archive_id) else {
-        return;
+        return Ok(());
     };
     let entries_by_index: HashMap<usize, &ZipArtifactEntry> = report
         .entries
@@ -172,7 +177,7 @@ pub(super) fn add_validated_archive_members(
             member.id,
             "contains_member",
             EvidenceStatus::Observed,
-        ) {
+        )? {
             continue;
         }
         let Some(structure_id) = member
@@ -217,6 +222,7 @@ pub(super) fn add_validated_archive_members(
             },
         );
     }
+    Ok(())
 }
 
 fn has_archive_structure_evidence(
@@ -366,7 +372,7 @@ fn validated_zip_report<'cache, 'case>(
 #[cfg(test)]
 mod regression_tests {
     use super::*;
-    use l2_workbench::evidence::Edge;
+    use l2_workbench::evidence::{Case, Edge};
     use serde_json::json;
 
     #[test]
@@ -396,7 +402,7 @@ mod regression_tests {
             })?;
             expected_ids.push(archive_id);
         }
-        let ordered: Vec<u64> = archive_structures(&case).into_keys().collect();
+        let ordered: Vec<u64> = archive_structures(&case)?.into_keys().collect();
         assert_eq!(ordered, expected_ids);
         Ok(())
     }

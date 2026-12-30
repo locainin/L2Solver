@@ -86,7 +86,7 @@ impl Executor<'_> {
             && artifact.range.offset == 0
             && artifact.range.length == artifact.input_length
         {
-            relational_record_artifact(self.case, input_node, artifact.format)
+            relational_record_artifact(self.case, input_node, artifact.format)?
         } else {
             None
         };

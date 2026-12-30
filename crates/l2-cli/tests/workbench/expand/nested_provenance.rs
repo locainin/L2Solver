@@ -56,8 +56,8 @@ fn assert_nested_outputs(
         .filter(|n| n.kind == "archive_member" && n.details.get("archive_node") != Some(&root_json))
         .filter_map(|n| Some((n.details.get("archive_node")?.as_u64()?, n)))
         .collect();
-    let edges: HashMap<_, _> = expanded
-        .edges()
+    let relationships = expanded.edges()?;
+    let edges: HashMap<_, _> = relationships
         .iter()
         .map(|e| ((e.from, e.to, e.relation.as_str()), e.status))
         .collect();
@@ -110,7 +110,7 @@ fn duplicate_paths_keep_provenance() -> TestResult {
     assert_ne!(left.id, right.id);
     for (node, bytes) in [(left, &left_zip), (right, &right_zip)] {
         assert_eq!(blob_bytes(&expanded, node)?, bytes.as_slice());
-        assert_contains_member_edge(&expanded, root, node.id);
+        assert_contains_member_edge(&expanded, root, node.id)?;
     }
     let leaf_ids = assert_nested_duplicate_paths(&expanded, [left.id, right.id], payload)?;
     assert_exported_duplicate_payload(
@@ -154,7 +154,7 @@ fn assert_nested_duplicate_paths(
             .ok_or("nested leaf archive parent is missing")?;
         assert!(parents.contains(&parent));
         assert_eq!(blob_bytes(case, leaf)?, payload);
-        assert_contains_member_edge(case, parent, leaf.id);
+        assert_contains_member_edge(case, parent, leaf.id)?;
         paths.push(
             leaf.details
                 .get("utf8_name")

@@ -11,7 +11,7 @@ fn discovered_record_receipts_keep_candidates_available_for_validation() -> Test
     let outcome = execute(&mut fixture.case, &recovery_plan(), &policy)?;
     let case = &fixture.case;
     let receipts = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| edge.relation == "record_schema_selected_from")
         .map(|edge| edge.to)
@@ -45,8 +45,9 @@ fn discovered_record_receipts_keep_candidates_available_for_validation() -> Test
                 .and_then(serde_json::Value::as_u64)
                 == Some(receipt_with_groups.id)
     }));
+    assert_compact_inputs(case, receipt_with_groups)?;
     let candidate = case
-        .edges()
+        .edges()?
         .iter()
         .find_map(|edge| {
             (edge.from == receipt_with_groups.id && edge.relation == "retained_candidate")
@@ -96,6 +97,7 @@ fn caller_supplied_schema_keeps_issue_nodes_when_discovery_selects_it_too() -> T
             _ => None,
         }
     });
+    let edges = fixture.case.edges()?;
     let receipt = receipt_ids
         .filter_map(|id| fixture.case.node(id))
         .find(|node| {
@@ -103,7 +105,7 @@ fn caller_supplied_schema_keeps_issue_nodes_when_discovery_selects_it_too() -> T
                 .get("incomplete_group_count")
                 .and_then(serde_json::Value::as_u64)
                 .is_some_and(|count| count > 0)
-                && fixture.case.edges().iter().any(|edge| {
+                && edges.iter().any(|edge| {
                     edge.to == node.id && edge.relation == "record_schema_selected_from"
                 })
         })
@@ -117,5 +119,51 @@ fn caller_supplied_schema_keeps_issue_nodes_when_discovery_selects_it_too() -> T
                 .and_then(serde_json::Value::as_u64)
                 == Some(receipt.id)
     }));
+    Ok(())
+}
+
+fn assert_compact_inputs(
+    case: &l2_workbench::evidence::Case,
+    receipt_with_groups: &l2_workbench::evidence::Node,
+) -> TestResult<()> {
+    let blob = case
+        .blob(
+            receipt_with_groups
+                .blob
+                .as_deref()
+                .ok_or("missing receipt blob")?,
+        )
+        .ok_or("missing receipt data")?;
+    let receipt: serde_json::Value = serde_json::from_slice(&blob.bytes)?;
+    let inputs = receipt
+        .get("inputs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing inputs")?;
+    assert_ne!(inputs.len(), 0);
+    for input in inputs {
+        let origin = input
+            .get("input_node")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("missing origin")?;
+        assert!(case.has_edge(
+            receipt_with_groups.id,
+            origin,
+            "derived_from",
+            l2_workbench::evidence::EvidenceStatus::Observed
+        )?);
+        assert!(case.has_edge(
+            receipt_with_groups.id,
+            origin,
+            "record_assembly",
+            l2_workbench::evidence::EvidenceStatus::Observed
+        )?);
+        assert!(input.get("parse").is_some() || input.get("parse_error").is_some());
+    }
+    assert!(
+        !case
+            .edges()?
+            .iter()
+            .any(|edge| { edge.to == receipt_with_groups.id && edge.relation == "parsed_by" })
+    );
     Ok(())
 }

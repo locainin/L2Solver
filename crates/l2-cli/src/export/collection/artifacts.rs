@@ -200,7 +200,7 @@ impl<'a> CaseArtifactIndex<'a> {
                 .get("representation")
                 .and_then(serde_json::Value::as_str)
                 != Some("json_blob")
-                || !case.has_edge(output_node, node.id, "mapped_by", EvidenceStatus::Observed)
+                || !case.has_edge(output_node, node.id, "mapped_by", EvidenceStatus::Observed)?
             {
                 continue;
             }

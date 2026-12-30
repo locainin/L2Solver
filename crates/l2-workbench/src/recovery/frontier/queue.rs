@@ -473,6 +473,8 @@ pub(super) fn result_allowed_at(
             matches!(
                 stage,
                 RecoveryStage::Transform
+                    // Native framing can derive exact members from a validated archive
+                    | RecoveryStage::FramingDiscovery
                     | RecoveryStage::MaterializeFraming
                     | RecoveryStage::AssembleRecords
                     | RecoveryStage::EmbeddedDiscovery

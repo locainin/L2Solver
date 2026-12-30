@@ -8,14 +8,15 @@ use super::{
         boundary_matches_format, complete_range, non_validated_structural_outcome,
     },
 };
+use crate::workbench::artifact_export::ArtifactGraph;
 use l2_workbench::{
     artifact::{
         ArtifactValidationFormat, ArtifactValidationOutcome, signature_evidence_matches_start,
     },
-    evidence::{Case, EvidenceStatus, Node},
+    evidence::{EvidenceStatus, Node},
     job::MemoryError,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, error::Error};
 
 pub(super) struct SignatureExtension {
     pub(super) extension: Option<String>,
@@ -24,9 +25,9 @@ pub(super) struct SignatureExtension {
 }
 
 pub(super) fn record_signature_extensions<'a>(
-    case: &'a Case,
+    case: &'a dyn ArtifactGraph,
     validation: &mut SelectionValidation<'_, 'a>,
-) -> Result<HashMap<u64, SignatureExtension>, MemoryError> {
+) -> Result<HashMap<u64, SignatureExtension>, Box<dyn Error>> {
     let mut extensions_by_node: HashMap<u64, SignatureExtension> = HashMap::new();
     for evidence in case.nodes().iter().filter(|candidate| {
         candidate.kind == "file_signature_match"
@@ -56,7 +57,7 @@ pub(super) fn record_signature_extensions<'a>(
             evidence.id,
             "contains_signature",
             EvidenceStatus::Observed,
-        ) {
+        )? {
             continue;
         }
         let Some(blob_id) = input.blob.as_deref() else {

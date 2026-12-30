@@ -15,7 +15,7 @@ use l2_workbench::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -52,7 +52,7 @@ fn build_plan(
     let mut samples = Vec::with_capacity(node_ids.len());
     let mut required_sources = BTreeSet::new();
     let mut expected_bytes = Vec::with_capacity(node_ids.len());
-    let context_index = CaseContextIndex::build(case);
+    let context_index = CaseContextIndex::build(case)?;
     let mut total_input = 0_usize;
     let mut total_ranges = 0_usize;
     for node_id in node_ids {
@@ -237,14 +237,11 @@ fn sample_context(
     context_index: &CaseContextIndex,
     mapped: &MappedNode<'_>,
 ) -> (String, Option<u64>, Ambiguity) {
-    let memberships = context_index
-        .episode_memberships
-        .get(&mapped.node.id)
-        .map_or(&[][..], Vec::as_slice);
-    let event_id = match memberships {
-        [episode] => format!("tcp_episode:{episode}"),
-        [] => format!("sample:{}", mapped.node.id),
-        _ => format!("ambiguous_episode_membership:{}", mapped.node.id),
+    let membership = context_index.episode_memberships.get(&mapped.node.id);
+    let event_id = match membership {
+        Some(Membership::One(episode)) => format!("tcp_episode:{episode}"),
+        None => format!("sample:{}", mapped.node.id),
+        Some(Membership::Multiple) => format!("ambiguous_episode_membership:{}", mapped.node.id),
     };
     let sequence = ["record", "available_at_record", "sequence", "offset"]
         .iter()
@@ -255,7 +252,7 @@ fn sample_context(
                 .get(*key)
                 .and_then(serde_json::Value::as_u64)
         });
-    let ambiguous = memberships.len() > 1
+    let ambiguous = matches!(membership, Some(Membership::Multiple))
         || match mapped.node.kind.as_str() {
             "packet" => {
                 mapped
@@ -317,13 +314,30 @@ fn sample_context(
     )
 }
 
+// Carrier context only distinguishes a single distinct episode from ambiguity
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Membership {
+    One(u64),
+    Multiple,
+}
+
+fn record_episode(map: &mut HashMap<u64, Membership>, node: u64, episode: Membership) {
+    map.entry(node)
+        .and_modify(|current| {
+            if *current != episode {
+                *current = Membership::Multiple;
+            }
+        })
+        .or_insert(episode);
+}
+
 struct CaseContextIndex {
-    episode_memberships: HashMap<u64, Vec<u64>>,
+    episode_memberships: HashMap<u64, Membership>,
     direction_ambiguity: HashMap<u64, bool>,
 }
 
 impl CaseContextIndex {
-    fn build(case: &Case) -> Self {
+    fn build(case: &Case) -> io::Result<Self> {
         let episodes: HashSet<_> = case
             .nodes()
             .iter()
@@ -344,53 +358,51 @@ impl CaseContextIndex {
                 )
             })
             .collect();
-        let mut episode_memberships: HashMap<u64, BTreeSet<u64>> = HashMap::new();
-        let mut direction_episodes: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+        let mut episode_memberships = HashMap::new();
+        let mut direction_episodes = HashMap::new();
         let mut direction_ambiguity = HashMap::new();
-        for edge in case.edges() {
-            match edge.relation.as_str() {
-                "supports" if episodes.contains(&edge.to) => {
-                    episode_memberships
-                        .entry(edge.from)
-                        .or_default()
-                        .insert(edge.to);
+        for page in case.edge_pages(0, None) {
+            for edge in page?.iter() {
+                match edge.relation.as_str() {
+                    "supports" if episodes.contains(&edge.to) => {
+                        record_episode(
+                            &mut episode_memberships,
+                            edge.from,
+                            Membership::One(edge.to),
+                        );
+                    }
+                    "contains"
+                        if episodes.contains(&edge.from) && directions.contains_key(&edge.to) =>
+                    {
+                        record_episode(
+                            &mut direction_episodes,
+                            edge.to,
+                            Membership::One(edge.from),
+                        );
+                    }
+                    _ => {}
                 }
-                "contains"
-                    if episodes.contains(&edge.from) && directions.contains_key(&edge.to) =>
-                {
-                    direction_episodes
-                        .entry(edge.to)
-                        .or_default()
-                        .insert(edge.from);
-                }
-                _ => {}
             }
         }
-        for edge in case
-            .edges()
-            .iter()
-            .filter(|edge| edge.relation == "contains" && directions.contains_key(&edge.from))
-        {
-            if let Some(episode_ids) = direction_episodes.get(&edge.from) {
-                episode_memberships
-                    .entry(edge.to)
-                    .or_default()
-                    .extend(episode_ids);
-            }
-            if let Some(ambiguous) = directions.get(&edge.from) {
+        // Directions can precede their episode links in insertion order
+        for page in case.edge_pages(0, None) {
+            for edge in page?.iter().filter(|edge| edge.relation == "contains") {
+                let Some(ambiguous) = directions.get(&edge.from) else {
+                    continue;
+                };
+                if let Some(&episode) = direction_episodes.get(&edge.from) {
+                    record_episode(&mut episode_memberships, edge.to, episode);
+                }
                 direction_ambiguity
                     .entry(edge.to)
                     .and_modify(|current| *current |= *ambiguous)
                     .or_insert(*ambiguous);
             }
         }
-        Self {
-            episode_memberships: episode_memberships
-                .into_iter()
-                .map(|(node_id, ids)| (node_id, ids.into_iter().collect()))
-                .collect(),
+        Ok(Self {
+            episode_memberships,
             direction_ambiguity,
-        }
+        })
     }
 }
 

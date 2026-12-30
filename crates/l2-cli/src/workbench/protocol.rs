@@ -8,9 +8,9 @@ use l2_workbench::{
 };
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     error::Error,
-    io::Write,
+    io::{self, Write},
     path::Path,
 };
 
@@ -29,14 +29,8 @@ pub(super) fn run(
     let limits = analysis.limits();
     check_sample_count(samples.len(), limits.max_samples)?;
     let case = load(path)?;
-    let lineage = ContextLineage::new(&case);
-    let collected = collect_samples(
-        &case,
-        &lineage,
-        samples,
-        limits,
-        analysis.infer_run_boundaries,
-    )?;
+    let lineage = ContextLineage::new(&case)?;
+    let collected = collect_samples(&lineage, samples, limits, analysis.infer_run_boundaries)?;
     let boundary_extractions = infer_run_boundaries(&collected.runs, limits)?;
     let framing = infer_framing(&collected.messages, &collected.runs, limits)?;
     let correlation =
@@ -74,7 +68,6 @@ struct CollectedSamples<'a> {
 }
 
 fn collect_samples<'a>(
-    case: &'a Case,
     lineage: &ContextLineage<'a>,
     samples: &[String],
     limits: protocol::ProtocolLimits,
@@ -87,13 +80,12 @@ fn collect_samples<'a>(
         selected_bytes: 0,
     };
     for sample in samples {
-        collect_sample(case, lineage, sample, limits, infer_runs, &mut collected)?;
+        collect_sample(lineage, sample, limits, infer_runs, &mut collected)?;
     }
     Ok(collected)
 }
 
 fn collect_sample<'a>(
-    case: &'a Case,
     lineage: &ContextLineage<'a>,
     sample: &str,
     limits: protocol::ProtocolLimits,
@@ -105,7 +97,7 @@ fn collect_sample<'a>(
         .ok_or("sample must use NODE:ROLE syntax")?;
     let id = id.parse::<u64>()?;
     let role = parse_role(role)?;
-    let (node, bytes) = selected::bytes(case, id)?;
+    let (node, bytes) = selected::bytes(lineage.case, id)?;
     account_selected_bytes(collected, bytes.len(), limits.max_total_bytes)?;
     let context = message_context(lineage, node)?;
     let context_provenance = context.clone();
@@ -232,19 +224,10 @@ fn message_context(
     lineage: &ContextLineage<'_>,
     node: &Node,
 ) -> Result<Option<MessageContext>, Box<dyn Error>> {
-    let Some(direction_node) = lineage.tcp_direction_ancestor(node.id) else {
+    let Some(direction_node) = lineage.tcp_direction_ancestor(node.id)? else {
         return Ok(None);
     };
-    let sessions = lineage
-        .parents
-        .get(&direction_node.id)
-        .into_iter()
-        .flatten()
-        .filter(|parent| parent.contains)
-        .filter_map(|parent| lineage.case.node(parent.node))
-        .filter(|candidate| candidate.kind == "tcp_episode")
-        .collect::<Vec<_>>();
-    let [session_node] = sessions.as_slice() else {
+    let Some(session_node) = lineage.sessions.get(&direction_node.id).copied().flatten() else {
         return Ok(None);
     };
     let sources = node
@@ -295,58 +278,96 @@ fn message_context(
 
 struct ContextLineage<'a> {
     case: &'a Case,
-    parents: HashMap<u64, Vec<ParentLink>>,
-}
-
-struct ParentLink {
-    node: u64,
-    contains: bool,
+    // Most wrappers have a unique parent. Only branched paths need another scan
+    parents: HashMap<u64, Option<u64>>,
+    sessions: HashMap<u64, Option<&'a Node>>,
 }
 
 impl<'a> ContextLineage<'a> {
-    fn new(case: &'a Case) -> Self {
-        let mut parents = HashMap::<u64, Vec<ParentLink>>::new();
-        for edge in case
-            .edges()
-            .iter()
-            .filter(|edge| matches!(edge.relation.as_str(), "contains" | "parsed_as"))
-        {
-            parents.entry(edge.to).or_default().push(ParentLink {
-                node: edge.from,
-                contains: edge.relation == "contains",
-            });
-        }
-        Self { case, parents }
-    }
-
-    fn tcp_direction_ancestor(&self, start: u64) -> Option<&'a Node> {
-        // Resolve every owner at the nearest graph depth before choosing one
-        let mut frontier = BTreeSet::from([start]);
-        let mut visited = BTreeSet::from([start]);
-        while !frontier.is_empty() {
-            let mut next_frontier = BTreeSet::new();
-            let mut directions = BTreeMap::new();
-            for child in frontier {
-                for parent_link in self.parents.get(&child).into_iter().flatten() {
-                    if !visited.insert(parent_link.node) {
-                        continue;
-                    }
-                    let Some(parent) = self.case.node(parent_link.node) else {
-                        continue;
-                    };
-                    if parent.kind == "tcp_direction" {
-                        directions.insert(parent.id, parent);
-                    } else {
-                        next_frontier.insert(parent.id);
-                    }
+    fn new(case: &'a Case) -> io::Result<Self> {
+        let mut parents = HashMap::new();
+        let mut sessions = HashMap::new();
+        for page in case.edge_pages(0, None) {
+            for edge in page?
+                .iter()
+                .filter(|edge| matches!(edge.relation.as_str(), "contains" | "parsed_as"))
+            {
+                let parent = parents.entry(edge.to).or_insert(Some(edge.from));
+                if *parent != Some(edge.from) {
+                    *parent = None;
+                }
+                // Duplicate session links are ambiguous even when their endpoints coincide
+                if edge.relation == "contains"
+                    && let Some(session) = case
+                        .node(edge.from)
+                        .filter(|node| node.kind == "tcp_episode")
+                {
+                    sessions
+                        .entry(edge.to)
+                        .and_modify(|saved| *saved = None)
+                        .or_insert(Some(session));
                 }
             }
-            match directions.len() {
-                0 => frontier = next_frontier,
-                1 => return directions.into_values().next(),
-                _ => return None,
+        }
+        Ok(Self {
+            case,
+            parents,
+            sessions,
+        })
+    }
+
+    fn parent_ids(&self, frontier: &HashSet<u64>) -> io::Result<HashSet<u64>> {
+        let mut parents = HashSet::new();
+        for child in frontier {
+            match self.parents.get(child) {
+                None => {}
+                Some(Some(id)) => {
+                    parents.insert(*id);
+                }
+                Some(None) => {
+                    // Collect only this depth's distinct IDs, including the single-parent branches
+                    for page in self.case.edge_pages(0, None) {
+                        for edge in page?.iter().filter(|edge| {
+                            frontier.contains(&edge.to)
+                                && matches!(edge.relation.as_str(), "contains" | "parsed_as")
+                        }) {
+                            parents.insert(edge.from);
+                        }
+                    }
+                    break;
+                }
             }
         }
-        None
+        Ok(parents)
+    }
+
+    fn tcp_direction_ancestor(&self, start: u64) -> io::Result<Option<&'a Node>> {
+        let mut frontier = HashSet::from([start]);
+        let mut visited = HashSet::from([start]);
+        while !frontier.is_empty() {
+            let parents = self.parent_ids(&frontier)?;
+            frontier.clear();
+            let mut direction = None;
+            for id in parents {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let Some(parent) = self.case.node(id) else {
+                    continue;
+                };
+                if parent.kind == "tcp_direction" {
+                    // Resolve every distinct owner at the nearest depth before choosing one
+                    if direction.replace(parent).is_some() {
+                        return Ok(None);
+                    }
+                } else {
+                    frontier.insert(parent.id);
+                }
+            }
+            if direction.is_some() {
+                return Ok(direction);
+            }
+        }
+        Ok(None)
     }
 }

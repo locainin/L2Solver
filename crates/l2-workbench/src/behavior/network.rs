@@ -65,7 +65,7 @@ pub(super) fn analyze(
     config: &BehaviorConfig,
     report: &mut FindingVisitor<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    let facts = packet_facts(case);
+    let facts = packet_facts(case)?;
     if facts.iter().any(|packet| packet.source_id.is_none()) {
         report.add_limitation("Some packet nodes lack source identity ranges and are excluded from cross-packet behavior grouping");
     }

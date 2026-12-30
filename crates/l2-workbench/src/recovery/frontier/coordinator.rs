@@ -225,6 +225,12 @@ impl RecoveryCoordinator {
             .map_or(Err(RecoveryError::DifferentCase), |_| Ok(()))
     }
 
+    /// Borrow the accepted tasks in stable identity order without cloning their inputs
+    #[must_use]
+    pub const fn candidates(&self) -> &[RecoveryCandidate] {
+        self.candidates.as_slice()
+    }
+
     /// Return a candidate by its stable coordinator-local handle
     #[must_use]
     pub fn candidate(&self, id: RecoveryCandidateId) -> Option<&RecoveryCandidate> {

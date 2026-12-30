@@ -72,20 +72,26 @@ fn selected_record_candidate<'a>(
     Ok(candidate)
 }
 
-fn assert_report_links(case: &Case, report_node_ids: &[u64], receipt_node_id: u64) {
+fn assert_report_links(
+    case: &Case,
+    report_node_ids: &[u64],
+    receipt_node_id: u64,
+) -> TestResult<()> {
+    let edges = case.edges()?;
     for report_node_id in report_node_ids {
-        assert!(case.edges().iter().any(|edge| {
+        assert!(edges.iter().any(|edge| {
             edge.from == *report_node_id
                 && edge.to == receipt_node_id
                 && edge.relation == "record_schema_selected_from"
                 && edge.status == EvidenceStatus::Unresolved
         }));
-        assert!(!case.edges().iter().any(|edge| {
+        assert!(!edges.iter().any(|edge| {
             edge.from == *report_node_id
                 && edge.to == receipt_node_id
                 && matches!(edge.relation.as_str(), "record_assembly" | "derived_from")
         }));
     }
+    Ok(())
 }
 
 #[test]
@@ -120,7 +126,7 @@ fn multiple_and_late_reports_link_to_one_shared_assembly_receipt() -> TestResult
         .copied()
         .collect::<Vec<_>>();
     assert_eq!(input_origins, [input_node_id]);
-    assert_report_links(&case, &reports, *receipt_node_id);
+    assert_report_links(&case, &reports, *receipt_node_id)?;
     Ok(())
 }
 
@@ -170,7 +176,7 @@ fn run_without_reports(
 
 fn fill_edges_to(case: &mut Case, target: usize) -> TestResult<()> {
     let node = case.add_node("edge_quota_fixture", None, Vec::new(), json!({}))?;
-    while case.edges().len() < target {
+    while case.edge_slots() < target {
         case.add_edge(Edge {
             from: node,
             to: node,
@@ -209,7 +215,7 @@ fn assert_edge_quota_failure(
             used,
             requested: 1,
             ..
-        } if input_node_ids == &[input_node_id] && *used == before.edges().len()
+        } if input_node_ids == &[input_node_id] && *used == before.edge_slots()
     )));
     assert!(
         !case
@@ -227,11 +233,10 @@ fn edge_quota_rolls_back_assembly_and_all_report_association_links() -> TestResu
         test_support::add_report(&mut baseline, "first report")?,
         test_support::add_report(&mut baseline, "second report")?,
     ];
-    let before_edges = baseline.edges().len();
+    let before_edges = baseline.edge_slots();
     run_record_with_reports(&mut baseline, baseline_input, &baseline_reports, None, None)?;
     let assembly_edge_work = baseline
-        .edges()
-        .len()
+        .edge_slots()
         .checked_sub(before_edges)
         .ok_or("record assembly removed edges")?;
 
@@ -240,7 +245,7 @@ fn edge_quota_rolls_back_assembly_and_all_report_association_links() -> TestResu
         test_support::add_report(&mut case, "first report")?,
         test_support::add_report(&mut case, "second report")?,
     ];
-    // Leave one fewer edge than this exact discovered assembly and its links need
+    // Leave one fewer slot than this exact discovered assembly and its links need
     let free_edges = assembly_edge_work
         .checked_sub(1)
         .ok_or("record assembly did not require an edge")?;

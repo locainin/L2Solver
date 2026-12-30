@@ -50,7 +50,7 @@ fn case_scan_work_charging_and_edge_heavy_exhaustion() -> TestResult {
     let work_limit = o0.resources.work_charged_bytes / 2;
     let edge_work = IRRELEVANT_EDGE_RELATION.len() + MAX_REASON_BYTES + 3 * size_of::<u64>();
     let (mut bounded, _) = framing_case_with_irrelevant_edges(work_limit / edge_work + 1)?;
-    assert!(bounded.edges().len() <= MAX_EDGES);
+    assert!(bounded.edge_count() <= MAX_EDGES);
     let mut bpol = framing_policy(&bounded)?;
     bpol.resources.max_work_bytes = work_limit;
     let bout = execute(&mut bounded, &framing_plan(), &bpol)?;
@@ -416,14 +416,22 @@ fn default_recovery_uses_typed_framing_survivors_when_report_details_are_compact
         .as_u64()
         .ok_or("input_node")?;
     assert!(input_runs.contains(&input_node));
-    assert!(case.edges().iter().any(|e| {
-        e.from == report_node.id && e.to == receipt.id && e.relation == "framing_rule_selected_from"
-    }));
+    assert!(
+        case.edges()
+            .expect("read fixture relationships")
+            .iter()
+            .any(|e| {
+                e.from == report_node.id
+                    && e.to == receipt.id
+                    && e.relation == "framing_rule_selected_from"
+            })
+    );
     assert!(case.nodes().iter().any(|n| {
         n.kind == "custom_protocol_frame"
             && n.details.get("input_node") == Some(&json!(input_node))
             && case
                 .edges()
+                .expect("read fixture relationships")
                 .iter()
                 .any(|e| e.from == receipt.id && e.to == n.id && e.relation == "materialized")
     }));

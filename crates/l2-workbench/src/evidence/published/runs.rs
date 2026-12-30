@@ -1,6 +1,6 @@
 //! Consecutive edge runs shared by the published writer and reader
 
-use super::super::Edge;
+use super::super::RetainedEdge;
 
 pub(super) const MIN_EDGE_RUN: usize = 3;
 
@@ -11,7 +11,7 @@ pub(super) struct Run {
 }
 
 /// Find the longest run beginning at the current insertion-order position
-pub(super) fn next_run(edges: &[Edge]) -> Option<Run> {
+pub(super) fn next_run(edges: &[RetainedEdge]) -> Option<Run> {
     let first = edges.first()?;
     let second = edges.get(1)?;
     if !same_description(first, second) {
@@ -38,7 +38,7 @@ pub(super) fn next_run(edges: &[Edge]) -> Option<Run> {
     })
 }
 
-fn same_description(first: &Edge, next: &Edge) -> bool {
+fn same_description(first: &RetainedEdge, next: &RetainedEdge) -> bool {
     first.relation == next.relation && first.status == next.status && first.reason == next.reason
 }
 

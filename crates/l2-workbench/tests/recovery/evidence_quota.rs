@@ -30,6 +30,10 @@ fn aggregate_case_quota_errors_map_to_canonical_resources() {
         ),
         (quota("nodes", MAX_NODES), RecoveryResource::EvidenceNodes),
         (quota("edges", MAX_EDGES), RecoveryResource::EvidenceEdges),
+        (
+            quota("edges", crate::evidence::MAX_PAGED_EDGES),
+            RecoveryResource::EvidenceEdges,
+        ),
     ];
 
     for (error, expected) in mapped {

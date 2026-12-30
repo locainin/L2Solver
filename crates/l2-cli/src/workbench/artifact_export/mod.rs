@@ -6,13 +6,15 @@ mod provenance;
 mod publish;
 mod selection;
 mod signatures;
+mod source;
 mod validation;
 
 pub use provenance::ArtifactProvenance;
 pub use provenance::ReconstructionStatus;
 pub use publish::{artifact_node_count, publish_artifact_directory, write_artifacts_into};
 pub use selection::{AnalyzerValidationReceipt, select_artifacts_with_analyzer_receipts};
-pub use selection::{SelectedArtifact, select_artifacts};
+pub use selection::{SelectedArtifact, ZipIntegrity, select_artifacts};
+pub use source::ArtifactGraph;
 pub use validation::StructuralValidation;
 #[cfg(test)]
 pub use validation::StructuralValidationStatus;

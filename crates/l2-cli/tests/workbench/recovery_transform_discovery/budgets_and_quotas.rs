@@ -25,7 +25,7 @@ fn late_proposal_association_updates_an_already_finished_transform_receipt()
         return Err("explicit Base64 transform did not finish before discovery".into());
     };
     let report_node = discovery_report_node_for_input(&case, &outcome.candidates, input_node)?;
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == *transform_receipt
             && edge.to == report_node
             && edge.relation == "proposed_by"
@@ -225,7 +225,7 @@ fn transform_discovery_stage_work_limit_marks_search_non_exhaustive() {
 fn edge_quota_does_not_leave_an_unlinked_discovery_report() -> Result<(), Box<dyn Error>> {
     let mut case = Case::new();
     let input_node = source(&mut case, "http_body", BASE64_HEX_INPUT)?;
-    for _ in case.edges().len()..MAX_EDGES {
+    for _ in case.edge_count()..MAX_EDGES {
         case.add_edge(Edge {
             from: input_node,
             to: input_node,
@@ -380,7 +380,7 @@ fn late_proposal_link_batch_rolls_back_when_only_one_edge_slot_remains()
         Vec::new(),
         serde_json::json!({}),
     )?;
-    for _ in case.edges().len()..MAX_EDGES - 1 {
+    for _ in case.edge_count()..MAX_EDGES - 1 {
         case.add_edge(Edge {
             from: input_node,
             to: input_node,
@@ -399,12 +399,12 @@ fn late_proposal_link_batch_rolls_back_when_only_one_edge_slot_remains()
     executor
         .transform_proposal_receipts
         .insert(candidate_id, proposal_receipts);
-    let edges_before = executor.case.edges().to_vec();
+    let edges_before = executor.case.edges()?.to_vec();
 
     let link_result = executor.link_transform_proposals(candidate_id, transform_receipt);
 
     assert!(link_result.is_ok());
-    assert_eq!(executor.case.edges(), edges_before);
+    assert_eq!(executor.case.edges()?, edges_before);
     let receipts = executor
         .transform_proposal_receipts
         .get(&candidate_id)

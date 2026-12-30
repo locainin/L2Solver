@@ -80,7 +80,7 @@ fn compact_frame_resolves_its_frozen_rule_from_one_receipt_edge() -> TestResult<
     assert_eq!(details.get("framing_schema_version"), Some(&json!(2)));
     assert!(details.get("framing_rule").is_none());
     assert!(details.get("selection_basis").is_none());
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == receipt && edge.to == frame && edge.relation == "materialized"
     }));
     assert_eq!(retained_frame_count(&case)?, 1);

@@ -99,7 +99,7 @@ fn appended_contains_edge_for_a_retained_direction_invalidates_the_plan()
     let (mut case, _, run) = framing_case()?;
     let plan = collect_plan(&case, ProtocolLimits::default())?;
     let direction = case
-        .edges()
+        .edges()?
         .iter()
         .find(|edge| edge.to == run && edge.relation == "contains")
         .map(|edge| edge.from)
@@ -188,10 +188,10 @@ fn a_different_case_with_identical_contents_and_counts_invalidates_the_plan()
     let deserialized = Case::from_json(&serialized)?;
 
     assert_eq!(case.nodes().len(), cloned.nodes().len());
-    assert_eq!(case.edges().len(), cloned.edges().len());
+    assert_eq!(case.edge_count(), cloned.edge_count());
     assert_eq!(case.blobs().len(), cloned.blobs().len());
     assert_eq!(case.nodes().len(), deserialized.nodes().len());
-    assert_eq!(case.edges().len(), deserialized.edges().len());
+    assert_eq!(case.edge_count(), deserialized.edge_count());
     assert_eq!(case.blobs().len(), deserialized.blobs().len());
     assert!(plan.matches_case(&case));
     assert!(!plan.matches_case(&cloned));

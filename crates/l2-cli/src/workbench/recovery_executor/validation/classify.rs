@@ -5,7 +5,7 @@ use l2_workbench::{
         ArtifactValidationFormat, ArtifactValidationOutcome, FileRange,
         zip::{ZipArtifactOmissionReason, ZipArtifactReport},
     },
-    evidence::Case,
+    evidence::{Case, Node},
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -174,12 +174,34 @@ pub(super) fn relational_record_artifact(
     case: &Case,
     input_node_id: u64,
     format: ArtifactValidationFormat,
-) -> Option<RelationalRecordArtifact> {
-    let input = case.node(input_node_id)?;
+) -> Result<Option<RelationalRecordArtifact>, RecoveryExecutionError> {
+    let Some(input) = case.node(input_node_id) else {
+        return Ok(None);
+    };
     if !matches!(input.kind.as_str(), "record_candidate" | "record_object") {
-        return None;
+        return Ok(None);
     }
-    let frame_node_ids = relational_frame_node_ids(case, input_node_id)?;
+    // A storage error must not be interpreted as a missing relational origin
+    let frame_node_ids = case.record_origins(input_node_id).map_err(|source| {
+        RecoveryExecutionError::Operational {
+            stage: crate::workbench::recovery_executor::RecoveryStage::StructuralValidation,
+            source: Box::new(source),
+        }
+    })?;
+    Ok(match_relational_frames(
+        case,
+        input,
+        format,
+        frame_node_ids.into_iter().collect(),
+    ))
+}
+
+fn match_relational_frames(
+    case: &Case,
+    input: &Node,
+    format: ArtifactValidationFormat,
+    frame_node_ids: Vec<u64>,
+) -> Option<RelationalRecordArtifact> {
     let first_id = *frame_node_ids.first()?;
     let first = relational_frame_metadata(case, first_id, format)?;
     let expected_set = unique_session_orders(&first.expected_session_orders)?;
@@ -210,21 +232,6 @@ pub(super) fn relational_record_artifact(
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
-}
-
-fn relational_frame_node_ids(case: &Case, input_node_id: u64) -> Option<Vec<u64>> {
-    let mut frame_node_ids = case
-        .edges()
-        .iter()
-        .filter(|edge| {
-            edge.to == input_node_id
-                && matches!(edge.relation.as_str(), "candidate_from" | "assembled_from")
-        })
-        .map(|edge| edge.from)
-        .collect::<Vec<_>>();
-    frame_node_ids.sort_unstable();
-    frame_node_ids.dedup();
-    (!frame_node_ids.is_empty()).then_some(frame_node_ids)
 }
 
 fn relational_frame_metadata(
@@ -275,3 +282,7 @@ fn unique_session_orders(orders: &[u64]) -> Option<BTreeSet<u64>> {
     let unique = orders.iter().copied().collect::<BTreeSet<_>>();
     (unique.len() == orders.len() && !unique.is_empty()).then_some(unique)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/workbench/recovery_executor/validation/classify.rs"]
+mod tests;

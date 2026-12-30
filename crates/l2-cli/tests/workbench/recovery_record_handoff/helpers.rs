@@ -8,7 +8,7 @@ pub(super) fn unique_observed_parent(
     relation: &str,
 ) -> TestResult<u64> {
     let parents = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| {
             edge.to == child_id

@@ -8,6 +8,60 @@ use serde_json::json;
 use std::error::Error;
 
 #[test]
+fn spilled_links_keep_packet_support_separate_from_status() -> Result<(), Box<dyn Error>> {
+    let mut case = case_with_packets(vec![
+        PacketSpec::new(tcp_frame(
+            [192, 0, 2, 1],
+            [198, 51, 100, 1],
+            40_000,
+            80,
+            0x18,
+        )),
+        PacketSpec::new(tcp_frame(
+            [192, 0, 2, 1],
+            [198, 51, 100, 2],
+            40_001,
+            443,
+            0x18,
+        )),
+    ])?;
+    let [first, second] = case.nodes() else {
+        return Err("expected two packets".into());
+    };
+    let (first, second) = (first.id, second.id);
+    let note = case.add_node("note", None, Vec::new(), json!({}))?;
+    let observed = Edge {
+        from: first,
+        to: note,
+        relation: "supports".to_owned(),
+        status: EvidenceStatus::Observed,
+        reason: "direct observation".to_owned(),
+    };
+    // The later hypothesis lands in the disk-backed tail of the case
+    for _ in 0..16_384 {
+        case.add_edge(observed.clone())?;
+    }
+    case.add_edge(Edge {
+        from: note,
+        to: second,
+        status: EvidenceStatus::Hypothesis,
+        ..observed
+    })?;
+    let selected = select(&case, &Selector::parse(&["port=80", "status=hypothesis"])?)?;
+    let [item] = selected.as_slice() else {
+        return Err("only the note should match".into());
+    };
+    assert_eq!(item.node_id, note);
+    assert_eq!(item.packet_numbers, [1]);
+    assert_eq!(item.source_ranges.len(), 1);
+    assert_eq!(
+        item.statuses,
+        [EvidenceStatus::Observed, EvidenceStatus::Hypothesis]
+    );
+    Ok(())
+}
+
+#[test]
 fn source_ranges_composed_network_filters() -> Result<(), Box<dyn Error>> {
     let mut case = case_with_packets(vec![
         PacketSpec::new(tcp_frame(
@@ -47,7 +101,7 @@ fn source_ranges_composed_network_filters() -> Result<(), Box<dyn Error>> {
         "vlan=37",
         "status=constraint_satisfied",
     ])?;
-    let selected = select(&case, &selector);
+    let selected = select(&case, &selector)?;
     let result = selected
         .first()
         .ok_or("derived byte evidence was hidden by network filters")?;
@@ -59,7 +113,7 @@ fn source_ranges_composed_network_filters() -> Result<(), Box<dyn Error>> {
         select(
             &case,
             &Selector::parse(&["kind=derived_bytes", "port=443"])?
-        )
+        )?
         .len(),
         0
     );
@@ -98,13 +152,13 @@ fn equal_packet_sources_never_cross() -> Result<(), Box<dyn Error>> {
     )?;
     let derived = case.add_node("derived_bytes", None, ranges, json!({}))?;
     assert_eq!(
-        select(&case, &Selector::parse(&["kind=derived_bytes", "port=80"])?).len(),
+        select(&case, &Selector::parse(&["kind=derived_bytes", "port=80"])?)?.len(),
         0
     );
     let selected = select(
         &case,
         &Selector::parse(&["kind=derived_bytes", "port=443"])?,
-    );
+    )?;
     assert_eq!(selected.len(), 1);
     assert_eq!(selected.first().map(|item| item.node_id), Some(derived));
     assert_eq!(
@@ -144,7 +198,7 @@ fn range_filter_single_match() -> Result<(), Box<dyn Error>> {
         select(
             &case,
             &Selector::parse(&["kind=derived_bytes", "port=80", "vlan=38"])?
-        )
+        )?
         .len(),
         0
     );
@@ -163,7 +217,7 @@ fn range_filter_single_match() -> Result<(), Box<dyn Error>> {
         select(
             &case,
             &Selector::parse(&["kind=unlocated_output", "port=80"])?
-        )
+        )?
         .len(),
         0
     );

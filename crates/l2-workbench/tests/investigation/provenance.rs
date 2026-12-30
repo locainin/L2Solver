@@ -122,9 +122,8 @@ fn byte_mapping_literal_recovered_bytes() -> Result<(), Box<dyn Error>> {
         records: &records,
         frames_seen: 2,
     })?;
-    let edges: Vec<_> = result
-        .case
-        .edges()
+    let all_edges = result.case.edges()?;
+    let edges: Vec<_> = all_edges
         .iter()
         .filter(|edge| edge.relation == "mapped_by")
         .collect();

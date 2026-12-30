@@ -92,7 +92,7 @@ pub(super) fn duplicate_materialized_frame(case: &mut Case, frame_id: u64) -> Te
         .ok_or_else(|| std::io::Error::other("source frame mapping is missing"))?;
     let details = frame.details.clone();
     let receipt_node_id = case
-        .edges()
+        .edges()?
         .iter()
         .find(|edge| edge.to == frame_id && edge.relation == "materialized")
         .map(|edge| edge.from)
@@ -382,12 +382,12 @@ pub(super) fn assert_cohort_record_scheduling(
 
     for session in sessions {
         let direction = case
-            .edges()
+            .edges()?
             .iter()
             .find(|edge| edge.to == session.run_node && edge.relation == "contains")
             .map(|edge| edge.from)
             .ok_or("session direction edge is missing")?;
-        assert!(case.edges().iter().any(|edge| {
+        assert!(case.edges()?.iter().any(|edge| {
             edge.from == session.episode_node && edge.to == direction && edge.relation == "contains"
         }));
     }

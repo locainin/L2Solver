@@ -32,7 +32,7 @@ fn incomplete_tail_is_materialized() -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|node| node.kind == "custom_protocol_framing_tail")
         .ok_or("framing tail is missing")?;
-    assert!(materialized_case.edges().iter().any(|edge| {
+    assert!(materialized_case.edges()?.iter().any(|edge| {
         edge.to == tail.id
             && edge.relation == "materialized"
             && materialized_case.node(edge.from).is_some_and(|receipt| {
@@ -194,7 +194,7 @@ fn framing_preserves_every_overlapping_retransmission_source() -> Result<(), Box
             .zip([&[1][..], &[1, 2, 4][..], &[1, 2, 3][..], &[1, 3][..]])
     {
         let receipt_id = case
-            .edges()
+            .edges()?
             .iter()
             .find(|edge| edge.from == frame.id && edge.relation == "mapped_by")
             .map(|edge| edge.to);

@@ -2,13 +2,16 @@
 
 use super::super::super::bounded;
 use super::super::super::model::EvidenceStatus;
-use super::super::{CaseResourceLimits, MAX_NODE_RANGES, MAX_SOURCE_ALIASES};
+use super::super::{CaseResourceLimits, MAX_SOURCE_ALIASES, MAX_TOTAL_SOURCE_RANGES};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 
 pub(super) const SNAPSHOT_FORMAT_VERSION: u32 = 1;
-pub(super) const MAX_SNAPSHOT_RECORD_BYTES: usize = 256 * 1024;
+pub(super) const GROUPED_SNAPSHOT_VERSION: u32 = 2;
+// Each canonical extent has a SHA-256 identity, at most three u64s and
+// fixed field names. Line buffers grow on demand under the snapshot budget
+pub(super) const MAX_SNAPSHOT_RECORD_BYTES: usize = MAX_TOTAL_SOURCE_RANGES * 192 + 256 * 1024;
 pub(super) const SNAPSHOT_BUFFER_CAPACITY: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -140,7 +143,7 @@ impl<'de> Deserialize<'de> for RangeCount {
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| serde::de::Error::custom("source-range count overflow"))?;
-                    if count > MAX_NODE_RANGES {
+                    if count > MAX_TOTAL_SOURCE_RANGES {
                         return Err(serde::de::Error::custom("too many source ranges"));
                     }
                 }

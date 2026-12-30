@@ -72,7 +72,7 @@ fn invalid_ranges_endpoints_labels_and_alias_limits_are_enforced() -> TestResult
         ))
         .is_err()
     );
-    assert_eq!(case.edges(), []);
+    assert!(case.edges()?.is_empty());
     case.add_edge(edge(
         id,
         id,

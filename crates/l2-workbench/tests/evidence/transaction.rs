@@ -38,7 +38,7 @@ fn transaction_commits_and_rolls_back_case_and_dedup_changes() -> Result<(), Evi
             committed.sources().len(),
             committed.blobs().len(),
             committed.nodes().len(),
-            committed.edges().len()
+            committed.edge_count()
         ),
         (1, 2, 2, 1)
     );

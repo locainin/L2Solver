@@ -126,7 +126,7 @@ pub(super) fn assert_total_input_record_provenance(
             Some(output_bytes),
         );
         let transform_origins = case
-            .edges()
+            .edges()?
             .iter()
             .filter(|edge| {
                 edge.from == *transform_receipt_id
@@ -137,7 +137,7 @@ pub(super) fn assert_total_input_record_provenance(
             .collect::<BTreeSet<_>>();
         assert_eq!(transform_origins, BTreeSet::from([*frame_id]));
         let receipt_origins = case
-            .edges()
+            .edges()?
             .iter()
             .filter(|edge| {
                 edge.from == *receipt_id

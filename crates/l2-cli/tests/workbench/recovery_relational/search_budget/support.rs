@@ -297,7 +297,7 @@ pub(super) fn fixture_session<'a>(
 }
 
 pub(super) fn child_node_id(case: &Case, parent: u64, kind: &str) -> Result<u64, Box<dyn Error>> {
-    case.edges()
+    case.edges()?
         .iter()
         .filter(|edge| edge.from == parent && edge.relation == "contains")
         .find_map(|edge| {

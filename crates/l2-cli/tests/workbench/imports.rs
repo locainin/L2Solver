@@ -3,11 +3,44 @@ use l2_workbench::evidence::{Case, Edge, EvidenceStatus, MAX_EDGES};
 use serde_json::json;
 use std::{collections::BTreeSet, error::Error, fs};
 
+fn import_file(
+    case: &Case,
+    name: &str,
+    bytes: &[u8],
+    options: &[&str],
+    expected_status: i32,
+) -> Result<Case, Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let imported = directory.path().join(name);
+    fs::write(&imported, bytes)?;
+    let case_path = save_case(directory.path(), "case.json", case)?;
+    let mut args = vec!["import", path_arg(&case_path)?, path_arg(&imported)?];
+    args.extend_from_slice(options);
+    let output = run(&args, &[])?;
+    assert_eq!(
+        output.status.code(),
+        Some(expected_status),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(Case::from_json(&output.stdout)?)
+}
+
+fn fill_edges(case: &mut Case, node: u64, count: usize) -> Result<(), Box<dyn Error>> {
+    for _ in 0..count {
+        case.add_edge(Edge {
+            from: node,
+            to: node,
+            relation: "retained".to_owned(),
+            status: EvidenceStatus::Observed,
+            reason: "bounded fixture edge".to_owned(),
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn import_relationships_retained_packet_bytes() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("addresses.txt");
-    fs::write(&imported, b"10.2.0.1\n10.1.0.1\n")?;
     let mut case = Case::new();
     let packet = case.add_bytes_node(
         "packet",
@@ -15,31 +48,20 @@ fn import_relationships_retained_packet_bytes() -> Result<(), Box<dyn Error>> {
         Vec::new(),
         json!({"link_type":1,"source_ip":"10.2.0.1","destination_ip":"10.2.0.2"}),
     )?;
-    let case_path = save_case(directory.path(), "case.json", &case)?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "file",
-        ],
-        &[],
+    let imported_case = import_file(
+        &case,
+        "addresses.txt",
+        b"10.2.0.1\n10.1.0.1\n",
+        &["--kind", "file"],
+        0,
     )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let imported_case = Case::from_json(&output.stdout)?;
+    let edges = imported_case.edges()?;
     let linked_addresses: BTreeSet<_> = imported_case
         .nodes()
         .iter()
         .filter(|node| node.kind == "ipv4_literal")
         .filter(|node| {
-            imported_case
-                .edges()
+            edges
                 .iter()
                 .any(|edge| edge.from == node.id && edge.to == packet)
         })
@@ -55,9 +77,6 @@ fn import_relationships_retained_packet_bytes() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn import_not_ethernet_declared_type() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("address.txt");
-    fs::write(&imported, b"10.3.0.1")?;
     let mut case = Case::new();
     let packet = case.add_bytes_node(
         "packet",
@@ -65,23 +84,10 @@ fn import_not_ethernet_declared_type() -> Result<(), Box<dyn Error>> {
         Vec::new(),
         json!({"link_type":127}),
     )?;
-    let case_path = save_case(directory.path(), "case.json", &case)?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "file",
-        ],
-        &[],
-    )?;
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
+    let imported_case = import_file(&case, "address.txt", b"10.3.0.1", &["--kind", "file"], 0)?;
     assert!(
         !imported_case
-            .edges()
+            .edges()?
             .iter()
             .any(|edge| { edge.to == packet && edge.relation == "same_address_value" })
     );
@@ -90,9 +96,6 @@ fn import_not_ethernet_declared_type() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn import_packet_without_ip_header() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("address.txt");
-    fs::write(&imported, b"10.4.0.1")?;
     let mut case = Case::new();
     let missing_bytes = case.add_node(
         "packet",
@@ -106,22 +109,8 @@ fn import_packet_without_ip_header() -> Result<(), Box<dyn Error>> {
         Vec::new(),
         json!({"link_type":1,"source_ip":"10.4.0.1"}),
     )?;
-    let case_path = save_case(directory.path(), "case.json", &case)?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "file",
-        ],
-        &[],
-    )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
-    assert!(!imported_case.edges().iter().any(|edge| {
+    let imported_case = import_file(&case, "address.txt", b"10.4.0.1", &["--kind", "file"], 0)?;
+    assert!(!imported_case.edges()?.iter().any(|edge| {
         edge.relation == "same_address_value" && [missing_bytes, non_ip_bytes].contains(&edge.to)
     }));
     Ok(())
@@ -129,30 +118,13 @@ fn import_packet_without_ip_header() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn import_packet_shares_retained_bytes() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("address.txt");
-    fs::write(&imported, b"10.5.0.1")?;
     let mut case = Case::new();
     let frame = ipv4_header_frame([10, 5, 0, 1], [10, 5, 0, 2]);
     let first = case.add_bytes_node("packet", &frame, Vec::new(), json!({"link_type":1}))?;
     let second = case.add_bytes_node("packet", &frame, Vec::new(), json!({"link_type":1}))?;
-    let case_path = save_case(directory.path(), "case.json", &case)?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "file",
-        ],
-        &[],
-    )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
+    let imported_case = import_file(&case, "address.txt", b"10.5.0.1", &["--kind", "file"], 0)?;
     let linked_packets: BTreeSet<_> = imported_case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| edge.relation == "same_address_value")
         .map(|edge| edge.to)
@@ -163,26 +135,9 @@ fn import_packet_shares_retained_bytes() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn import_prior_incomplete_collection_status() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("candidate.bin");
-    fs::write(&imported, b"\0\xff")?;
     let mut case = Case::new();
     case.mark_incomplete("Some earlier observations were omitted")?;
-    let case_path = save_case(directory.path(), "case.json", &case)?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "binary",
-        ],
-        &[],
-    )?;
-
-    assert_eq!(output.status.code(), Some(3));
-    let imported_case = Case::from_json(&output.stdout)?;
+    let imported_case = import_file(&case, "candidate.bin", b"\0\xff", &["--kind", "binary"], 3)?;
     assert!(!imported_case.collection_complete());
     assert!(
         imported_case
@@ -195,24 +150,13 @@ fn import_prior_incomplete_collection_status() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn import_file_signature_source_node() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("image.bin");
-    fs::write(&imported, b"RIFF\x11\x22\x33\x44WAVE")?;
-    let case_path = save_case(directory.path(), "case.json", &Case::new())?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "binary",
-        ],
-        &[],
+    let imported_case = import_file(
+        &Case::new(),
+        "image.bin",
+        b"RIFF\x11\x22\x33\x44WAVE",
+        &["--kind", "binary"],
+        0,
     )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
     let source = imported_case
         .nodes()
         .iter()
@@ -229,8 +173,8 @@ fn import_file_signature_source_node() -> Result<(), Box<dyn Error>> {
         Some(&json!("literal-signature"))
     );
     assert_eq!(signature.details.get("rule_id"), Some(&json!("riff-wave")));
-    let edge = imported_case
-        .edges()
+    let edges = imported_case.edges()?;
+    let edge = edges
         .iter()
         .find(|edge| {
             edge.from == source.id
@@ -245,9 +189,6 @@ fn import_file_signature_source_node() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn duplicate_address_not_relationship_budget() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("address.bin");
-    fs::write(&imported, b"10.0.0.1")?;
     let mut case = Case::new();
     let packet = case.add_bytes_node(
         "packet",
@@ -255,39 +196,13 @@ fn duplicate_address_not_relationship_budget() -> Result<(), Box<dyn Error>> {
         Vec::new(),
         json!({"link_type":1,"source_ip":"10.0.0.1","destination_ip":"10.0.0.1"}),
     )?;
-    for _ in 0..MAX_EDGES - 1 {
-        case.add_edge(Edge {
-            from: packet,
-            to: packet,
-            relation: "retained".to_owned(),
-            status: EvidenceStatus::Observed,
-            reason: "bounded fixture edge".to_owned(),
-        })?;
-    }
-    let case_path = save_case(directory.path(), "case.json", &case)?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "binary",
-        ],
-        &[],
-    )?;
-
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let imported_case = Case::from_json(&output.stdout)?;
+    fill_edges(&mut case, packet, MAX_EDGES - 1)?;
+    let imported_case = import_file(&case, "address.bin", b"10.0.0.1", &["--kind", "binary"], 0)?;
     assert!(imported_case.collection_complete());
-    assert_eq!(imported_case.edges().len(), MAX_EDGES);
+    assert_eq!(imported_case.edge_count(), MAX_EDGES);
     assert_eq!(
         imported_case
-            .edges()
+            .edges()?
             .iter()
             .filter(|edge| edge.relation == "same_address_value")
             .count(),
@@ -298,35 +213,16 @@ fn duplicate_address_not_relationship_budget() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn omitted_optional_relationship_collection_complete() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("image.bin");
-    fs::write(&imported, b"\x89PNG\r\n\x1a\n")?;
     let mut case = Case::new();
     let anchor = case.add_node("anchor", None, Vec::new(), json!({}))?;
-    for _ in 0..MAX_EDGES {
-        case.add_edge(Edge {
-            from: anchor,
-            to: anchor,
-            relation: "retained".to_owned(),
-            status: EvidenceStatus::Observed,
-            reason: "bounded fixture edge".to_owned(),
-        })?;
-    }
-    let case_path = save_case(directory.path(), "case.json", &case)?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "binary",
-        ],
-        &[],
+    fill_edges(&mut case, anchor, MAX_EDGES)?;
+    let imported_case = import_file(
+        &case,
+        "image.bin",
+        b"\x89PNG\r\n\x1a\n",
+        &["--kind", "binary"],
+        0,
     )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
     assert!(
         imported_case.collection_complete(),
         "optional relationship coverage must not change retained-source completeness"
@@ -339,7 +235,7 @@ fn omitted_optional_relationship_collection_complete() -> Result<(), Box<dyn Err
     );
     assert!(
         !imported_case
-            .edges()
+            .edges()?
             .iter()
             .any(|edge| edge.relation == "contains_signature")
     );
@@ -348,30 +244,17 @@ fn omitted_optional_relationship_collection_complete() -> Result<(), Box<dyn Err
 
 #[test]
 fn attachment_import_ahead_optional_observations() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("repeated-values.bin");
     let mut bytes = Vec::new();
     for _ in 0..5_000 {
         bytes.extend_from_slice(b"entry-value\0");
     }
-    fs::write(&imported, &bytes)?;
-    let case_path = save_case(directory.path(), "case.json", &Case::new())?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "binary",
-            "--scan-mode",
-            "none",
-        ],
-        &[],
+    let imported_case = import_file(
+        &Case::new(),
+        "repeated-values.bin",
+        &bytes,
+        &["--kind", "binary", "--scan-mode", "none"],
+        0,
     )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
     assert_eq!(imported_case.nodes().len(), 1);
     let source = imported_case
         .nodes()
@@ -397,27 +280,14 @@ fn attachment_import_ahead_optional_observations() -> Result<(), Box<dyn Error>>
 
 #[test]
 fn import_attach_more_legacy_default() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("large.bin");
     let bytes = vec![0xA5; 1_048_577];
-    fs::write(&imported, &bytes)?;
-    let case_path = save_case(directory.path(), "case.json", &Case::new())?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--kind",
-            "binary",
-            "--scan-mode",
-            "none",
-        ],
-        &[],
+    let imported_case = import_file(
+        &Case::new(),
+        "large.bin",
+        &bytes,
+        &["--kind", "binary", "--scan-mode", "none"],
+        0,
     )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
     let source = imported_case
         .nodes()
         .first()
@@ -460,25 +330,14 @@ fn import_explicit_without_changing_case() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn import_partial_coverage_source_details() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("partial.txt");
     let bytes = b"first-string\0second-string";
-    fs::write(&imported, bytes)?;
-    let case_path = save_case(directory.path(), "case.json", &Case::new())?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--max-scan-bytes",
-            "12",
-        ],
-        &[],
+    let imported_case = import_file(
+        &Case::new(),
+        "partial.txt",
+        bytes,
+        &["--max-scan-bytes", "12"],
+        0,
     )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
     let source = imported_case
         .nodes()
         .first()
@@ -504,28 +363,17 @@ fn import_partial_coverage_source_details() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn import_finding_not_source_completeness() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let imported = directory.path().join("many-strings.bin");
     let mut bytes = Vec::new();
     for _ in 0..9 {
         bytes.extend_from_slice(b"text\0");
     }
-    fs::write(&imported, &bytes)?;
-    let case_path = save_case(directory.path(), "case.json", &Case::new())?;
-
-    let output = run(
-        &[
-            "import",
-            path_arg(&case_path)?,
-            path_arg(&imported)?,
-            "--max-findings",
-            "2",
-        ],
-        &[],
+    let imported_case = import_file(
+        &Case::new(),
+        "many-strings.bin",
+        &bytes,
+        &["--max-findings", "2"],
+        0,
     )?;
-
-    assert!(output.status.success());
-    let imported_case = Case::from_json(&output.stdout)?;
     let source = imported_case
         .nodes()
         .first()

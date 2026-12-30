@@ -147,13 +147,19 @@ pub(super) fn assert_fields(node: &Value, expected: &[(&str, Value)]) {
     }
 }
 
-pub(super) fn assert_observed_edge(case: &Case, from: u64, to: u64, relation: &str) {
-    assert!(case.edges().iter().any(|e| {
+pub(super) fn assert_observed_edge(
+    case: &Case,
+    from: u64,
+    to: u64,
+    relation: &str,
+) -> TestResult<()> {
+    assert!(case.edges()?.iter().any(|e| {
         e.from == from
             && e.to == to
             && e.relation == relation
             && e.status == EvidenceStatus::Observed
     }));
+    Ok(())
 }
 
 pub(super) fn encoded_png() -> TestResult<Vec<u8>> {

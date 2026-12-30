@@ -57,7 +57,7 @@ fn case_discovery_udp_and_tcp_duplicate_edges() -> TestResult {
     let (mut case, run, episode, direction) = tcp_byte_run_case()?;
     obs_edge(&mut case, direction, run, "contains")?;
     let receipt_id = case
-        .edges()
+        .edges()?
         .iter()
         .find(|e| e.from == run && e.relation == "mapped_by")
         .map(|e| e.to)
@@ -86,7 +86,7 @@ fn case_discovery_rejects_ambiguous_tcp_graph_edges() -> TestResult {
     // Distinct mapping receipt node with duplicate bytes must be rejected
     let (mut case, run, _, _) = tcp_byte_run_case()?;
     let receipt_id = case
-        .edges()
+        .edges()?
         .iter()
         .find(|e| e.from == run && e.relation == "mapped_by")
         .map(|e| e.to)

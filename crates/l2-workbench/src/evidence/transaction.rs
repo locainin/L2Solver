@@ -12,8 +12,11 @@ pub(super) struct CaseCheckpoint {
     blob_count: usize,
     node_count: usize,
     edge_count: usize,
+    edge_descriptions: usize,
+    edge_policy: super::edges::RelationshipPolicy,
     limitation_count: usize,
     blob_bytes: usize,
+    receipt_savings: usize,
     details_bytes: usize,
     range_count: usize,
 }
@@ -41,8 +44,11 @@ impl CaseCheckpoint {
             blob_count: case.blobs.len(),
             node_count: case.nodes.len(),
             edge_count: case.edges.len(),
+            edge_descriptions: case.edges.descriptions,
+            edge_policy: case.edges.policy,
             limitation_count: case.limitations.len(),
             blob_bytes: case.blob_bytes,
+            receipt_savings: case.receipt_savings,
             details_bytes: case.details_bytes,
             range_count: case.range_count,
         }
@@ -68,7 +74,9 @@ impl CaseCheckpoint {
 
         // Drop appended graph records and limitations by their old lengths
         case.nodes.truncate(self.node_count);
-        case.truncate_edges(self.edge_count);
+        case.payloads.truncate(self.blob_count);
+        case.truncate_edges(self.edge_count, self.edge_descriptions);
+        case.edges.policy = self.edge_policy;
         case.limitations.truncate(self.limitation_count);
 
         // Restore values that must agree with the retained records
@@ -76,6 +84,7 @@ impl CaseCheckpoint {
         case.collection_complete = self.collection_complete;
         case.resource_limits = self.resource_limits;
         case.blob_bytes = self.blob_bytes;
+        case.receipt_savings = self.receipt_savings;
         case.details_bytes = self.details_bytes;
         case.range_count = self.range_count;
         case.release_blob_memory(released_blob_bytes);

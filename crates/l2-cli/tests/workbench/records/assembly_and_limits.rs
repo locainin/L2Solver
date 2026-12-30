@@ -37,7 +37,7 @@ fn command_assembles_nodes_with_source_mapping() -> TestResult {
     for input in [first, second] {
         assert!(
             result
-                .edges()
+                .edges()?
                 .iter()
                 .any(|e| e.from == input && e.to == object.id && e.relation == "assembled_from")
         );
@@ -144,7 +144,7 @@ fn command_uses_sources_per_part() -> TestResult {
         Some(&json!(l2_workbench::sha256(&[1, 0])))
     );
     for source in [c1, c2] {
-        assert!(result.edges().iter().any(|e| e.from == source
+        assert!(result.edges()?.iter().any(|e| e.from == source
             && e.to == receipt_node
             && e.relation == "supplied_record_count"));
     }
@@ -276,7 +276,7 @@ fn candidate_artifact_stays_incomplete() -> TestResult {
     let structure = find_node(&expanded_case, "png_structure")?;
     assert!(
         expanded_case
-            .edges()
+            .edges()?
             .iter()
             .any(|e| e.from == candidate.id && e.to == structure.id && e.relation == "parsed_as")
     );

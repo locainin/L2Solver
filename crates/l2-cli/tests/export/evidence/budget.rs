@@ -233,7 +233,7 @@ fn repetitive_evidence_fits_a_tighter_budget_without_changing_the_v2_record()
     );
     assert_eq!(
         record.get("edges"),
-        Some(&serde_json::to_value(case.edges())?)
+        Some(&serde_json::to_value(case.edges()?)?)
     );
     assert_eq!(
         record.get("limitations"),

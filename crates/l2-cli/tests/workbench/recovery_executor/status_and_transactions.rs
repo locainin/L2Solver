@@ -173,7 +173,7 @@ fn shared_origin_context() -> Result<(), Box<dyn Error>> {
         return Err("shared transform did not finish with terminal evidence".into());
     };
     let direct_terminal_origins = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| {
             edge.from == *evidence_node_id
@@ -208,22 +208,22 @@ fn recovery_transaction_deduplicates_edges_and_rolls_back() -> Result<(), Box<dy
             super::super::evidence::add_transaction_edge(c, edge.clone())?;
             super::super::evidence::add_transaction_edge(c, alt.clone())?;
             super::super::evidence::add_transaction_edge(c, alt.clone())?;
-            assert_eq!(c.edges().len(), 2);
+            assert_eq!(c.edge_count(), 2);
             Err::<(), _>(RecoveryExecutionError::Evidence(EvidenceError::InvalidJson))
         })
         .is_err()
     );
-    assert_eq!(ex.case.edges().len(), 1);
+    assert_eq!(ex.case.edge_count(), 1);
     assert!(
         !ex.case
-            .contains_exact_edge(from, to, &alt.relation, alt.status, &alt.reason)
+            .contains_exact_edge(from, to, &alt.relation, alt.status, &alt.reason)?
     );
     ex.case_transaction(|c| {
         super::super::evidence::add_transaction_edge(c, edge.clone())?;
         super::super::evidence::add_transaction_edge(c, alt.clone())?;
         super::super::evidence::add_transaction_edge(c, alt.clone())
     })?;
-    assert_eq!(ex.case.edges().len(), 2);
+    assert_eq!(ex.case.edge_count(), 2);
     Ok(())
 }
 
@@ -240,14 +240,14 @@ fn contextual_decoding_view_reuses_repairs_and_rolls_back_on_quota() -> Result<(
     let r2 = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
     let mut ex = super::super::test_support::build_executor(&mut case, &plan, &pol)?;
     let v1 = ex.contextual_decoding_view(out, r1, i1)?;
-    let (n1, e1) = (ex.case.nodes().len(), ex.case.edges().len());
+    let (n1, e1) = (ex.case.nodes().len(), ex.case.edge_count());
     assert_eq!(ex.contextual_decoding_view(out, r1, i1)?, v1);
-    assert_eq!((ex.case.nodes().len(), ex.case.edges().len()), (n1, e1));
+    assert_eq!((ex.case.nodes().len(), ex.case.edge_count()), (n1, e1));
     let vi = ex.contextual_decoding_view(out, r1, i2)?;
     let vr = ex.contextual_decoding_view(out, r2, i1)?;
     assert!(vi != v1 && vr != v1 && vi != vr);
     assert_eq!(
-        (ex.case.nodes().len(), ex.case.edges().len()),
+        (ex.case.nodes().len(), ex.case.edge_count()),
         (n1 + 2, e1 + 6)
     );
 
@@ -268,14 +268,14 @@ fn contextual_decoding_view_reuses_repairs_and_rolls_back_on_quota() -> Result<(
     let nb = ex.case.nodes().len();
     assert_eq!(ex.contextual_decoding_view(out, rc, inp)?, existing);
     assert_eq!(ex.contextual_decoding_view(out, rc, inp)?, existing);
-    assert_eq!((ex.case.nodes().len(), ex.case.edges().len()), (nb, 3));
+    assert_eq!((ex.case.nodes().len(), ex.case.edge_count()), (nb, 3));
 
     // Failed view commit does not cache rolled-back node
     let mut case = Case::new();
     let inp = case.add_bytes_node("source", b"input", Vec::new(), json!({}))?;
     let out = case.add_bytes_node("decoding_output", b"output", Vec::new(), json!({}))?;
     let rc = case.add_node("transform_receipt", None, Vec::new(), json!({}))?;
-    fill_edges_to_quota(&mut case, inp, MAX_EDGES - 2)?;
+    fill_edges_to_quota(&mut case, inp, MAX_EDGES - 1)?;
     let mut ex = super::super::test_support::build_executor(&mut case, &plan, &pol)?;
     let before = ex.case.try_clone()?;
     let key = super::super::contextual_view_key(&blob_id(b"output"), rc, inp)?;
@@ -381,7 +381,7 @@ fn assert_png_structure_origins(
     let nested_artifact_id = nested_artifact
         .map(|node| node.id)
         .ok_or("the distinct nested PNG occurrence was not retained")?;
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == stream_node
             && edge.to == nested_artifact_id
             && edge.relation == "contains_embedded_candidate"
@@ -437,7 +437,7 @@ fn assert_direct_png_validation(
         .map(|node| node.id)
         .ok_or("direct PNG validation receipt is missing")?;
     let validation_source_origins = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|edge| {
             edge.from == validation_receipt_id
@@ -450,13 +450,13 @@ fn assert_direct_png_validation(
         validation_source_origins,
         BTreeSet::from([equivalent_source_node])
     );
-    assert!(case.edges().iter().any(|edge| {
+    assert!(case.edges()?.iter().any(|edge| {
         edge.from == source_node
             && edge.to == validation_receipt_id
             && edge.relation == "validated_range"
             && edge.status == EvidenceStatus::Observed
     }));
-    assert!(!case.edges().iter().any(|edge| {
+    assert!(!case.edges()?.iter().any(|edge| {
         edge.from == validation_receipt_id
             && edge.to == source_node
             && edge.relation == "validated_by"

@@ -210,7 +210,7 @@ pub(in super::super) struct ReplayMessage {
 }
 
 pub(super) fn contains_child(case: &Case, parent: u64) -> TestResult<u64> {
-    case.edges()
+    case.edges()?
         .iter()
         .find(|e| e.from == parent && e.relation == "contains")
         .map(|e| e.to)

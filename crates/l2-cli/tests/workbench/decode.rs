@@ -113,11 +113,22 @@ fn failed_and_violated_recipes_retain_receipt_and_incomplete_status() -> Result<
             receipt.pointer(detail_pointer).and_then(Value::as_str),
             Some(expected_detail)
         );
-        assert!(
-            case.nodes()
+        // A retained fallback cannot satisfy an empty set of checks after a failed step
+        for kind in ["decoding_receipt", "decoding_output"] {
+            let node = case
+                .nodes()
                 .iter()
-                .any(|node| node.kind == "decoding_output")
-        );
+                .find(|node| node.kind == kind)
+                .ok_or("missing decode node")?;
+            assert_eq!(
+                node.details.get("operation_completed"),
+                Some(&json!(expected_status == "completed"))
+            );
+            assert_eq!(
+                node.details.get("constraints_satisfied"),
+                Some(&json!(false))
+            );
+        }
     }
     Ok(())
 }
@@ -203,8 +214,8 @@ fn decoded_file_exact_output_blob() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(signature.details.get("input_node"), Some(&json!(bytes.id)));
     assert_eq!(signature.blob, bytes.blob);
-    let edge = decoded
-        .edges()
+    let edges = decoded.edges()?;
+    let edge = edges
         .iter()
         .find(|edge| {
             edge.from == bytes.id

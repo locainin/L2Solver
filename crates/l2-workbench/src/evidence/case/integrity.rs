@@ -1,15 +1,91 @@
 //! Full Case integrity validation and canonical field validation helpers
 
 use super::{
-    Case, EvidenceError, MAX_BLOBS, MAX_EDGES, MAX_LIMITATION_BYTES, MAX_LIMITATIONS,
-    MAX_NODE_DETAILS_BYTES, MAX_NODE_KIND_BYTES, MAX_NODE_RANGES, MAX_NODES, MAX_REASON_BYTES,
-    MAX_RELATION_BYTES, MAX_SOURCE_ALIASES, MAX_SOURCE_LABEL_BYTES, MAX_SOURCES,
-    MAX_TOTAL_DETAILS_BYTES, MAX_TOTAL_SOURCE_RANGES, SCHEMA_VERSION, SourceRange, validation,
+    Case, EvidenceError, EvidenceStatus, MAX_LIMITATION_BYTES, MAX_LIMITATIONS,
+    MAX_NODE_DETAILS_BYTES, MAX_NODE_KIND_BYTES, MAX_NODE_RANGES, MAX_REASON_BYTES,
+    MAX_RELATION_BYTES, MAX_SOURCE_ALIASES, MAX_SOURCE_LABEL_BYTES, MAX_SOURCES, Node,
+    SCHEMA_VERSION, SourceRange, validation,
 };
 use crate::serialization::CountWriter;
 use serde_json::Value;
 
+// Dechunking can split a single packet into many disjoint source intervals.
+// Keep the ordinary observation cap for other nodes and the case-wide bound
+// for a body referencing its exact chunk receipt. Every extent is still checked
+pub(in crate::evidence) fn validate_range_count(
+    kind: &str,
+    details: &Value,
+    count: usize,
+) -> Result<(), EvidenceError> {
+    if count <= MAX_NODE_RANGES {
+        return Ok(());
+    }
+    let maximum = if kind == "http_body"
+        && details
+            .get("input_ranges_receipt")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id != 0)
+    {
+        super::MAX_TOTAL_SOURCE_RANGES
+    } else {
+        MAX_NODE_RANGES
+    };
+    if count > maximum {
+        return Err(EvidenceError::QuotaExceeded {
+            field: "node source ranges",
+            maximum,
+        });
+    }
+    Ok(())
+}
+
 impl Case {
+    // Imported graphs and live appends use the same aggregate and extent checks
+    pub(super) fn checked_range_total(
+        &self,
+        previous: usize,
+        ranges: &[SourceRange],
+    ) -> Result<usize, EvidenceError> {
+        let total =
+            previous
+                .checked_add(ranges.len())
+                .ok_or(EvidenceError::ArithmeticOverflow {
+                    field: "source ranges",
+                })?;
+        if total > self.source_range_limit() {
+            return Err(EvidenceError::QuotaExceeded {
+                field: "source ranges",
+                maximum: self.source_range_limit(),
+            });
+        }
+        for range in ranges {
+            let source = self
+                .source(&range.source)
+                .ok_or(EvidenceError::MissingReference { kind: "source" })?;
+            validate_extent(range, source.length)?;
+        }
+        Ok(total)
+    }
+
+    pub(super) fn checked_details_total(
+        &self,
+        previous: usize,
+        additional: usize,
+    ) -> Result<usize, EvidenceError> {
+        let maximum = self.details_limit();
+        let length =
+            previous
+                .checked_add(additional)
+                .ok_or(EvidenceError::TotalDetailsTooLarge {
+                    length: usize::MAX,
+                    maximum,
+                })?;
+        if length > maximum {
+            return Err(EvidenceError::TotalDetailsTooLarge { length, maximum });
+        }
+        Ok(length)
+    }
+
     /// Validate all serialized values, source hashes, graph references, and byte bounds
     ///
     /// # Errors
@@ -19,6 +95,16 @@ impl Case {
     }
 
     pub(super) fn validate_inner(
+        &self,
+        check_counts: bool,
+    ) -> Result<(usize, usize), EvidenceError> {
+        let totals = self.validate_resident_sections(check_counts)?;
+        self.validate_edges()?;
+        Ok(totals)
+    }
+
+    // A pinned workspace already verified every link while restoring the graph
+    pub(in crate::evidence) fn validate_resident_sections(
         &self,
         check_counts: bool,
     ) -> Result<(usize, usize), EvidenceError> {
@@ -33,11 +119,13 @@ impl Case {
                 field: "blob bytes",
             });
         }
+        self.edges
+            .policy
+            .check(self.edges.descriptions, self.edge_count())?;
         for (count, maximum, field) in [
             (self.sources.len(), MAX_SOURCES, "sources"),
-            (self.blobs.len(), MAX_BLOBS, "blobs"),
-            (self.nodes.len(), MAX_NODES, "nodes"),
-            (self.edges.len(), MAX_EDGES, "edges"),
+            (self.blobs.len(), self.blob_count_limit(), "blobs"),
+            (self.nodes.len(), self.node_limit(), "nodes"),
             (self.limitations.len(), MAX_LIMITATIONS, "limitations"),
         ] {
             if count > maximum {
@@ -54,7 +142,7 @@ impl Case {
         let total_blob_bytes = self.validate_blobs(check_counts)?;
         self.validate_sources(&mut referenced_blobs)?;
         let total_details = self.validate_nodes(&mut referenced_blobs, check_counts)?;
-        self.validate_edges()?;
+        self.verify_payloads()?;
         for limitation in &self.limitations {
             validate_text(limitation, MAX_LIMITATION_BYTES, "limitation")?;
         }
@@ -105,30 +193,9 @@ impl Case {
         referenced_blobs: &mut validation::BlobReferences,
     ) -> Result<(), EvidenceError> {
         for (index, source) in self.sources.iter().enumerate() {
-            validate_content_id(&source.id)?;
-            validate_label(&source.label)?;
-            validate_text(&source.kind, 64, "source kind")?;
-            if self.source_index.get(&source.id) != Some(&index)
-                || source.aliases.len() > MAX_SOURCE_ALIASES
-            {
-                return Err(EvidenceError::QuotaExceeded {
-                    field: "source aliases or identities",
-                    maximum: MAX_SOURCE_ALIASES,
-                });
-            }
-            for (alias_index, alias) in source.aliases.iter().enumerate() {
-                validate_label(alias)?;
-                if alias == &source.label
-                    || source
-                        .aliases
-                        .iter()
-                        .take(alias_index)
-                        .any(|previous| previous == alias)
-                {
-                    return Err(EvidenceError::InvalidText {
-                        field: "duplicate source alias",
-                    });
-                }
+            validate_source_fields(source)?;
+            if self.source_index.get(&source.id) != Some(&index) {
+                return Err(EvidenceError::HashMismatch);
             }
             if let Some(blob_id) = &source.blob {
                 let blob_index = self
@@ -175,38 +242,13 @@ impl Case {
                     .ok_or(EvidenceError::MissingReference { kind: "blob" })?;
                 referenced_blobs.insert(blob_index)?;
             }
-            if node.ranges.len() > MAX_NODE_RANGES {
-                return Err(EvidenceError::QuotaExceeded {
-                    field: "node source ranges",
-                    maximum: MAX_NODE_RANGES,
-                });
+            validate_range_count(&node.kind, &node.details, node.ranges.len())?;
+            if node.kind == "http_body" && node.details.get("input_ranges_receipt").is_some() {
+                self.validate_chunk_parent(node)?;
             }
-            total_ranges = total_ranges.checked_add(node.ranges.len()).ok_or(
-                EvidenceError::ArithmeticOverflow {
-                    field: "source ranges",
-                },
-            )?;
-            if total_ranges > MAX_TOTAL_SOURCE_RANGES {
-                return Err(EvidenceError::QuotaExceeded {
-                    field: "source ranges",
-                    maximum: MAX_TOTAL_SOURCE_RANGES,
-                });
-            }
-            for range in &node.ranges {
-                self.validate_range(range)?;
-            }
-            total_details = total_details
-                .checked_add(encoded_details_length(&node.details)?)
-                .ok_or(EvidenceError::TotalDetailsTooLarge {
-                    length: usize::MAX,
-                    maximum: MAX_TOTAL_DETAILS_BYTES,
-                })?;
-        }
-        if total_details > MAX_TOTAL_DETAILS_BYTES {
-            return Err(EvidenceError::TotalDetailsTooLarge {
-                length: total_details,
-                maximum: MAX_TOTAL_DETAILS_BYTES,
-            });
+            total_ranges = self.checked_range_total(total_ranges, &node.ranges)?;
+            total_details =
+                self.checked_details_total(total_details, encoded_details_length(&node.details)?)?;
         }
         if check_count && total_details != self.details_bytes {
             return Err(EvidenceError::InconsistentResourceCount {
@@ -221,32 +263,112 @@ impl Case {
         Ok(total_details)
     }
 
-    fn validate_edges(&self) -> Result<(), EvidenceError> {
-        for edge in &self.edges {
-            if !self.has_node(edge.from) || !self.has_node(edge.to) {
-                return Err(EvidenceError::MissingReference { kind: "node" });
-            }
-            validate_text(&edge.relation, MAX_RELATION_BYTES, "edge relation")?;
-            validate_text(&edge.reason, MAX_REASON_BYTES, "edge reason")?;
+    // Validate at the complete graph boundary. During insertion the body is
+    // present briefly before its derivation edge is committed
+    fn validate_chunk_parent(&self, body: &Node) -> Result<(), EvidenceError> {
+        let details = &body.details;
+        let invalid = EvidenceError::MissingReference {
+            kind: "HTTP chunk receipt",
+        };
+        let message = details
+            .get("input_ranges_receipt")
+            .and_then(Value::as_u64)
+            .and_then(|id| self.node(id))
+            .filter(|message| {
+                message.kind == "http_message_candidate"
+                    && message.blob.is_some()
+                    && message
+                        .details
+                        .get("representation")
+                        .and_then(Value::as_str)
+                        == Some("json_blob")
+                    && message
+                        .details
+                        .pointer("/framing/kind")
+                        .and_then(Value::as_str)
+                        == Some("chunked")
+                    && message.details.get("status") == details.get("status")
+                    && message.details.get("chunk_count") == details.get("input_range_count")
+                    && details
+                        .get("input_range_count")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|count| count > 1)
+                    && details.get("input_ranges_pointer").and_then(Value::as_str)
+                        == Some("/body/chunks")
+            })
+            .ok_or(EvidenceError::MissingReference {
+                kind: "HTTP chunk receipt",
+            })?;
+        let status = if details.get("status").and_then(Value::as_str) == Some("complete")
+            && details.get("framing_complete").and_then(Value::as_bool) == Some(true)
+        {
+            EvidenceStatus::ConstraintSatisfied
+        } else {
+            EvidenceStatus::Unresolved
+        };
+        if !self.has_edge(message.id, body.id, "derived_from", status)? {
+            return Err(invalid);
         }
         Ok(())
     }
 
-    pub(super) fn validate_range(&self, range: &SourceRange) -> Result<(), EvidenceError> {
-        let source = self
-            .source(&range.source)
-            .ok_or(EvidenceError::MissingReference { kind: "source" })?;
-        if range.length == 0
-            || range.packet == Some(0)
-            || range
-                .offset
-                .checked_add(range.length)
-                .is_none_or(|end| end > source.length)
-        {
-            return Err(EvidenceError::InvalidSourceRange);
+    fn validate_edges(&self) -> Result<(), EvidenceError> {
+        for page in self.edge_pages(0, None) {
+            for edge in page.map_err(|_| EvidenceError::RelationshipStorage)?.iter() {
+                if !self.has_node(edge.from) || !self.has_node(edge.to) {
+                    return Err(EvidenceError::MissingReference { kind: "node" });
+                }
+                validate_text(&edge.relation, MAX_RELATION_BYTES, "edge relation")?;
+                validate_text(&edge.reason, MAX_REASON_BYTES, "edge reason")?;
+            }
         }
         Ok(())
     }
+}
+
+pub(in crate::evidence) fn validate_source_fields(
+    source: &super::Source,
+) -> Result<(), EvidenceError> {
+    validate_content_id(&source.id)?;
+    validate_label(&source.label)?;
+    validate_text(&source.kind, 64, "source kind")?;
+    if source.aliases.len() > MAX_SOURCE_ALIASES {
+        return Err(EvidenceError::QuotaExceeded {
+            field: "source aliases or identities",
+            maximum: MAX_SOURCE_ALIASES,
+        });
+    }
+    for (alias_index, alias) in source.aliases.iter().enumerate() {
+        validate_label(alias)?;
+        if alias == &source.label
+            || source
+                .aliases
+                .iter()
+                .take(alias_index)
+                .any(|previous| previous == alias)
+        {
+            return Err(EvidenceError::InvalidText {
+                field: "duplicate source alias",
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::evidence) fn validate_extent(
+    range: &SourceRange,
+    source_length: u64,
+) -> Result<(), EvidenceError> {
+    if range.length == 0
+        || range.packet == Some(0)
+        || range
+            .offset
+            .checked_add(range.length)
+            .is_none_or(|end| end > source_length)
+    {
+        return Err(EvidenceError::InvalidSourceRange);
+    }
+    Ok(())
 }
 
 pub(in crate::evidence) fn validate_content_id(id: &str) -> Result<(), EvidenceError> {

@@ -27,19 +27,15 @@ pub(super) fn expand_code(bytes: &[u8], extra_args: &[&str], code: i32) -> TestR
     Ok((input, Case::from_json(&output.stdout)?))
 }
 
-pub(super) fn parsed_edge_reason<'a>(
-    case: &'a Case,
-    input: u64,
-    kind: &str,
-) -> TestResult<&'a str> {
+pub(super) fn parsed_edge_reason(case: &Case, input: u64, kind: &str) -> TestResult<String> {
     let structure = find_node(case, kind)?;
     Ok(case
-        .edges()
+        .edges()?
         .iter()
         .find(|e| e.from == input && e.to == structure.id && e.relation == "parsed_as")
         .ok_or("structure parsed_as edge is missing")?
         .reason
-        .as_str())
+        .clone())
 }
 
 pub(super) fn has_omission(case: &Case, kind: &str, key: &str, expected: &Value) -> bool {
@@ -138,10 +134,11 @@ pub(super) fn stored_zip_with_bad_descriptor(name: &[u8], content: &[u8]) -> Tes
     Ok(bytes)
 }
 
-pub(super) fn assert_contains_member_edge(case: &Case, parent: u64, member: u64) {
+pub(super) fn assert_contains_member_edge(case: &Case, parent: u64, member: u64) -> TestResult<()> {
     assert!(
-        case.edges()
+        case.edges()?
             .iter()
             .any(|e| e.from == parent && e.to == member && e.relation == "contains_member")
     );
+    Ok(())
 }

@@ -1,11 +1,9 @@
 //! Checked Case mutations for blobs, sources, nodes, edges, and limitations
 
 use super::{
-    Blob, Case, Edge, EdgeLinks, EvidenceError, MAX_BLOBS, MAX_EDGES, MAX_LIMITATION_BYTES,
-    MAX_LIMITATIONS, MAX_NODE_DETAILS_BYTES, MAX_NODE_KIND_BYTES, MAX_NODE_RANGES, MAX_NODES,
-    MAX_REASON_BYTES, MAX_RELATION_BYTES, MAX_SOURCE_ALIASES, MAX_SOURCES, MAX_TOTAL_DETAILS_BYTES,
-    MAX_TOTAL_SOURCE_RANGES, Node, Source, SourceRange, encoded_details_length, memory,
-    query::edge_index_key, validate_content_id, validate_label, validate_text,
+    Blob, Case, EvidenceError, MAX_LIMITATION_BYTES, MAX_LIMITATIONS, MAX_NODE_KIND_BYTES,
+    MAX_SOURCE_ALIASES, MAX_SOURCES, Node, Source, SourceRange, encoded_details_length, memory,
+    validate_content_id, validate_label, validate_text,
 };
 use crate::sha256;
 use serde_json::Value;
@@ -53,10 +51,10 @@ impl Case {
                 .ok_or(EvidenceError::ArithmeticOverflow {
                     field: "blob bytes",
                 })?;
-        if self.blobs.len() >= MAX_BLOBS {
+        if self.blobs.len() >= self.blob_count_limit() {
             return Err(EvidenceError::QuotaExceeded {
                 field: "blobs",
-                maximum: MAX_BLOBS,
+                maximum: self.blob_count_limit(),
             });
         }
         if self
@@ -72,7 +70,45 @@ impl Case {
         Ok((id, true, next_size))
     }
 
-    pub(super) fn commit_blob(&mut self, id: String, bytes: Vec<u8>, next_size: usize) {
+    // Restore code owns a transient Case until every digest has passed
+    // Reserve the final byte buffer once and charge it before reading data
+    pub(in crate::evidence) fn restore_blob_buffer(
+        &mut self,
+        id: &String,
+        length: usize,
+    ) -> Result<Vec<u8>, EvidenceError> {
+        if self.memory.is_some() {
+            self.prepare_blob_graph()?;
+            self.reserve_blob_graph(id)?;
+            if let Some(memory) = &mut self.memory {
+                memory.reserve_graph(id.capacity() - id.len())?;
+            }
+            self.reserve_blob_memory(length)?;
+        } else {
+            self.blobs
+                .try_reserve(1)
+                .map_err(|_| EvidenceError::AllocationFailed {
+                    field: "snapshot blobs",
+                })?;
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| EvidenceError::AllocationFailed {
+                field: "snapshot blob bytes",
+            })?;
+        if self.memory.is_some() {
+            self.reserve_blob_memory(bytes.capacity() - length)?;
+        }
+        Ok(bytes)
+    }
+
+    pub(in crate::evidence) fn commit_blob(
+        &mut self,
+        id: String,
+        bytes: Vec<u8>,
+        next_size: usize,
+    ) {
         let index = self.blobs.len();
         self.blobs.push(Blob {
             id: id.clone(),
@@ -278,6 +314,18 @@ impl Case {
         Ok(())
     }
 
+    // A short mapped span can come from a very large reconstruction buffer
+    // Only the retained range and exact identifiers belong to the paged Case
+    fn retained_ranges(&self, mut ranges: Vec<SourceRange>) -> Vec<SourceRange> {
+        if self.is_paged() {
+            for range in &mut ranges {
+                range.source.shrink_to_fit();
+            }
+            ranges.shrink_to_fit();
+        }
+        ranges
+    }
+
     /// Add one observation with checked source, blob, and detail references
     ///
     /// # Errors
@@ -290,6 +338,7 @@ impl Case {
         details: Value,
     ) -> Result<u64, EvidenceError> {
         let plan = self.plan_node(kind, blob, None, &ranges, &details)?;
+        let ranges = self.retained_ranges(ranges);
         self.admit_node_memory(kind, blob, &ranges, ranges.capacity(), &details)?;
         Ok(self.commit_node(kind, blob, ranges, details, plan))
     }
@@ -306,26 +355,12 @@ impl Case {
         let previous = self.nodes.get(index).ok_or(EvidenceError::InvalidNodeId)?;
         let previous_length = encoded_details_length(&previous.details)?;
         let next_length = encoded_details_length(&details)?;
-        if next_length > MAX_NODE_DETAILS_BYTES {
-            return Err(EvidenceError::NodeDetailsTooLarge {
-                length: next_length,
-                maximum: MAX_NODE_DETAILS_BYTES,
-            });
-        }
-        let total_length = self
-            .details_bytes
-            .checked_sub(previous_length)
-            .and_then(|length| length.checked_add(next_length))
-            .ok_or(EvidenceError::TotalDetailsTooLarge {
-                length: usize::MAX,
-                maximum: MAX_TOTAL_DETAILS_BYTES,
-            })?;
-        if total_length > MAX_TOTAL_DETAILS_BYTES {
-            return Err(EvidenceError::TotalDetailsTooLarge {
-                length: total_length,
-                maximum: MAX_TOTAL_DETAILS_BYTES,
-            });
-        }
+        let remaining = self.details_bytes.checked_sub(previous_length).ok_or(
+            EvidenceError::InconsistentResourceCount {
+                field: "details bytes",
+            },
+        )?;
+        let total_length = self.checked_details_total(remaining, next_length)?;
         let graph_change = if self.memory.is_some() {
             Some((
                 memory::value_bytes(&previous.details)?,
@@ -366,6 +401,7 @@ impl Case {
     ) -> Result<u64, EvidenceError> {
         let (blob_id, should_add, next_blob_bytes) = self.preflight_blob(bytes)?;
         let plan = self.plan_node(kind, Some(&blob_id), Some(&blob_id), &ranges, &details)?;
+        let ranges = self.retained_ranges(ranges);
         if should_add {
             self.prepare_blob_graph()?;
         }
@@ -397,10 +433,10 @@ impl Case {
         details: &Value,
     ) -> Result<NodePlan, EvidenceError> {
         validate_text(kind, MAX_NODE_KIND_BYTES, "node kind")?;
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.node_limit() {
             return Err(EvidenceError::QuotaExceeded {
                 field: "nodes",
-                maximum: MAX_NODES,
+                maximum: self.node_limit(),
             });
         }
         if let Some(blob_id) = blob
@@ -409,39 +445,10 @@ impl Case {
         {
             return Err(EvidenceError::MissingReference { kind: "blob" });
         }
-        if ranges.len() > MAX_NODE_RANGES {
-            return Err(EvidenceError::QuotaExceeded {
-                field: "node source ranges",
-                maximum: MAX_NODE_RANGES,
-            });
-        }
-        let total_ranges = self.range_count.checked_add(ranges.len()).ok_or(
-            EvidenceError::ArithmeticOverflow {
-                field: "source ranges",
-            },
-        )?;
-        if total_ranges > MAX_TOTAL_SOURCE_RANGES {
-            return Err(EvidenceError::QuotaExceeded {
-                field: "source ranges",
-                maximum: MAX_TOTAL_SOURCE_RANGES,
-            });
-        }
-        for range in ranges {
-            self.validate_range(range)?;
-        }
+        super::validate_range_count(kind, details, ranges.len())?;
+        let total_ranges = self.checked_range_total(self.range_count, ranges)?;
         let details_bytes = encoded_details_length(details)?;
-        let total_details_bytes = self.details_bytes.checked_add(details_bytes).ok_or(
-            EvidenceError::TotalDetailsTooLarge {
-                length: usize::MAX,
-                maximum: MAX_TOTAL_DETAILS_BYTES,
-            },
-        )?;
-        if total_details_bytes > MAX_TOTAL_DETAILS_BYTES {
-            return Err(EvidenceError::TotalDetailsTooLarge {
-                length: total_details_bytes,
-                maximum: MAX_TOTAL_DETAILS_BYTES,
-            });
-        }
+        let total_details_bytes = self.checked_details_total(self.details_bytes, details_bytes)?;
         let id = u64::try_from(self.nodes.len())
             .ok()
             .and_then(|count| count.checked_add(1))
@@ -490,51 +497,6 @@ impl Case {
         plan.id
     }
 
-    /// Add an evidence relation between existing graph nodes
-    ///
-    /// # Errors
-    /// Returns an error when an endpoint, string, or edge quota is invalid
-    pub fn add_edge(&mut self, edge: Edge) -> Result<(), EvidenceError> {
-        if self.edges.len() == MAX_EDGES {
-            return Err(EvidenceError::QuotaExceeded {
-                field: "edges",
-                maximum: MAX_EDGES,
-            });
-        }
-        if !self.has_node(edge.from) || !self.has_node(edge.to) {
-            return Err(EvidenceError::MissingReference { kind: "node" });
-        }
-        validate_text(&edge.relation, MAX_RELATION_BYTES, "edge relation")?;
-        validate_text(&edge.reason, MAX_REASON_BYTES, "edge reason")?;
-        let coarse_key = edge_index_key(&self.edge_hash, &edge, false);
-        let exact_key = edge_index_key(&self.edge_hash, &edge, true);
-        if self.memory.is_some() {
-            let new_index_entries = usize::from(!self.edge_index.contains_key(&coarse_key))
-                + usize::from(!self.edge_index.contains_key(&exact_key));
-            let payload = memory::edge_payload(&edge)?;
-            memory::grow_vec(&mut self.memory, &mut self.edges)?;
-            memory::grow_vec(&mut self.memory, &mut self.edge_links)?;
-            memory::grow_map_for(&mut self.memory, &mut self.edge_index, new_index_entries)?;
-            if let Some(memory) = &mut self.memory {
-                memory.reserve_graph(payload)?;
-            }
-        }
-        let position = self.edges.len();
-        let links = EdgeLinks {
-            coarse: self
-                .edge_index
-                .get(&coarse_key)
-                .map_or(0, |index| index + 1),
-            exact: self.edge_index.get(&exact_key).map_or(0, |index| index + 1),
-        };
-        self.edges.push(edge);
-        self.edge_links.push(links);
-        // Prior positions let rollback restore both lookup paths without cloning edge text
-        self.edge_index.insert(coarse_key, position);
-        self.edge_index.insert(exact_key, position);
-        Ok(())
-    }
-
     /// Add a bounded case-level limitation statement, deduplicating exact repeats
     ///
     /// # Errors
@@ -555,6 +517,32 @@ impl Case {
             memory.reserve_graph(limitation.len())?;
         }
         self.limitations.push(limitation.to_owned());
+        Ok(())
+    }
+
+    // Restore every validated observation in order, including duplicate
+    // statements from serialized cases. Interactive additions deduplicate
+    pub(in crate::evidence) fn restore_limitation(
+        &mut self,
+        limitation: std::borrow::Cow<'_, str>,
+    ) -> Result<(), EvidenceError> {
+        if self.memory.is_some() {
+            memory::grow_vec(&mut self.memory, &mut self.limitations)?;
+            if let Some(memory) = &mut self.memory {
+                memory.reserve_graph(limitation.len())?;
+            }
+        } else {
+            self.limitations
+                .try_reserve(1)
+                .map_err(|_| EvidenceError::AllocationFailed {
+                    field: "snapshot limitations",
+                })?;
+        }
+        let value = limitation.into_owned();
+        if let Some(memory) = &mut self.memory {
+            memory.reserve_graph(value.capacity() - value.len())?;
+        }
+        self.limitations.push(value);
         Ok(())
     }
 

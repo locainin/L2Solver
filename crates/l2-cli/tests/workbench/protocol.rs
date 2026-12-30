@@ -295,6 +295,47 @@ fn shared_owner_unique_direction_context() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[test]
+fn duplicate_sessions_across_pages_remain_unresolved() -> Result<(), Box<dyn Error>> {
+    let mut case = lineage_case(true)?;
+    let args = protocol_sample_args(&message_ids(&case)?);
+    let links = case
+        .edges()?
+        .iter()
+        .filter(|edge| {
+            case.node(edge.from)
+                .is_some_and(|node| node.kind == "tcp_episode")
+        })
+        .map(Edge::from)
+        .collect::<Vec<_>>();
+    assert_eq!(links.len(), 4);
+    // Each direction has one original session link and another on a later page
+    for link in links.iter().cycle().take(1_024) {
+        case.add_edge(link.clone())?;
+    }
+    let output = run(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        &case.to_json()?,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let samples = report
+        .get("samples")
+        .and_then(Value::as_array)
+        .ok_or("missing protocol samples")?;
+    assert_eq!(samples.len(), 4);
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample.get("context") == Some(&Value::Null))
+    );
+    Ok(())
+}
+
 fn contextual_runs(messages: &[(u64, &str, &[u8])]) -> Result<Case, Box<dyn Error>> {
     let source_bytes = messages
         .iter()

@@ -203,10 +203,12 @@ fn stage_report(
         _ => None,
     });
     let work_bytes = report.work_bytes;
-    let constraints_satisfied = report
-        .constraints
-        .iter()
-        .all(|constraint| constraint.status == ConstraintStatus::Satisfied);
+    // An empty constraint list must not certify retained fallback bytes
+    let constraints_satisfied = execution == StagedExecution::Completed
+        && report
+            .constraints
+            .iter()
+            .all(|constraint| constraint.status == ConstraintStatus::Satisfied);
     let operand_nodes = report_operand_nodes(&report)?;
     let receipt_data = DecodeReceipt {
         input_node,

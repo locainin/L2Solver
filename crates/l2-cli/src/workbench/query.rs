@@ -7,7 +7,7 @@ mod presentation;
 use super::{try_admit_json_bytes, visit};
 use crate::arguments::OutputFormat;
 use l2_workbench::{
-    evidence::{Case, Edge, MAX_LIMITATIONS, Source},
+    evidence::{Case, Edge, MAX_LIMITATIONS, RetainedEdge, Source},
     query::{Selector, select},
 };
 use model::{QueryReport, ScopedMatch};
@@ -96,24 +96,39 @@ impl Collection {
                 self.omitted_limitation_occurrences += 1;
             }
         }
-        // Build the per-page edge index lazily only when a match can still be retained
-        let mut edges: Option<HashMap<u64, Vec<&Edge>>> = None;
-        for evidence in select(case, selector) {
-            if page.primary.is_some_and(|(first, last)| {
-                !evidence.packet_numbers.is_empty()
-                    && !evidence
+        let mut selected = select(case, selector)?;
+        if let Some((first, last)) = page.primary {
+            let primary = u64::from(first)..=u64::from(last);
+            selected.retain(|evidence| {
+                evidence.packet_numbers.is_empty()
+                    || evidence
                         .packet_numbers
                         .iter()
-                        .any(|number| (u64::from(first)..=u64::from(last)).contains(number))
-            }) {
-                continue;
-            }
-            self.matched_nodes += 1;
+                        .any(|number| primary.contains(number))
+            });
+        }
+        self.matched_nodes += selected.len();
+        let remaining = max_report_bytes - self.bytes;
+        if selected.is_empty() || self.matches.len() == maximum || remaining < 2 {
+            return Ok(());
+        }
+
+        // Measure links without copying them. A large omitted match must not
+        // consume the space or count available for later, smaller matches
+        let mut costs: HashMap<_, _> = selected.iter().map(|item| (item.node_id, 0)).collect();
+        measure_relations(case, &mut costs, remaining)?;
+        let mut admitted = HashMap::new();
+        for evidence in selected {
             let remaining = max_report_bytes - self.bytes;
             if self.matches.len() == maximum || remaining < 2 {
-                continue;
+                break;
             }
-            let edge_index = edges.get_or_insert_with(|| index_edges(case));
+            let relation_bytes = costs
+                .get(&evidence.node_id)
+                .ok_or("missing relation cost")?;
+            let Some(allowance) = remaining.checked_sub(*relation_bytes) else {
+                continue;
+            };
             let node = case
                 .node(evidence.node_id)
                 .ok_or("query selected a missing saved node")?;
@@ -121,31 +136,76 @@ impl Collection {
                 page: page.path.map(str::to_owned),
                 blob: node.blob.clone(),
                 details: node.details.clone(),
-                relations: edge_index
-                    .get(&node.id)
-                    .into_iter()
-                    .flatten()
-                    .map(|edge| (*edge).clone())
-                    .collect(),
+                relations: Vec::new(),
                 packet_filters: packets::filters(&evidence.source_ranges),
                 evidence,
             };
-            if let Some(written) = try_admit_json_bytes(&result, remaining, "query match")? {
-                self.bytes += written;
+            if let Some(written) = try_admit_json_bytes(&result, allowance, "query match")? {
+                self.bytes += written + relation_bytes;
+                if *relation_bytes > 0 {
+                    admitted.insert(node.id, self.matches.len());
+                }
                 self.matches.push(result);
             }
+        }
+        if !admitted.is_empty() {
+            retain_relations(case, &admitted, &mut self.matches)?;
         }
         Ok(())
     }
 }
 
-fn index_edges(case: &Case) -> HashMap<u64, Vec<&Edge>> {
-    let mut edges: HashMap<u64, Vec<&Edge>> = HashMap::new();
-    for edge in case.edges() {
-        edges.entry(edge.from).or_default().push(edge);
-        if edge.from != edge.to {
-            edges.entry(edge.to).or_default().push(edge);
+fn endpoints(edge: &RetainedEdge) -> impl Iterator<Item = u64> {
+    std::iter::once(edge.from).chain((edge.from != edge.to).then_some(edge.to))
+}
+
+fn measure_relations(
+    case: &Case,
+    costs: &mut HashMap<u64, usize>,
+    maximum: usize,
+) -> Result<(), Box<dyn Error>> {
+    for page in case.edge_pages(0, None) {
+        for edge in page?.iter() {
+            let mut measured = None;
+            for id in endpoints(edge) {
+                let Some(cost) = costs.get_mut(&id).filter(|cost| **cost < maximum) else {
+                    continue;
+                };
+                // The empty array brackets are already charged by ScopedMatch
+                let size = if let Some(size) = measured {
+                    size
+                } else {
+                    let size =
+                        try_admit_json_bytes(edge, maximum, "query relation")?.unwrap_or(maximum);
+                    measured = Some(size);
+                    size
+                };
+                *cost = cost
+                    .saturating_add(usize::from(*cost != 0))
+                    .saturating_add(size);
+            }
         }
     }
-    edges
+    Ok(())
+}
+
+fn retain_relations(
+    case: &Case,
+    admitted: &HashMap<u64, usize>,
+    matches: &mut [ScopedMatch],
+) -> Result<(), Box<dyn Error>> {
+    for page in case.edge_pages(0, None) {
+        for edge in page?.iter() {
+            for id in endpoints(edge) {
+                if let Some(&index) = admitted.get(&id) {
+                    matches
+                        .get_mut(index)
+                        .ok_or("missing admitted match")?
+                        .relations
+                        .push(Edge::from(edge));
+                }
+            }
+        }
+    }
+    Ok(())
 }

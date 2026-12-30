@@ -224,7 +224,7 @@ fn assert_final_handoff_receipt(
     expected: &[u8],
 ) -> TestResult {
     let selected: Vec<_> = case
-        .edges()
+        .edges()?
         .iter()
         .filter(|e| e.from == report_id && e.relation == "record_schema_selected_from")
         .map(|e| e.to)
@@ -271,7 +271,7 @@ fn assert_final_handoff_receipt(
     }));
     for &fid in frame_ids {
         assert!(
-            case.edges()
+            case.edges()?
                 .iter()
                 .any(|e| e.from == rid && e.to == fid && e.relation == "record_assembly")
         );

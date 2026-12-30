@@ -180,7 +180,7 @@ fn forged_zip_and_der_structures_rejected() -> TestResult {
             "parsed_as",
             EvidenceStatus::Observed,
         )?;
-        assert_observed_edge(&case, input, forged, "parsed_as");
+        assert_observed_edge(&case, input, forged, "parsed_as")?;
         ExportRun::ok(&case)?.assert_empty(false)?;
 
         // Reference mismatch

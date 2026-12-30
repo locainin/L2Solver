@@ -73,7 +73,7 @@ pub(super) fn add(
         }
         samples.push(sample);
     }
-    let episodes = packet_episodes(context);
+    let episodes = packet_episodes(context)?;
     let mut members = Vec::with_capacity(groups.len());
     for (key, samples) in groups {
         let series_id = series(context, &key, &samples)?;
@@ -215,7 +215,7 @@ fn series(
     Ok(id)
 }
 
-fn packet_episodes(context: &Context<'_>) -> HashMap<u32, BTreeSet<u64>> {
+fn packet_episodes(context: &Context<'_>) -> std::io::Result<HashMap<u32, BTreeSet<u64>>> {
     let episode_ids: HashSet<_> = context
         .case
         .nodes()
@@ -229,15 +229,17 @@ fn packet_episodes(context: &Context<'_>) -> HashMap<u32, BTreeSet<u64>> {
         .map(|(packet, node)| (*node, *packet))
         .collect();
     let mut memberships: HashMap<u32, BTreeSet<u64>> = HashMap::new();
-    for edge in context.case.edges() {
-        if edge.relation != "supports" || !episode_ids.contains(&edge.to) {
-            continue;
-        }
-        if let Some(packet) = packets_by_node.get(&edge.from) {
-            memberships.entry(*packet).or_default().insert(edge.to);
+    for page in context.case.edge_pages(0, None) {
+        for edge in page?.iter() {
+            if edge.relation != "supports" || !episode_ids.contains(&edge.to) {
+                continue;
+            }
+            if let Some(packet) = packets_by_node.get(&edge.from) {
+                memberships.entry(*packet).or_default().insert(edge.to);
+            }
         }
     }
-    memberships
+    Ok(memberships)
 }
 
 fn endpoint_cohorts(

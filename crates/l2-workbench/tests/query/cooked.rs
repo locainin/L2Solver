@@ -20,7 +20,7 @@ fn cooked_tcp_packet_filters_match_the_original_frame_bytes() -> Result<(), Box<
             "dport=9000",
             "field.ip.proto=6",
         ])?;
-        let matches = select(&result.case, &selector);
+        let matches = select(&result.case, &selector)?;
         assert_eq!(matches.len(), 1, "link type {version}");
         assert_eq!(
             matches
@@ -67,7 +67,7 @@ fn cooked_ipv6_udp_filters_use_the_network_payload() -> Result<(), Box<dyn Error
             "field.ipv6.nxt=17",
         ])?;
         assert_eq!(
-            select(&result.case, &selector).len(),
+            select(&result.case, &selector)?.len(),
             1,
             "link type {version}"
         );
@@ -94,8 +94,8 @@ fn cooked_filters_use_bytes_instead_of_saved_address_claims() -> Result<(), Box<
     )?;
     let actual = Selector::parse(&["kind=packet", "src=192.0.2.1", "proto=tcp", "dport=9000"])?;
     let claimed = Selector::parse(&["kind=packet", "src=203.0.113.77"])?;
-    assert_eq!(select(&case, &actual).len(), 1);
-    assert_eq!(select(&case, &claimed).len(), 0);
+    assert_eq!(select(&case, &actual)?.len(), 1);
+    assert_eq!(select(&case, &claimed)?.len(), 0);
     Ok(())
 }
 
@@ -115,12 +115,12 @@ fn cooked_ip_header_remains_searchable_when_transport_bytes_are_truncated()
         let header = Selector::parse(&["kind=packet", "src=192.0.2.1", "proto=tcp"])?;
         let transport = Selector::parse(&["kind=packet", "dport=9000"])?;
         assert_eq!(
-            select(&result.case, &header).len(),
+            select(&result.case, &header)?.len(),
             1,
             "link type {version}"
         );
         assert!(
-            select(&result.case, &transport).is_empty(),
+            select(&result.case, &transport)?.is_empty(),
             "link type {version}"
         );
     }
@@ -145,7 +145,7 @@ fn opaque_and_truncated_cooked_frames_do_not_match_ip_filters() -> Result<(), Bo
         let result = cooked_analysis::case(vec![opaque, truncated])?;
         let selector = Selector::parse(&["kind=packet", "src=192.0.2.1"])?;
         assert!(
-            select(&result.case, &selector).is_empty(),
+            select(&result.case, &selector)?.is_empty(),
             "link type {version}"
         );
     }

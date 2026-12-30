@@ -1,10 +1,11 @@
 //! Write one Case using bounded shared strings and compact graph references
 
-use super::super::{Case, SourceRange, record::RecordRef};
+use super::super::{Case, DiskGraph, SourceRange, record::RecordRef};
+use super::view::{Section, View};
 use super::{
     PublishedCaseUsage,
-    canonical::{BlobRecords, CanonicalRecord, HASH_DOMAIN, Metadata, PLACEHOLDER},
-    format::{Counts, HeaderRef, MAX_DICTIONARY_BYTES, MAX_STRINGS, VERSION},
+    canonical::{BlobRecords, CanonicalRecord, HASH_DOMAIN, PLACEHOLDER},
+    format::{HeaderRef, MAX_DICTIONARY_BYTES, MAX_STRINGS, VERSION},
     runs::next_run,
     scratch::Scratch,
 };
@@ -38,20 +39,54 @@ pub fn write_published_case<W: Write>(
     writer: W,
     budget: Option<&MemoryBudget>,
 ) -> io::Result<PublishedCaseUsage> {
+    publish(View::Memory(case), None, scope, ordinal, writer, budget)
+}
+
+impl DiskGraph {
+    /// Verify and publish one pinned graph with the same identity as an in-memory Case
+    ///
+    /// # Errors
+    /// Returns an error for damaged evidence, an oversized reference table,
+    /// invalid receipt JSON, insufficient working memory or a write failure
+    pub fn write_published_case(
+        &self,
+        scope: &Value,
+        ordinal: u64,
+        writer: impl Write,
+        budget: Option<&MemoryBudget>,
+    ) -> io::Result<PublishedCaseUsage> {
+        // Cover the SQLite cache, one decoded page and the conversion buffers
+        let workspace = Scratch::new(budget)?;
+        workspace.grow(4 * 1024 * 1024)?;
+        self.verified_snapshot(|limit| {
+            publish(View::Disk(self), limit, scope, ordinal, writer, budget)
+        })
+    }
+}
+
+fn publish(
+    case: View<'_>,
+    blob_limit: Option<usize>,
+    scope: &Value,
+    ordinal: u64,
+    writer: impl Write,
+    budget: Option<&MemoryBudget>,
+) -> io::Result<PublishedCaseUsage> {
     if ordinal == 0 {
         return Err(io::Error::other("evidence ordinal must be one-based"));
     }
     let scratch = Scratch::new(budget)?;
-    let blobs = BlobRecords::new(case, &scratch)?;
+    let (counts, metadata) = case.header(blob_limit)?;
+    let blobs = BlobRecords::new(case, counts.blobs, &scratch)?;
     let canonical = CanonicalRecord {
         case_id: PLACEHOLDER,
         scope,
-        metadata: Metadata::of(case),
-        sources: case.sources(),
-        blobs,
-        nodes: case.nodes(),
-        edges: case.edges(),
-        limitations: case.limitations(),
+        metadata,
+        sources: Section(|| case.sources()),
+        blobs: &blobs,
+        nodes: super::receipts::LogicalNodes(case, &blobs.index),
+        edges: Section(|| case.edges()),
+        limitations: Section(|| case.limitations()),
     };
     let mut hash = Sha256Writer::new();
     // The ordinal preserves identity when equal Cases are selected more than once
@@ -63,15 +98,17 @@ pub fn write_published_case<W: Write>(
 
     let dictionary = build_dictionary(case, &scratch)?;
     let mut output = BoundedWriter::new(writer, u64::MAX);
-    write_graph(
-        &mut output,
-        case,
-        &canonical,
+    let header = HeaderRef {
+        version: VERSION,
+        case_id: &case_id,
         ordinal,
-        &case_id,
-        &dictionary,
-    )
-    .map_err(|error| scratch.error(error))?;
+        scope,
+        metadata: &canonical.metadata,
+        strings: &dictionary.values,
+        counts,
+    };
+    write_graph(&mut output, case, canonical.blobs, &header, &dictionary)
+        .map_err(|error| scratch.error(error))?;
     scratch.check()?;
     Ok(PublishedCaseUsage {
         case_id,
@@ -79,27 +116,34 @@ pub fn write_published_case<W: Write>(
     })
 }
 
-fn build_dictionary<'a>(case: &'a Case, scratch: &Scratch) -> io::Result<Dictionary<'a>> {
-    // Borrow existing strings so the dictionary does not duplicate graph contents
+fn build_dictionary(case: View<'_>, scratch: &Scratch) -> io::Result<Dictionary> {
+    // Dictionary entries must survive the page that first introduced them
     let mut dictionary = Dictionary::default();
     // Keep graph kinds and relationship text ahead of less frequently repeated details
-    for node in case.nodes() {
-        dictionary.add(&node.kind, scratch)?;
+    for page in case.nodes() {
+        for node in page?.iter() {
+            dictionary.add(&node.kind, scratch)?;
+        }
     }
-    for edge in case.edges() {
-        dictionary.add(&edge.relation, scratch)?;
-        dictionary.add(&edge.reason, scratch)?;
+    for page in case.edges() {
+        for edge in page?.iter() {
+            dictionary.add(&edge.relation, scratch)?;
+            dictionary.add(&edge.reason, scratch)?;
+        }
     }
-    for node in case.nodes() {
-        if let Value::Object(fields) = &node.details {
-            for (key, value) in fields {
-                dictionary.add(key, scratch)?;
-                if let Value::String(text) = value {
-                    // Digests are usually unique and would crowd useful shared descriptions out
-                    if !(text.starts_with("sha256:")
-                        || text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                    {
-                        dictionary.add(text, scratch)?;
+    for page in case.nodes() {
+        for node in page?.iter() {
+            if let Value::Object(fields) = &node.details {
+                for (key, value) in fields {
+                    dictionary.add(key, scratch)?;
+                    if let Value::String(text) = value {
+                        // Digests are usually unique and would crowd useful shared descriptions out
+                        if !(text.starts_with("sha256:")
+                            || text.len() == 64
+                                && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                        {
+                            dictionary.add(text, scratch)?;
+                        }
                     }
                 }
             }
@@ -110,90 +154,83 @@ fn build_dictionary<'a>(case: &'a Case, scratch: &Scratch) -> io::Result<Diction
 
 fn write_graph<W: Write>(
     output: &mut BoundedWriter<W>,
-    case: &Case,
-    canonical: &CanonicalRecord<'_>,
-    ordinal: u64,
-    case_id: &str,
-    dictionary: &Dictionary<'_>,
+    case: View<'_>,
+    blobs: &BlobRecords<'_>,
+    header: &HeaderRef<'_>,
+    dictionary: &Dictionary,
 ) -> io::Result<()> {
-    let counts = Counts {
-        sources: case.sources().len(),
-        blobs: case.blobs().len(),
-        nodes: case.nodes().len(),
-        edges: case.edges().len(),
-        limitations: case.limitations().len(),
-    };
-    let header = HeaderRef {
-        version: VERSION,
-        case_id,
-        ordinal,
-        scope: canonical.scope,
-        metadata: &canonical.metadata,
-        strings: &dictionary.values,
-        counts,
-    };
-    write_record(output, "header", &header)?;
-    for source in case.sources() {
-        write_record(output, "source", source)?;
+    write_record(output, "header", header)?;
+    for page in case.sources() {
+        for source in page?.iter() {
+            write_record(output, "source", source)?;
+        }
     }
-    for blob in canonical.blobs.iter() {
-        write_record(output, "blob", &blob.normalized())?;
+    for blob in blobs.iter() {
+        write_record(output, "blob", &blob?.normalized())?;
     }
-    for node in case.nodes() {
-        let ranges = Ranges {
-            values: &node.ranges,
-            case,
-        };
-        // Case already indexes blob IDs in their stable serialization order
-        let blob = node
-            .blob
-            .as_deref()
-            .map(|id| {
-                case.blob_position(id)
-                    .ok_or_else(|| io::Error::other("missing node blob"))
-            })
-            .transpose()?;
-        let record = (
-            node.id,
-            dictionary.reference(&node.kind),
-            blob,
-            ranges,
-            DetailsRef::new(&node.details, dictionary, node.blob.as_deref()),
-        );
-        write_record(output, "node", &record)?;
+    for page in case.nodes() {
+        for node in page?.iter() {
+            let ranges = Ranges {
+                values: &node.ranges,
+                case,
+            };
+            let blob = node
+                .blob
+                .as_deref()
+                .map(|id| case.blob_position(id))
+                .transpose()?;
+            let report = blobs.index.report(node.blob.as_deref())?;
+            let logical_id = report
+                .as_deref()
+                .map(|entry| entry.id.as_str())
+                .or(node.blob.as_deref());
+            let record = (
+                node.id,
+                dictionary.reference(&node.kind),
+                blob,
+                ranges,
+                DetailsRef::new(&node.details, dictionary, logical_id),
+            );
+            write_record(output, "node", &record)?;
+        }
     }
-    let mut edges = case.edges();
-    while let Some((edge, rest)) = edges.split_first() {
-        // Encode only consecutive identical descriptions and keep every edge position
-        if let Some(run) = next_run(edges) {
+    for page in case.edges() {
+        let page = page?;
+        let mut edges = page.as_ref();
+        while let Some((edge, rest)) = edges.split_first() {
+            // Encode only consecutive identical descriptions and keep every edge position
+            if let Some(run) = next_run(edges) {
+                let record = (
+                    edge.from,
+                    edge.to,
+                    run.from_step,
+                    run.to_step,
+                    run.length,
+                    dictionary.reference(&edge.relation),
+                    edge.status,
+                    dictionary.reference(&edge.reason),
+                );
+                write_record(output, "edge_run", &record)?;
+                edges = edges
+                    .get(run.length..)
+                    .ok_or_else(|| io::Error::other("invalid evidence edge run"))?;
+                continue;
+            }
             let record = (
                 edge.from,
                 edge.to,
-                run.from_step,
-                run.to_step,
-                run.length,
                 dictionary.reference(&edge.relation),
                 edge.status,
                 dictionary.reference(&edge.reason),
             );
-            write_record(output, "edge_run", &record)?;
-            edges = edges
-                .get(run.length..)
-                .ok_or_else(|| io::Error::other("invalid evidence edge run"))?;
-            continue;
+            write_record(output, "edge", &record)?;
+            edges = rest;
         }
-        let record = (
-            edge.from,
-            edge.to,
-            dictionary.reference(&edge.relation),
-            edge.status,
-            dictionary.reference(&edge.reason),
-        );
-        write_record(output, "edge", &record)?;
-        edges = rest;
     }
-    for limitation in case.limitations() {
-        write_record(output, "limitation", limitation)?;
+    for page in case.limitations() {
+        for limitation in page?.iter() {
+            write_record(output, "limitation", limitation)?;
+        }
     }
     output.write_all(b"{\"record\":\"end\"}\n")?;
     Ok(())
@@ -209,14 +246,14 @@ fn write_record<W: Write, T: Serialize + ?Sized>(
 }
 
 #[derive(Default)]
-struct Dictionary<'a> {
-    indexes: HashMap<&'a str, usize>,
-    values: Vec<&'a str>,
+struct Dictionary {
+    indexes: HashMap<String, usize>,
+    values: Vec<String>,
     bytes: usize,
 }
 
-impl<'a> Dictionary<'a> {
-    fn add(&mut self, value: &'a str, scratch: &Scratch) -> io::Result<()> {
+impl Dictionary {
+    fn add(&mut self, value: &str, scratch: &Scratch) -> io::Result<()> {
         if self.indexes.contains_key(value) || self.values.len() == MAX_STRINGS {
             return Ok(());
         }
@@ -227,16 +264,16 @@ impl<'a> Dictionary<'a> {
             return Ok(());
         }
         // Budget pressure fails the Case so retention cannot depend on worker timing
-        scratch.grow(256)?;
+        scratch.grow(256 + 2 * value.len() as u64)?;
         self.indexes.try_reserve(1).map_err(io::Error::other)?;
         self.values.try_reserve(1).map_err(io::Error::other)?;
-        self.indexes.insert(value, self.values.len());
-        self.values.push(value);
+        self.indexes.insert(value.to_owned(), self.values.len());
+        self.values.push(value.to_owned());
         self.bytes = next;
         Ok(())
     }
 
-    fn reference(&self, value: &'a str) -> TextRef<'a> {
+    fn reference<'a>(&self, value: &'a str) -> TextRef<'a> {
         self.indexes
             .get(value)
             .copied()
@@ -274,7 +311,7 @@ impl Serialize for DetailsRef<'_> {
 }
 
 impl<'a> DetailsRef<'a> {
-    fn new(value: &'a Value, dictionary: &'a Dictionary<'a>, blob: Option<&'a str>) -> Self {
+    fn new(value: &'a Value, dictionary: &'a Dictionary, blob: Option<&'a str>) -> Self {
         match value {
             Value::Object(fields) => Self::Object(DetailEntries {
                 fields,
@@ -288,7 +325,7 @@ impl<'a> DetailsRef<'a> {
 
 struct DetailEntries<'a> {
     fields: &'a serde_json::Map<String, Value>,
-    dictionary: &'a Dictionary<'a>,
+    dictionary: &'a Dictionary,
     digest: Option<&'a str>,
 }
 
@@ -313,7 +350,7 @@ impl Serialize for DetailEntries<'_> {
 
 struct Ranges<'a> {
     values: &'a [SourceRange],
-    case: &'a Case,
+    case: View<'a>,
 }
 
 impl Serialize for Ranges<'_> {
@@ -323,7 +360,7 @@ impl Serialize for Ranges<'_> {
             let index = self
                 .case
                 .source_position(&range.source)
-                .ok_or_else(|| serde::ser::Error::custom("missing evidence source"))?;
+                .map_err(serde::ser::Error::custom)?;
             sequence.serialize_element(&(index, range.packet, range.offset, range.length))?;
         }
         sequence.end()

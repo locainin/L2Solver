@@ -3,7 +3,7 @@
 use crate::{
     carrier::Ambiguity,
     derivation::{self, BitRemainder, Constraint},
-    evidence::SourceRange,
+    evidence::{ByteMapping, SourceRange},
 };
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
@@ -39,6 +39,15 @@ pub struct DiscoveryMapping {
     pub offset: usize,
     /// Exact byte interval in a retained source
     pub range: SourceRange,
+}
+
+impl From<DiscoveryMapping> for ByteMapping {
+    fn from(mapping: DiscoveryMapping) -> Self {
+        Self {
+            offset: mapping.offset,
+            range: mapping.range,
+        }
+    }
 }
 
 /// Reset behavior used while gathering selected bits
@@ -395,6 +404,7 @@ pub struct DiscoveryReport {
 /// A bounded, explicit discovery request or source-evidence failure
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DiscoveryError {
+    RelationshipStorage,
     InvalidPlan(&'static str),
     InvalidSelection,
     AllocationFailed,
@@ -462,6 +472,9 @@ impl fmt::Display for DiscoveryError {
                 formatter,
                 "packet node {node_id} has no complete, unfragmented TCP or UDP payload"
             ),
+            Self::RelationshipStorage => {
+                formatter.write_str("could not read evidence relationships")
+            }
             Self::ResultStore(reason) => {
                 write!(formatter, "discovery result store failed: {reason}")
             }
