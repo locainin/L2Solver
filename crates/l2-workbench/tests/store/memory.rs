@@ -4,6 +4,47 @@ use l2_workbench::{
     reconstruction::Limits,
 };
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn paged_native_policy_reaches_flows_pages_and_cohorts_only_when_selected() -> TestResult {
+    use l2_workbench::evidence::{Case, MAX_NODES};
+
+    let (_dir, mut store) = temp_store()?;
+    let source = ingest_frames(
+        &mut store,
+        "paged.pcap",
+        &[
+            frames::tcp_ports(false, (40_000, 8_000), 100, 2, b"first")?,
+            frames::tcp_ports(false, (40_000, 8_000), 106, 0x10, b"continued")?,
+            frames::tcp_ports(false, (41_000, 8_000), 200, 2, b"second")?,
+        ],
+    )?;
+    let flow = flow_id(&store, &source.source_id, 1)?;
+    let budget = MemoryBudget::new(4 << 20);
+    store.set_memory_budget(budget.clone())?;
+    for expected in [MAX_NODES, Case::MAX_PAGED_NODES] {
+        if expected == Case::MAX_PAGED_NODES {
+            store.enable_paged_cases();
+        }
+        assert_eq!(store.investigate_flow(flow)?.case.node_limit(), expected);
+        let mut pages = 0;
+        store.visit_flow_pages_after_prefix(flow, 1, Limits::default(), |page| {
+            assert_eq!(page.result.case.node_limit(), expected);
+            pages += 1;
+            Ok(())
+        })?;
+        let mut cohorts = 0;
+        store.visit_ip_pair_cohort_analyses(Limits::default(), |cohort| {
+            assert_eq!(cohort.result.case.node_limit(), expected);
+            cohorts += 1;
+            Ok(())
+        })?;
+        assert_eq!((pages, cohorts), (1, 1));
+        assert_eq!(budget.snapshot()?.used_bytes, 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn indexed_flow_pages_and_cohorts_use_shared_case_budget() -> TestResult {
     // Single flow investigation

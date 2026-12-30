@@ -19,6 +19,7 @@ pub struct Store {
     pub(super) directory: paths::Directory,
     pub(super) sources: paths::Directory,
     pub(super) memory_budget: Option<MemoryBudget>,
+    paged_cases: bool,
 }
 
 impl Store {
@@ -47,6 +48,7 @@ impl Store {
             directory,
             sources,
             memory_budget: None,
+            paged_cases: false,
         })
     }
 
@@ -73,7 +75,22 @@ impl Store {
             directory,
             sources,
             memory_budget: None,
+            paged_cases: false,
         })
+    }
+
+    /// Opt this extraction handle into paged native Cases on 64-bit platforms
+    ///
+    /// Opening a Store always starts in legacy mode. This policy is never read
+    /// from the capture, the index or a previously cached Case
+    pub const fn enable_paged_cases(&mut self) {
+        self.paged_cases = cfg!(target_pointer_width = "64");
+    }
+
+    /// Whether subsequent investigations may use the paged Case policy
+    #[must_use]
+    pub const fn paged_cases_enabled(&self) -> bool {
+        self.paged_cases
     }
 
     /// Attach the shared budget used by subsequently constructed evidence Cases

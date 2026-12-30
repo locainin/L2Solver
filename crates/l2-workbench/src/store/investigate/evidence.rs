@@ -2,7 +2,7 @@ use crate::{
     evidence::{FLOW_SELECTION_KIND, FLOW_SELECTION_PREDICATE},
     investigation::BuildResult,
     reconstruction::{RecordRetentionLimit, RecordRetentionStatus},
-    store::{Result, Source, invalid},
+    store::{Result, Source, Store, invalid},
 };
 use serde::Serialize;
 
@@ -31,15 +31,16 @@ struct FlowSelectionReceipt<'a> {
     flow_contributions: &'a [FlowContribution],
 }
 
-pub(super) fn initial_store_case(
-    source: &Source,
-    budget: Option<&crate::job::MemoryBudget>,
-) -> Result<BuildResult> {
-    let case = if let Some(budget) = budget {
+pub(super) fn initial_store_case(source: &Source, store: &Store) -> Result<BuildResult> {
+    let mut case = if let Some(budget) = store.memory_budget() {
         crate::evidence::Case::with_memory_budget(budget)?
     } else {
         crate::evidence::Case::new()
     };
+    // Native collection and selection receipts are the first nodes in this Case
+    if store.paged_cases_enabled() {
+        case.enable_paged_relationships();
+    }
     let mut result = BuildResult {
         case,
         complete: true,

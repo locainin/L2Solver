@@ -101,7 +101,7 @@ impl Store {
             frames_seen: selection.source.packets,
         };
         // Preserve required scope and collection receipts before optional packet analysis
-        let mut initial = initial_store_case(&selection.source, self.memory_budget())?;
+        let mut initial = initial_store_case(&selection.source, self)?;
         add_flow_evidence(
             &mut initial,
             &FlowEvidence {

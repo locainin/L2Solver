@@ -2,7 +2,10 @@ use super::{
     Flow, FlowCohortAnalysis, FlowCohortCoverage, Result, Store, invalid,
     investigate::capture_summary_retained_records,
 };
-use crate::reconstruction::{Limits, Reconstructor};
+use crate::{
+    investigation::BuildResult,
+    reconstruction::{Limits, Reconstructor},
+};
 use rusqlite::params;
 
 const PAIR_SPOOL_SQL: &str = "DROP TABLE IF EXISTS temp.l2_workbench_ip_pair_groups;
@@ -123,10 +126,33 @@ impl Store {
         limits: Limits,
         mut visitor: impl FnMut(FlowCohortAnalysis) -> Result<()>,
     ) -> Result<FlowCohortCoverage> {
+        self.visit_ip_pair_cohort_analyses_with_replay(
+            limits,
+            |_, _, _| Ok(None::<(_, _, ())>),
+            |analysis, _| visitor(analysis),
+        )
+    }
+
+    /// Check an exact cohort selection before constructing its native Case
+    ///
+    /// The replay callback receives ordered members, split status and record count.
+    /// It may supply a previously verified result, retained count and visitor state.
+    /// The packet map is always derived from the current index
+    ///
+    /// # Errors
+    /// Rejects invalid selections, inconsistent counts, source changes and visitor errors
+    pub fn visit_ip_pair_cohort_analyses_with_replay<T>(
+        &self,
+        limits: Limits,
+        mut replay: impl FnMut(&[Flow], bool, u64) -> Result<Option<(BuildResult, u64, T)>>,
+        mut visitor: impl FnMut(FlowCohortAnalysis, Option<T>) -> Result<()>,
+    ) -> Result<FlowCohortCoverage> {
         Reconstructor::with_limits(limits)?;
         // Temporary tables keep capture-wide grouping and member summaries off the heap
         self.prepare_pair_keys()?;
-        let result = self.visit_prepared_pair_analyses(limits, &mut visitor);
+        let result = self.visit_prepared_pair_analyses(limits, &mut |chunk, split, coverage| {
+            self.analyze_chunk(chunk, split, limits, coverage, &mut replay, &mut visitor)
+        });
         let cleanup = self.connection.execute_batch(
             "DROP TABLE temp.l2_workbench_ip_pair_groups; DROP TABLE temp.l2_workbench_flow_stats;",
         );
@@ -140,7 +166,7 @@ impl Store {
     fn visit_prepared_pair_analyses(
         &self,
         limits: Limits,
-        visitor: &mut impl FnMut(FlowCohortAnalysis) -> Result<()>,
+        visitor: &mut impl FnMut(Chunk, bool, &mut FlowCohortCoverage) -> Result<(u64, bool)>,
     ) -> Result<FlowCohortCoverage> {
         let mut coverage = FlowCohortCoverage::default();
         let mut previous_pair_id = 0_i64;
@@ -164,7 +190,7 @@ impl Store {
         split: bool,
         limits: Limits,
         coverage: &mut FlowCohortCoverage,
-        visitor: &mut impl FnMut(FlowCohortAnalysis) -> Result<()>,
+        visitor: &mut impl FnMut(Chunk, bool, &mut FlowCohortCoverage) -> Result<(u64, bool)>,
     ) -> Result<(u64, bool)> {
         let mut cursor = None;
         let mut retained = 0_u64;
@@ -179,8 +205,7 @@ impl Store {
             if chunk.flows.len() == 1 {
                 coverage.singleton_chunks_skipped = add(coverage.singleton_chunks_skipped, 1)?;
             } else if !chunk.flows.is_empty() {
-                let (chunk_retained, chunk_complete) =
-                    self.analyze_chunk(chunk, split, limits, coverage, visitor)?;
+                let (chunk_retained, chunk_complete) = visitor(chunk, split, coverage)?;
                 retained = add(retained, chunk_retained)?;
                 complete &= chunk_complete;
             }
@@ -191,20 +216,29 @@ impl Store {
         Ok((retained, complete && retained == pair.records))
     }
 
-    fn analyze_chunk(
+    fn analyze_chunk<T>(
         &self,
         chunk: Chunk,
         split: bool,
         limits: Limits,
         coverage: &mut FlowCohortCoverage,
-        visitor: &mut impl FnMut(FlowCohortAnalysis) -> Result<()>,
+        replay: &mut impl FnMut(&[Flow], bool, u64) -> Result<Option<(BuildResult, u64, T)>>,
+        visitor: &mut impl FnMut(FlowCohortAnalysis, Option<T>) -> Result<()>,
     ) -> Result<(u64, bool)> {
         let selected = chunk.records;
-        // One ordered traversal builds the complete map while retaining the bounded frame prefix
-        let (result, packet_flow_ids) =
-            self.investigate_indexed_flows_with_packet_map(&chunk.flows, selected, limits)?;
-        let retained = capture_summary_retained_records(&result)
-            .ok_or_else(|| invalid("cohort analysis is missing its retained record count"))?;
+        let (result, packet_flow_ids, retained, state) = if let Some((result, retained, state)) =
+            replay(&chunk.flows, split, selected)?
+        {
+            let packets = self.cohort_packet_map(&chunk.flows, selected)?;
+            (result, packets, retained, Some(state))
+        } else {
+            // One ordered traversal builds the map while retaining the bounded frame prefix
+            let (result, packets) =
+                self.investigate_indexed_flows_with_packet_map(&chunk.flows, selected, limits)?;
+            let retained = capture_summary_retained_records(&result)
+                .ok_or_else(|| invalid("cohort analysis is missing its retained record count"))?;
+            (result, packets, retained, None)
+        };
         if retained > selected {
             return Err(invalid("cohort retained more records than it selected"));
         }
@@ -217,13 +251,52 @@ impl Store {
         } else {
             coverage.incomplete_chunks = add(coverage.incomplete_chunks, 1)?;
         }
-        visitor(FlowCohortAnalysis {
-            member_flows: chunk.flows,
-            packet_flow_ids,
-            split,
-            result,
-        })?;
+        visitor(
+            FlowCohortAnalysis {
+                member_flows: chunk.flows,
+                packet_flow_ids,
+                split,
+                result,
+            },
+            state,
+        )?;
         Ok((retained, complete))
+    }
+
+    fn cohort_packet_map(&self, flows: &[Flow], selected: u64) -> Result<Vec<(u32, i64)>> {
+        // The planner has bounded each chunk by frame count, bytes and units
+        // Recheck the membership independently of the replayed graph
+        let mut packets = Vec::new();
+        packets
+            .try_reserve_exact(usize::try_from(selected)?)
+            .map_err(|_| invalid("cohort packet map allocation failed"))?;
+        for flow in flows {
+            let mut seen = 0_u64;
+            self.visit_flow_packets(flow.id, |packet| {
+                if packet.source_id != flow.source_id
+                    || packet.flow != Some(flow.id)
+                    || seen >= flow.packets
+                    || !(flow.first_packet..=flow.last_packet).contains(&packet.number)
+                {
+                    return Err(invalid("replayed cohort packet selection changed"));
+                }
+                packets.push((packet.number, flow.id));
+                seen += 1;
+                Ok(())
+            })?;
+            if seen != flow.packets {
+                return Err(invalid("replayed cohort packet count changed"));
+            }
+        }
+        packets.sort_unstable();
+        if u64::try_from(packets.len())? != selected
+            || packets
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+        {
+            return Err(invalid("replayed cohort packet map is inconsistent"));
+        }
+        Ok(packets)
     }
 
     fn prepare_pair_keys(&self) -> Result<()> {
