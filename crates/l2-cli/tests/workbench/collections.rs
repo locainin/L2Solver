@@ -105,6 +105,29 @@ fn missing_input_names_capture_in_both_investigation_modes() -> TestResult {
 }
 
 #[test]
+fn occupied_output_is_reported_before_staging() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("prior case");
+    fs::create_dir(&output)?;
+    let marker = output.join("keep");
+    fs::write(&marker, b"original")?;
+    let result = invoke(
+        root.path(),
+        &["investigate", "in.pcap", "-o", "prior case"],
+        1,
+    )?;
+    let error = std::str::from_utf8(&result.stderr)?;
+    assert!(
+        error.contains("prior case") && error.contains("already exists"),
+        "{error}"
+    );
+    assert!(!error.contains("appeared"), "{error}");
+    assert_eq!(fs::read(marker)?, b"original");
+    assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn overlap_and_source_replay() -> TestResult {
     let root = tempfile::tempdir()?;
     let zip = stored_zip(&[("sample", b"ordered result")])?;

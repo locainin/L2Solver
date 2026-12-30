@@ -195,10 +195,12 @@ fn raced_symlink_is_not_followed_or_replaced_during_new_publication() -> Result<
         Ok(())
     });
 
-    assert!(
-        result.is_err(),
-        "raced symlink must block no-replace publication"
-    );
+    let error = result
+        .err()
+        .ok_or("a raced symlink must block publication")?;
+    let message = error.to_string();
+    assert!(message.contains("appeared during publication"), "{message}");
+    assert!(message.contains("bundle"), "{message}");
     assert!(fs::symlink_metadata(&destination)?.file_type().is_symlink());
     assert_eq!(fs::read(&foreign)?, b"foreign target");
     assert_eq!(fs::read_dir(root.path())?.count(), 2);

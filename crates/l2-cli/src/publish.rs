@@ -31,7 +31,7 @@ pub fn check_new_directory_destination(path: &Path) -> io::Result<()> {
         if destination_entry_exists(&parent_fd, name)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "result destination appeared while it was being inspected",
+                "destination already exists",
             ));
         }
         Ok(())

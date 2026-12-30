@@ -142,7 +142,14 @@ pub fn create_directory_with_precommit<T>(
         .map_err(|error| {
             let error: io::Error = error.into();
             if error.raw_os_error() == Some(libc::EEXIST) {
-                super::destination_exists(path)
+                // The name was absent on this same parent descriptor before staging
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "destination appeared during publication: {}",
+                        path.display()
+                    ),
+                )
             } else if is_unsupported_rename(&error) {
                 unsupported_filesystem(
                     path,
