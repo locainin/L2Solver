@@ -8,6 +8,9 @@ mod cache_failure;
 mod media;
 #[path = "paging_scopes.rs"]
 mod paging_scopes;
+#[cfg(target_os = "linux")]
+#[path = "qualification.rs"]
+mod qualification;
 #[path = "relational.rs"]
 mod relational;
 #[path = "repeated.rs"]
@@ -25,3 +28,11 @@ mod xor_messages;
 
 use artifacts::archive_member_provenance;
 use support::*;
+
+#[cfg(target_os = "linux")]
+#[path = "verify.rs"]
+mod verify;
+
+#[cfg(target_os = "linux")]
+#[path = "workspace.rs"]
+mod workspace;
