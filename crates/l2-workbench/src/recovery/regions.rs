@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod admission;
+mod screen;
+
+pub use screen::{TransformScreen, screen_transform_recipes};
 
 pub(crate) use admission::RegionMemoryError;
 use admission::{RegionAdmission, Shared, Unlimited};
@@ -253,14 +256,16 @@ fn propose_region_inner<A: RegionAdmission>(
 
     let scan_length = input.len().min(limits.max_scan_bytes);
     omissions.scan_bytes = input.len().saturating_sub(scan_length);
-    omissions.incomplete_regions = scan_automatic_cues(
-        input,
-        scan_length,
-        limits.max_regions,
-        &mut candidates,
-        &mut omissions,
-        &admission,
-    )?;
+    omissions.incomplete_regions = scan_automatic_cues(input, scan_length, |range, origin| {
+        add_candidate(
+            &mut candidates,
+            range,
+            origin,
+            limits.max_regions,
+            &mut omissions,
+            &admission,
+        )
+    })?;
 
     let mut retained_bytes = 0_usize;
     let mut regions = Vec::new();
@@ -269,21 +274,9 @@ fn propose_region_inner<A: RegionAdmission>(
             memory: candidate_memory,
             origins: cue_origins,
         } = candidate;
-        let length = range.end - range.start;
-        if length > limits.max_region_bytes {
-            omissions.region_bytes = omissions.region_bytes.saturating_add(length);
+        if !admit_bytes(range, limits, &mut retained_bytes, &mut omissions) {
             continue;
         }
-        let Some(next_total) = retained_bytes.checked_add(length) else {
-            omissions.region_bytes = omissions.region_bytes.saturating_add(length);
-            continue;
-        };
-        if next_total > limits.max_total_region_bytes {
-            omissions.region_bytes = omissions.region_bytes.saturating_add(length);
-            continue;
-        }
-        retained_bytes = next_total;
-
         let Some(region_bytes) = input.get(range.start..range.end) else {
             omissions.invalid_cues = omissions.invalid_cues.saturating_add(1);
             continue;
@@ -318,6 +311,30 @@ fn propose_region_inner<A: RegionAdmission>(
     };
     admission.finish(retained_memory);
     Ok(report)
+}
+
+const fn admit_bytes(
+    range: ByteRange,
+    limits: TransformRegionLimits,
+    retained_bytes: &mut usize,
+    omissions: &mut TransformRegionOmissions,
+) -> bool {
+    let length = range.end - range.start;
+    if length > limits.max_region_bytes {
+        omissions.region_bytes = omissions.region_bytes.saturating_add(length);
+        return false;
+    }
+    let Some(next_total) = retained_bytes.checked_add(length) else {
+        omissions.region_bytes = omissions.region_bytes.saturating_add(length);
+        return false;
+    };
+    if next_total > limits.max_total_region_bytes {
+        omissions.region_bytes = omissions.region_bytes.saturating_add(length);
+        return false;
+    }
+    *retained_bytes = next_total;
+
+    true
 }
 
 fn add_explicit_cues<A: RegionAdmission>(
@@ -413,14 +430,11 @@ fn add_candidate<A: RegionAdmission>(
     clippy::indexing_slicing,
     reason = "every u8 indexes the 256-entry cue classification table"
 )]
-fn scan_automatic_cues<A: RegionAdmission>(
+fn scan_automatic_cues<E>(
     input: &[u8],
     scan_length: usize,
-    maximum_regions: usize,
-    candidates: &mut CandidateSet<A::Lease>,
-    omissions: &mut TransformRegionOmissions,
-    admission: &A,
-) -> Result<usize, A::Error> {
+    mut emit: impl FnMut(ByteRange, RegionCueOrigin) -> Result<(), E>,
+) -> Result<usize, E> {
     let mut open_encoding_run = None;
     let mut delimiter_offsets: [Option<usize>; DELIMITERS.len()] = [None; DELIMITERS.len()];
     let mut incomplete_regions = 0_usize;
@@ -434,14 +448,7 @@ fn scan_automatic_cues<A: RegionAdmission>(
         if let Some(start) = open_encoding_run.take() {
             let range = ByteRange { start, end: offset };
             if range.start != 0 || range.end != input.len() {
-                add_candidate(
-                    candidates,
-                    range,
-                    RegionCueOrigin::EncodingRun,
-                    maximum_regions,
-                    omissions,
-                    admission,
-                )?;
+                emit(range, RegionCueOrigin::EncodingRun)?;
             }
         }
         if class != 0 {
@@ -453,17 +460,13 @@ fn scan_automatic_cues<A: RegionAdmission>(
                     end: offset,
                 };
                 if range.start < range.end {
-                    add_candidate(
-                        candidates,
+                    emit(
                         range,
                         RegionCueOrigin::RepeatedDelimiter {
                             delimiter: byte,
                             preceding_offset: previous,
                             following_offset: offset,
                         },
-                        maximum_regions,
-                        omissions,
-                        admission,
                     )?;
                 }
             }
@@ -476,16 +479,12 @@ fn scan_automatic_cues<A: RegionAdmission>(
     if let Some(start) = open_encoding_run {
         if scan_length == input.len() {
             if start != 0 || scan_length != input.len() {
-                add_candidate(
-                    candidates,
+                emit(
                     ByteRange {
                         start,
                         end: scan_length,
                     },
                     RegionCueOrigin::EncodingRun,
-                    maximum_regions,
-                    omissions,
-                    admission,
                 )?;
             }
         } else {

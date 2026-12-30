@@ -114,6 +114,13 @@ impl SyntaxScan {
         }
     }
 
+    // Invalid alphabet or padding rules out hexadecimal too, since every
+    // hex digit is a common Base64 symbol. Retain possible compression headers
+    // for full assessment without rescanning the body or checking CRCs twice
+    pub(super) fn may_match(&self, input: &[u8]) -> bool {
+        !self.b64_invalid || input.starts_with(&[0x1f, 0x8b]) || zlib_header(input).is_ok()
+    }
+
     const fn assess_hex(
         &self,
         input_len: usize,

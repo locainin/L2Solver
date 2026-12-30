@@ -23,10 +23,31 @@ pub fn propose_transforms(
     input: &[u8],
     budget: TransformProposalBudget,
 ) -> TransformProposalReport {
-    match propose_inner(input, budget, &mut Unrestricted) {
+    match propose_inner(
+        decisions(input, budget.max_candidates),
+        budget,
+        &mut Unrestricted,
+    ) {
         Ok(report) => report,
         Err(never) => match never {},
     }
+}
+
+/// Return the full assessment report only if at least one candidate is eligible
+///
+/// A zero candidate budget still produces a report when a valid recipe was omitted.
+/// A negative result lets the caller retain a counter instead of individual rejections
+#[must_use]
+pub fn propose_transforms_if_eligible(
+    input: &[u8],
+    budget: TransformProposalBudget,
+) -> Option<TransformProposalReport> {
+    let assessed = eligible_decisions(input, budget.max_candidates)?;
+    let report = match propose_inner(assessed, budget, &mut Unrestricted) {
+        Ok(report) => report,
+        Err(never) => match never {},
+    };
+    (!report.proposals.is_empty() || report.omissions.candidates != 0).then_some(report)
 }
 
 /// The caller keeps this charge until the report and its moved recipes are dropped
@@ -36,7 +57,11 @@ pub fn propose_transforms_with_memory(
     memory: &mut MemoryLease,
 ) -> Result<TransformProposalReport, ProposalMemoryError> {
     let mut retained = memory.try_sibling(0)?;
-    let report = propose_inner(input, budget, &mut Metered(&mut retained))?;
+    let report = propose_inner(
+        decisions(input, budget.max_candidates),
+        budget,
+        &mut Metered(&mut retained),
+    )?;
     memory.absorb(retained);
     Ok(report)
 }
@@ -106,20 +131,38 @@ const fn candidate_kinds() -> [CandidateKind; TRANSFORM_PROPOSAL_OPERATION_COUNT
     ]
 }
 
-fn propose_inner<A: VectorAdmission>(
+// Discard only certain negatives before constructing per-operation assessments
+pub fn eligible_decisions(
     input: &[u8],
-    budget: TransformProposalBudget,
-    admission: &mut A,
-) -> Result<TransformProposalReport, A::Error> {
-    let mut proposals = Vec::new();
-    let mut assessments = Vec::new();
+    max_candidates: usize,
+) -> Option<impl Iterator<Item = TransformAssessment> + '_> {
+    if input.len() < 2 {
+        return None;
+    }
+    let scan = SyntaxScan::scan(input);
+    scan.may_match(input)
+        .then(|| decisions_with_scan(input, Some(scan), max_candidates))
+}
+
+// Frame screening and retained reports share candidate order, alias handling and limits
+fn decisions(
+    input: &[u8],
+    max_candidates: usize,
+) -> impl Iterator<Item = TransformAssessment> + '_ {
+    let syntax_scan = (!input.is_empty()).then(|| SyntaxScan::scan(input));
+    decisions_with_scan(input, syntax_scan, max_candidates)
+}
+
+fn decisions_with_scan(
+    input: &[u8],
+    syntax_scan: Option<SyntaxScan>,
+    max_candidates: usize,
+) -> impl Iterator<Item = TransformAssessment> + '_ {
     let mut unique_eligible_count = 0_usize;
     let mut base64_representative = None;
-    let mut report_count = 0_usize;
-    let syntax_scan = (!input.is_empty()).then(|| SyntaxScan::scan(input));
 
     // This fixed candidate list is the complete supported search space
-    for candidate in candidate_kinds() {
+    candidate_kinds().into_iter().map(move |candidate| {
         let operation = candidate.operation();
         let eligibility = assess(input, syntax_scan.as_ref(), candidate);
         let result = match eligibility {
@@ -128,31 +171,21 @@ fn propose_inner<A: VectorAdmission>(
                     CandidateKind::Base64 { .. } => base64_representative.clone(),
                     CandidateKind::Hex | CandidateKind::Gzip | CandidateKind::Zlib => None,
                 };
-                let disposition = if let Some(representative) = representative {
+                let disposition = representative.map_or_else(
+                    || {
+                        if matches!(candidate, CandidateKind::Base64 { .. }) {
+                            base64_representative = Some(operation.clone());
+                        }
+                        unique_eligible_count += 1;
+                        if unique_eligible_count <= max_candidates {
+                            TransformProposalDisposition::Proposed
+                        } else {
+                            TransformProposalDisposition::OmittedByCandidateBudget
+                        }
+                    },
                     // Shared alphabet bytes and complete quartets decode equally across aliases
-                    TransformProposalDisposition::AliasOf { representative }
-                } else {
-                    if matches!(candidate, CandidateKind::Base64 { .. }) {
-                        base64_representative = Some(operation.clone());
-                    }
-                    unique_eligible_count += 1;
-                    if proposals.len() < budget.max_candidates {
-                        let mut steps = Vec::new();
-                        admission.reserve_one(&mut steps)?;
-                        steps.push(operation.clone());
-                        admission.reserve_one(&mut proposals)?;
-                        proposals.push(TransformProposal {
-                            recipe: Recipe {
-                                steps,
-                                constraints: Vec::new(),
-                            },
-                            evidence: evidence.clone(),
-                        });
-                        TransformProposalDisposition::Proposed
-                    } else {
-                        TransformProposalDisposition::OmittedByCandidateBudget
-                    }
-                };
+                    |representative| TransformProposalDisposition::AliasOf { representative },
+                );
                 TransformAssessmentResult::Eligible {
                     evidence,
                     disposition,
@@ -161,18 +194,53 @@ fn propose_inner<A: VectorAdmission>(
             Err(reason) => TransformAssessmentResult::Ineligible { reason },
         };
 
-        report_count += 1;
+        TransformAssessment { operation, result }
+    })
+}
+
+fn propose_inner<A: VectorAdmission>(
+    assessed: impl IntoIterator<Item = TransformAssessment>,
+    budget: TransformProposalBudget,
+    admission: &mut A,
+) -> Result<TransformProposalReport, A::Error> {
+    let mut proposals = Vec::new();
+    let mut assessments = Vec::new();
+    let mut omitted_candidates = 0;
+    for assessment in assessed {
+        if let TransformAssessmentResult::Eligible {
+            evidence,
+            disposition,
+        } = &assessment.result
+        {
+            match disposition {
+                TransformProposalDisposition::Proposed => {
+                    let mut steps = Vec::new();
+                    admission.reserve_one(&mut steps)?;
+                    steps.push(assessment.operation.clone());
+                    admission.reserve_one(&mut proposals)?;
+                    proposals.push(TransformProposal {
+                        recipe: Recipe {
+                            steps,
+                            constraints: Vec::new(),
+                        },
+                        evidence: evidence.clone(),
+                    });
+                }
+                TransformProposalDisposition::OmittedByCandidateBudget => omitted_candidates += 1,
+                TransformProposalDisposition::AliasOf { .. } => {}
+            }
+        }
         // Candidate generation continues after the report budget so omitted counts stay exact
         if assessments.len() < budget.max_reports {
             admission.reserve_one(&mut assessments)?;
-            assessments.push(TransformAssessment { operation, result });
+            assessments.push(assessment);
         }
     }
 
     Ok(TransformProposalReport {
         omissions: TransformProposalOmissions {
-            candidates: unique_eligible_count - proposals.len(),
-            reports: report_count - assessments.len(),
+            candidates: omitted_candidates,
+            reports: TRANSFORM_PROPOSAL_OPERATION_COUNT - assessments.len(),
         },
         proposals,
         assessments,

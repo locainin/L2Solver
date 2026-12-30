@@ -19,9 +19,11 @@ mod syntax;
 #[path = "../../../tests/recovery/proposals/admission.rs"]
 mod admission_tests;
 
+pub(super) use assess::eligible_decisions;
 pub(crate) use assess::propose_transforms_with_memory;
 pub use assess::{
-    observe_base64_alphabet_symbols, propose_transforms, transform_proposal_operations,
+    observe_base64_alphabet_symbols, propose_transforms, propose_transforms_if_eligible,
+    transform_proposal_operations,
 };
 pub(crate) use model::ProposalMemoryError;
 pub use model::{

@@ -409,3 +409,24 @@ fn proposal_scan_work_bound_covers_full_input_passes_and_fixed_header_reads() {
     assert_eq!(transform_proposal_scan_work_bound(64), Some(7 * 64 + 6));
     assert_eq!(transform_proposal_scan_work_bound(usize::MAX), None);
 }
+
+#[test]
+fn negative_projection_keeps_omitted_candidates_and_aliases() {
+    for input in [
+        b"".as_slice(),
+        b"x",
+        b"\xff\xff",
+        b"00",
+        b"AAAA",
+        b"\x78\x9c",
+        b"\x1f\x8b\x08\0\0\0\0\0\0\0",
+    ] {
+        for limits in [budget(0, 0), budget(1, 1), budget(7, 7)] {
+            let expected = propose_transforms(input, limits);
+            let report =
+                l2_workbench::recovery::proposals::propose_transforms_if_eligible(input, limits);
+            let eligible = !expected.proposals.is_empty() || expected.omissions.candidates != 0;
+            assert_eq!(report, eligible.then_some(expected));
+        }
+    }
+}

@@ -246,3 +246,62 @@ fn region_work_bound_covers_scan_cues_and_all_retained_syntax_passes() {
     };
     assert_eq!(transform_region_scan_work_bound(bounded), Some(1_622));
 }
+
+#[test]
+fn frame_screen_preserves_recipe_order_and_omissions() {
+    let mut binary = Vec::new();
+    for byte in 0..=u8::MAX {
+        binary.push(byte);
+        compare_screen(&binary, BUDGET);
+        compare_screen(&[byte], BUDGET);
+    }
+    for input in [
+        b"".as_slice(),
+        b"0000",
+        b":Zg==:AAAA:-_8_:1234:",
+        b":a:b:c:d:e:f:g:h:i:j:k:l:m:n:o:p:q:r:00:11:",
+        b"\x1f\x8b\x08\0\0\0\0\0\0\0",
+        b"\x01\t\x78\x9c\t\x02",
+        b"\nAAAA\r:BBBB\r:CCCC\r\n",
+    ] {
+        for max_candidates in [0, 1, 7] {
+            compare_screen(
+                input,
+                TransformProposalBudget {
+                    max_candidates,
+                    max_reports: 0,
+                },
+            );
+        }
+    }
+}
+
+fn compare_screen(input: &[u8], budget: TransformProposalBudget) {
+    let whole = propose_transforms(input, budget);
+    let regions = propose_region_transforms(
+        input,
+        &[],
+        TransformRegionLimits::for_input(input.len()),
+        budget,
+    );
+    let mut omitted = whole.omissions.candidates;
+    let mut recipes = whole
+        .proposals
+        .into_iter()
+        .map(|p| p.recipe)
+        .collect::<Vec<_>>();
+    for region in regions.regions {
+        omitted += region.proposal_report.omissions.candidates;
+        recipes.extend(
+            region
+                .proposal_report
+                .proposals
+                .into_iter()
+                .map(|p| p.recipe),
+        );
+    }
+    let screen = l2_workbench::recovery::regions::screen_transform_recipes(input, budget);
+    assert_eq!(screen.recipes, recipes);
+    assert_eq!(screen.coverage, regions.coverage);
+    assert_eq!(screen.omitted_candidates, omitted);
+}
