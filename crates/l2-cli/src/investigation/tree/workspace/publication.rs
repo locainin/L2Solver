@@ -1,9 +1,7 @@
 //! Install only the sealed traversal, independent of private staging leftovers
 
 use super::super::{MAX_CHILD_BYTES, collection_search, file_digest};
-use super::{
-    Job, MAX_INDEX_BYTES, Result, SourceIdentity, Value, Workspace, collections, publish, sha256,
-};
+use super::{Job, MAX_INDEX_BYTES, Result, Value, Workspace, collections, publish, sha256};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -20,7 +18,7 @@ impl Workspace {
     ) -> Result<()> {
         self.check()?;
         control.check_cancelled()?;
-        if SourceIdentity::sha256_file(capture)? != SourceIdentity::Sha256(self.source.clone()) {
+        if collections::capture_hash(capture)? != self.source {
             return Err("investigation source changed before publication".into());
         }
         if fs::read_dir(self.path.join("steps"))?.count() != self.next {

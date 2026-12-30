@@ -82,10 +82,12 @@ struct Checked<'a> {
     progress: journal::Journal,
 }
 
-fn capture_hash(capture: &Path) -> Result<String> {
-    match SourceIdentity::sha256_file(capture)? {
+pub(super) fn capture_hash(capture: &Path) -> Result<String> {
+    let identity = SourceIdentity::sha256_file(capture)
+        .map_err(|error| crate::input::capture_access_error(capture, error))?;
+    match identity {
         SourceIdentity::Sha256(hash) => Ok(hash),
-        _ => Err("missing collection capture identity".into()),
+        _ => Err("missing capture identity".into()),
     }
 }
 

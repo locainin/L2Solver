@@ -12,6 +12,22 @@ use sha2::{Digest, Sha256};
 
 pub type CaptureReader = BufReader<Box<dyn Read>>;
 
+// Fingerprinting reads the input even when caching is disabled. Attach the path
+// only to source access failures and keep other cache errors available to callers
+#[cfg(feature = "workbench")]
+pub fn capture_access_error(
+    path: &Path,
+    error: l2_workbench::job::cache::CacheError,
+) -> Box<dyn Error> {
+    use l2_workbench::job::cache::CacheError;
+    let source = match error {
+        CacheError::Io(source) => source,
+        CacheError::UnsafePath(reason) => io::Error::new(io::ErrorKind::InvalidInput, reason),
+        other => return Box::new(other),
+    };
+    context_error(path, "read input capture", source).into()
+}
+
 /// Add source context to capture-format errors while preserving path-aware I/O errors
 pub fn capture_error(path: &Path, error: l2_pcap::Error) -> Box<dyn Error> {
     if matches!(&error, l2_pcap::Error::Io(_)) {

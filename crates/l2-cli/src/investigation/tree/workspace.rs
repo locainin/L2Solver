@@ -7,10 +7,7 @@ pub(in crate::investigation) use extension::extend;
 
 use super::{Limits, MAX_INDEX_BYTES, Result, Tree, collections};
 use crate::{export::workspace_files as files, publish};
-use l2_workbench::{
-    job::{Job, cache::SourceIdentity},
-    sha256,
-};
+use l2_workbench::{job::Job, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -37,14 +34,13 @@ struct Plan {
 
 impl Plan {
     fn new(capture: &Path, output: &Path, fields: Option<&str>, limits: Limits) -> Result<Self> {
-        let SourceIdentity::Sha256(hash) = SourceIdentity::sha256_file(capture)? else {
-            return Err("missing investigation source identity".into());
-        };
+        // Report a missing input before resolving its potentially absent parent
+        let source_sha256 = collections::capture_hash(capture)?;
         Ok(Self {
             format: FORMAT.into(),
             capture: files::destination(capture)?,
             output: files::destination(output)?,
-            source_sha256: hash,
+            source_sha256,
             fragment_map: fields.map(str::to_owned),
             reuse_sha256: None,
             limits,

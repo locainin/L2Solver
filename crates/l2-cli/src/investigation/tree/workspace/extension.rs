@@ -6,7 +6,6 @@ use super::{
     Job, Limits, MAX_INDEX_BYTES, PLAN, Plan, Result, Value, Workspace, collections, files,
     publish, sha256,
 };
-use l2_workbench::job::cache::SourceIdentity;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::Write, path::Path};
 
@@ -44,9 +43,7 @@ impl Reuse {
         collections::verify_package(dir)?;
         let bytes = collections::read(dir, "report.json", 64 << 10)?;
         let report: Value = serde_json::from_slice(&bytes)?;
-        let SourceIdentity::Sha256(hash) = SourceIdentity::sha256_file(capture)? else {
-            return Err("missing reused capture identity".into());
-        };
+        let hash = collections::capture_hash(capture)?;
         if sha256(&bytes) != expected
             || report.pointer("/source/source_id").and_then(Value::as_str)
                 != Some(format!("sha256:{hash}").as_str())

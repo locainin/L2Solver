@@ -84,6 +84,27 @@ fn range_capture(zip: &[u8], conflict: bool, tag: Option<&str>) -> TestResult<Ve
 }
 
 #[test]
+fn missing_input_names_capture_in_both_investigation_modes() -> TestResult {
+    let root = tempfile::tempdir()?;
+    for (input, extra) in [
+        ("missing input.pcap", None),
+        ("missing/input.pcap", None),
+        ("missing input.pcap", Some("--disposable")),
+    ] {
+        let mut args = vec!["investigate", input, "-o", "result"];
+        args.extend(extra);
+        let output = invoke(root.path(), &args, 1)?;
+        let error = std::str::from_utf8(&output.stderr)?;
+        assert!(error.contains("read input capture"), "{error}");
+        assert_eq!(error.matches(input).count(), 1, "{error}");
+        assert!(error.contains("os error 2"), "{error}");
+        assert!(!error.contains("cache filesystem"), "{error}");
+        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn overlap_and_source_replay() -> TestResult {
     let root = tempfile::tempdir()?;
     let zip = stored_zip(&[("sample", b"ordered result")])?;

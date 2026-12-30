@@ -33,7 +33,8 @@ pub(super) fn current_fingerprint(
         return Ok(None);
     }
 
-    let actual = SourceFingerprint::fast(path)?;
+    let actual = SourceFingerprint::fast(path)
+        .map_err(|error| crate::input::capture_access_error(path, error))?;
     // A caller-provided preflight must still describe the file before cache selection begins
     if options
         .fingerprint
@@ -50,7 +51,8 @@ pub(super) fn check_fingerprint_unchanged(
     expected: Option<&SourceFingerprint>,
 ) -> Result<()> {
     if let Some(expected) = expected {
-        let actual = SourceFingerprint::fast(path)?;
+        let actual = SourceFingerprint::fast(path)
+            .map_err(|error| crate::input::capture_access_error(path, error))?;
         if &actual != expected {
             return Err(CacheError::SourceChanged.into());
         }
