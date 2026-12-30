@@ -143,6 +143,7 @@ fn check_mapped_receipt(
 
     let receipt_id = case
         .edges()
+        .expect("mapped evidence edges must be readable")
         .iter()
         .find(|edge| edge.from == node_id && edge.relation == "mapped_by")
         .unwrap_or_else(|| panic!("reordered mapping has no receipt edge"))

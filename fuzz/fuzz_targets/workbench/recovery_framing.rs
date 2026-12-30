@@ -2,8 +2,8 @@ use super::support::{fail, require};
 use l2_workbench::{
     measurement::LengthMeaning,
     protocol::{
-        self, BoundaryCandidate, BoundaryExtractionReport, ByteOrder, ByteRunSample, Direction,
-        FrameBoundary, FramingKind, MessageContext, ProtocolLimits,
+        self, BoundaryCandidate, BoundaryExtractionReport, BoundaryStatus, ByteOrder,
+        ByteRunSample, Direction, FrameBoundary, FramingKind, MessageContext, ProtocolLimits,
     },
 };
 use l2solver_fuzz::support::byte_at;
@@ -280,25 +280,59 @@ fn check_boundary_candidates(report: &BoundaryExtractionReport, bytes: &[u8]) {
 }
 
 fn check_one_boundary_candidate(candidate: &BoundaryCandidate, bytes: &[u8]) {
-    require(
-        candidate
-            .frames
-            .len()
-            .saturating_add(candidate.omitted_frames)
-            == candidate.frame_count,
-    );
+    // Replay the full rule independently of the bounded explicit preview
+    let retained = candidate
+        .frame_count
+        .checked_sub(candidate.omitted_frames)
+        .unwrap_or_else(|| fail());
+    require(candidate.frames.len() <= retained);
+    let mut count = 0;
     let mut cursor = 0;
-    for range in &candidate.frames {
-        require(range.start == cursor);
-        require(range.start <= range.end);
-        require(range.end <= bytes.len());
+    let mut compact = Vec::new();
+    let mut fixed = 0;
+    let mut tail = None;
+    let mut status = BoundaryStatus::Complete;
+    for boundary in protocol::frame_boundaries(bytes, &candidate.kind) {
+        let range = match boundary {
+            FrameBoundary::Frame(range) => {
+                if let Some(explicit) = candidate.frames.get(count) {
+                    require(*explicit == range);
+                } else if count < retained {
+                    if matches!(candidate.kind, FramingKind::FixedSize { .. }) {
+                        fixed += 1;
+                    } else {
+                        append_length(&mut compact, range.end - range.start);
+                    }
+                }
+                count += 1;
+                range
+            }
+            FrameBoundary::Tail {
+                range,
+                status: reason,
+            } => {
+                tail = Some(range);
+                status = reason;
+                range
+            }
+        };
+        require(range.start == cursor && range.start < range.end && range.end <= bytes.len());
         cursor = range.end;
     }
-    if let Some(trailing) = candidate.trailing {
-        require(trailing.start <= trailing.end);
-        require(trailing.end <= bytes.len());
-        require(trailing.start >= cursor);
+    require(cursor == bytes.len() && count == candidate.frame_count);
+    require(candidate.additional_fixed_frames == (fixed > 0).then_some(fixed));
+    require(candidate.additional_lengths_uleb128_hex == l2_core::hex::encode_hex(&compact));
+    require(candidate.trailing == tail && candidate.status == status);
+    require(candidate.issue_offset == tail.map(|range| range.start));
+}
+
+fn append_length(output: &mut Vec<u8>, mut n: usize) {
+    // The final byte has no continuation bit, even at an exact power of 128
+    while n >= 128 {
+        output.push(u8::try_from(n % 128).unwrap() | 0x80);
+        n /= 128;
     }
+    output.push(u8::try_from(n).unwrap());
 }
 
 fn require_session_split_for_samples(
@@ -378,7 +412,11 @@ fn check_reconstructed_candidate(
     run: &l2_workbench::protocol::ReconstructedFramingRun<'_>,
     candidate: &BoundaryCandidate,
 ) {
-    for range in candidate.frames.iter().copied().chain(candidate.trailing) {
+    // Compact and omitted preview ranges must also map back to captured bytes
+    for boundary in protocol::frame_boundaries(run.bytes, &candidate.kind) {
+        let range = match boundary {
+            FrameBoundary::Frame(range) | FrameBoundary::Tail { range, .. } => range,
+        };
         let Ok(mapping) = run.map_range(range) else {
             fail();
         };

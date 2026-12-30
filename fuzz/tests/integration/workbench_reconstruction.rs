@@ -1,5 +1,7 @@
 #[path = "../../../crates/l2-workbench/tests/reconstruction/fragment.rs"]
 mod fragment;
+#[path = "../../fuzz_targets/workbench/recovery_framing.rs"]
+mod framing;
 #[path = "../../../crates/l2-workbench/tests/reconstruction/ipv4.rs"]
 mod ipv4;
 #[path = "../../fuzz_targets/workbench/reconstruction.rs"]
@@ -12,6 +14,7 @@ use l2_workbench::{
     reconstruction::{ReconstructionReport, Reconstructor},
     tcp_range::SpanStatus,
 };
+use l2solver_fuzz::support;
 use std::{error::Error, panic::AssertUnwindSafe};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -39,6 +42,18 @@ fn reconstructed_with_ports(
         reconstructor.observe(number, frame)?;
     }
     Ok((reconstructor.finish()?, frames))
+}
+
+#[test]
+fn framing_oracle_counts_compact_continuations() -> TestResult {
+    // Exceed the eight-range preview, then exercise a multi-byte length and a tail
+    let mut payload = vec![0; 16];
+    payload.extend_from_slice(&[b'A'; 130]);
+    payload.extend_from_slice(&[0, b'B']);
+    let (report, _) = reconstructed(&payload)?;
+    framing::exercise_reconstructed_framing(&report);
+    framing::exercise(&payload);
+    Ok(())
 }
 
 #[test]
