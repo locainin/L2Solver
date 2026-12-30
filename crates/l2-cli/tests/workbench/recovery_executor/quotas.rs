@@ -42,27 +42,33 @@ fn context_links_validation_and_full_graph_stop_at_edge_quota() -> Result<(), Bo
 
     // 2. Late context link batch rolls back at edge quota
     let mut case = Case::new();
-    let (first, second, third) = (
-        source(&mut case, "http_body", b"shared context")?,
-        source(&mut case, "udp_payload", b"shared context")?,
-        source(&mut case, "ftp_data_candidate", b"shared context")?,
-    );
+    let first = source(&mut case, "http_body", b"shared context")?;
+    // A late batch must span more than one 16-link description group
+    let mut origins = BTreeSet::new();
+    for _ in 0..17 {
+        origins.insert(source(&mut case, "udp_payload", b"shared context")?);
+    }
     fill_edges_to_quota(&mut case, first, MAX_EDGES - 2)?;
-    let pol = policy();
+    let mut pol = policy();
+    pol.resources.max_origins_per_candidate = origins.len() + 1;
     let mut coord = RecoveryCoordinator::new(pol.resources);
     let task = RecoveryTask::Transform(hex_recipe());
     let cid = queued(coord.enqueue(&case, first, task.clone())?)?;
     assert_eq!(coord.pop_next()?, Some(cid));
     finish_derived(&mut case, &mut coord, cid, first)?;
-    assert_eq!(case.edge_count(), MAX_EDGES - 1);
-    let m2 = coord.enqueue(&case, second, task.clone())?;
-    let m3 = coord.enqueue(&case, third, task.clone())?;
-    assert!(
-        matches!((&m2, &m3), (l2_workbench::recovery::EnqueueOutcome::MergedNeedsContext(first_id), l2_workbench::recovery::EnqueueOutcome::MergedNeedsContext(second_id)) if *first_id == cid && *second_id == cid)
-    );
+    assert_eq!(case.edge_slots(), MAX_EDGES - 1);
+    let mut last = None;
+    for &origin in &origins {
+        let merged = coord.enqueue(&case, origin, task.clone())?;
+        assert!(
+            matches!(merged, l2_workbench::recovery::EnqueueOutcome::MergedNeedsContext(id) if id == cid)
+        );
+        last = Some((origin, merged));
+    }
+    let (origin, merged) = last.ok_or("missing late batch")?;
     let mut ex = running_executor(&mut case, &plan, &pol, coord)?;
     let before = ex.case.try_clone()?;
-    assert!(ex.record_enqueue(m3, &task, &[third]).is_err());
+    assert!(ex.record_enqueue(merged, &task, &[origin]).is_err());
     assert_eq!(*ex.case, before);
     let cand = ex.coordinator.candidate(cid).ok_or("cand")?;
     assert!(matches!(
@@ -74,7 +80,7 @@ fn context_links_validation_and_full_graph_stop_at_edge_quota() -> Result<(), Bo
             .iter()
             .copied()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([second, third])
+        origins
     );
     Ok(())
 }
@@ -170,7 +176,7 @@ fn embedded_discovery_edge_quota_records_typed_omission_with_rollback() -> Resul
         source(&mut case, "http_body", &containing)?,
         source(&mut case, "udp_payload", &containing)?,
     );
-    fill_edges_to_quota(&mut case, o1, MAX_EDGES - 5)?;
+    fill_edges_to_quota(&mut case, o1, MAX_EDGES - 2)?;
     let pol = policy();
     let mut coord = RecoveryCoordinator::new(pol.resources);
     let cid = queued(coord.enqueue(&case, o1, RecoveryTask::EmbeddedDiscovery)?)?;
@@ -196,12 +202,12 @@ fn embedded_discovery_edge_quota_records_typed_omission_with_rollback() -> Resul
             result: RecoveryResult::ResourceExhausted {
                 resource: RecoveryResource::EvidenceEdges,
                 limit: MAX_EDGES,
-                used: MAX_EDGES - 5,
+                used: MAX_EDGES - 2,
                 requested: 1
             },
         })
     );
-    assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::EmbeddedDiscovery, input_node_ids, resource: RecoveryResource::EvidenceEdges, limit: MAX_EDGES, used, requested: 1 } if input_node_ids == &[o1, o2] && *used == MAX_EDGES - 5)));
+    assert!(ex.omissions.iter().any(|o| matches!(o, RecoveryOmission::ResourceExhausted { task: RecoveryTask::EmbeddedDiscovery, input_node_ids, resource: RecoveryResource::EvidenceEdges, limit: MAX_EDGES, used, requested: 1 } if input_node_ids == &[o1, o2] && *used == MAX_EDGES - 2)));
     Ok(())
 }
 
@@ -217,10 +223,10 @@ fn framing_edge_and_node_quotas_record_typed_omissions_with_rollback() -> Result
             super::super::test_support::fill_case_nodes_to_quota(&mut case)?;
             (RecoveryResource::EvidenceNodes, MAX_NODES, MAX_NODES)
         } else {
-            fill_edges_to_quota(&mut case, inp, MAX_EDGES - 6)?;
-            (RecoveryResource::EvidenceEdges, MAX_EDGES, MAX_EDGES - 6)
+            fill_edges_to_quota(&mut case, inp, MAX_EDGES - 3)?;
+            (RecoveryResource::EvidenceEdges, MAX_EDGES, MAX_EDGES - 3)
         };
-        // The preflight counts both frames and the receipt. Edges are charged individually
+        // The preflight counts both frames and the receipt. Shared links charge their description once
         let expected_request = if fill_nodes { 3 } else { 1 };
         let rule = FramingKind::FixedSize { bytes: 2 };
         let mut coord = RecoveryCoordinator::new(pol.resources);
@@ -525,4 +531,77 @@ fn large_cohort_diagnostics_keep_the_reason_before_node_ids() {
     assert!(prefix.contains("requested 10000"));
     assert!(prefix.contains("10000 input nodes"));
     assert!(rendered.ends_with("9999, 10000]"));
+}
+
+#[test]
+fn inferred_transform_links_each_duplicate_origin_once() -> Result<(), Box<dyn Error>> {
+    let recipe = hex_recipe();
+    let policy = policy();
+    let plan = RecoveryPlan::default();
+    let mut case = Case::new();
+    let first = source(&mut case, "http_body", b"4142")?;
+    let other = source(&mut case, "udp_payload", b"4142")?;
+    let proposal = case.add_bytes_node(
+        "recovery_transform_proposal_report",
+        b"report",
+        Vec::new(),
+        json!({}),
+    )?;
+    let mut coord = RecoveryCoordinator::new(policy.resources);
+    let task = RecoveryTask::Transform(recipe.clone());
+    let id = queued(coord.enqueue(&case, first, task.clone())?)?;
+    coord.enqueue(&case, other, task)?;
+    assert_eq!(coord.pop_next()?, Some(id));
+    let mut ex = running_executor(&mut case, &plan, &policy, coord)?;
+    let mut receipts = super::super::discovery::OrderedProposalReceipts::default();
+    receipts.try_insert(proposal)?;
+    ex.transform_proposal_receipts.insert(id, receipts);
+    ex.run_transform(id, first, &recipe)?;
+    let receipt = ex
+        .case
+        .nodes()
+        .iter()
+        .find(|node| node.kind == "decoding_receipt")
+        .ok_or("missing receipt")?;
+    for origin in [first, other] {
+        assert!(
+            ex.case
+                .has_edge(receipt.id, origin, "derived_from", EvidenceStatus::Observed)?
+        );
+        assert!(!ex.case.has_edge(
+            receipt.id,
+            origin,
+            "decoding_result",
+            EvidenceStatus::Observed
+        )?);
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn paged_case_keeps_scheduling_past_legacy_edge_quota() -> Result<(), Box<dyn Error>> {
+    use super::super::evidence::saturated_case_evidence;
+    let mut case = Case::new();
+    let input = source(&mut case, "http_body", &tiny_png()?)?;
+    fill_edges_to_quota(&mut case, input, MAX_EDGES)?;
+    let task = RecoveryTask::EmbeddedDiscovery;
+    assert!(saturated_case_evidence(&case, &task).is_some());
+    case.enable_paged_relationships();
+    assert!(saturated_case_evidence(&case, &task).is_none());
+    let outcome = execute(&mut case, &RecoveryPlan::default(), &policy())?;
+    assert!(case.edge_count() > MAX_EDGES);
+    assert!(outcome.omissions.iter().all(|item| !matches!(
+        item,
+        RecoveryOmission::ResourceExhausted {
+            resource: RecoveryResource::EvidenceEdges,
+            ..
+        }
+    )));
+    assert!(
+        case.nodes()
+            .iter()
+            .any(|node| node.kind == "artifact_validation_receipt")
+    );
+    Ok(())
 }
