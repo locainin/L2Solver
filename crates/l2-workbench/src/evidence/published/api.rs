@@ -1,3 +1,8 @@
+//! Public format limits, publication totals and borrowed read events
+
+use crate::evidence::{Edge, Node, Source};
+use std::io;
+
 /// Current published evidence encoding shared with capture export
 pub const PUBLISHED_EVIDENCE_ENCODING_VERSION: u32 = super::format::VERSION;
 
@@ -27,3 +32,38 @@ pub struct PublishedCaseUsage {
     /// Normalized JSONL length
     pub encoded_bytes: u64,
 }
+
+/// A decoded item in a normalized published graph, borrowed for one callback
+#[non_exhaustive]
+pub enum PublishedEvent<'a> {
+    /// Beginning of a Case, before its ordered sections
+    Header {
+        /// One-based position in the selected Cases, including omitted ones
+        ordinal: u64,
+        /// Claimed identity, checked at the end of this Case
+        case_id: &'a str,
+        /// Raw JSON for the producer-defined scope
+        scope: &'a str,
+        /// Count of canonical one-based node IDs declared for this Case
+        node_count: usize,
+    },
+    /// Validated source descriptor
+    Source(&'a Source),
+    /// Blob descriptor, without expanded payload data
+    Blob {
+        /// Content address
+        id: &'a str,
+        /// Decoded length in bytes
+        byte_length: usize,
+    },
+    /// Expanded node, with the length of its referenced blob if any
+    Node(&'a Node, Option<usize>),
+    /// One logical edge, including those decoded from runs
+    Edge(&'a Edge),
+    /// Producer-reported limitation
+    Limitation(&'a str),
+    /// Case boundaries and canonical identity have been checked
+    End,
+}
+
+pub(super) type Visitor<'a> = dyn FnMut(PublishedEvent<'_>) -> io::Result<()> + 'a;
