@@ -28,6 +28,8 @@ __pycache__/
 *.[lL][oO][gG]
 !/README.md
 !/docs/red-team-parity.md
+!/docs/forensic-recovery-architecture.md
+!/docs/capture-regressions.md
 .env
 .env.*
 

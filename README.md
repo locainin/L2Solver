@@ -39,6 +39,8 @@ l2solver doctor
 
 The binaries go in `$CARGO_HOME/bin` (usually `~/.cargo/bin`). Run `cargo xtask uninstall` to remove them. If you install with `--root <DIR>`, use the same prefix when uninstalling.
 
+Use `l2solver --version` to distinguish executables with the same package version. For regression records, `l2solver version --json` includes the running binary's SHA-256 in `executable_sha256`. The value is `null` if the process cannot read its executable.
+
 > Offline analysis runs without root. Live capture and active Layer 2 checks require `CAP_NET_RAW` on their respective helpers.
 
 ---
@@ -94,33 +96,80 @@ l2solver history traffic.pcapng --strict-windows --window-ms 2000
 l2solver air-history wlan.pcapng --strict-windows --window-ms 2000
 ```
 
-### Recover artifacts & index large captures
+### Recover artifacts and investigate captures
 
-```sh
-# Recover HTTP/FTP payloads, validated archives, and carved files (+ optional TShark enrichment)
-l2solver extract traffic.pcapng --output recovered
+| Goal | Start here |
+| --- | --- |
+| Recover native downloads and carve files | `l2solver extract traffic.pcapng -o recovered` |
+| Assemble related transfers and follow nested captures | `l2solver investigate traffic.pcapng -o case` |
+| Find blocked transfers and child captures | `l2solver unresolved case --summary` |
+| Check a published result against its input | `l2solver verify recovered --source traffic.pcapng` |
+| Examine a standalone file | `l2solver refine suspect.bin --dry-run` |
+| Select packets, inspect nodes or apply an explicit recipe | `l2solver workbench --help` |
 
-# Inspect a standalone binary or export directory (preview first with --dry-run)
-l2solver refine suspect.bin --dry-run
-
-# Index a multi-GiB capture into bounded SQLite and query DNS-to-destination chains
-l2solver workbench index capture.pcapng --directory case-index
-l2solver workbench indexed case-index relationships
-```
+A workbench capture index stores packets for reconstruction. Create one with `l2solver workbench index traffic.pcapng --directory packets` and inspect it with `l2solver workbench indexed packets relationships`. The separate `l2solver index case -o search.db` command indexes a published investigation for searching.
 
 **Memory.** On Linux, `--memory-limit auto` takes one quarter of the smaller of `MemAvailable` and the remaining headroom under each visible cgroup v2 high or maximum limit. It rounds down to a power of two in MiB. For example, 14 GiB available gives a 2 GiB recovery budget. This is a ceiling for tracked allocations. Streams, candidate files, evidence and parallel work can together exceed the capture size. Check `summary.txt` for the selected budget. Use an explicit value such as `--memory-limit 2GiB` for repeatable settings across runs. A change in the resolved budget can require `--refresh` for an existing output directory.
 
-**TCP coverage.** The default per-range limits are 4 MiB and 4,096 observations, including control packets and retransmissions. The application parsers accept contiguous inputs up to the same 4 MiB ceiling. A single evidence node can retain up to 4,096 source ranges. The overall Case limit stays at 131,072 ranges. Older readers that enforce the previous 1,024-range ceiling can reject evidence containing larger nodes.
+**Worker count.** `--jobs` sets an upper bound. Before starting the pool, extraction limits workers to the available CPUs and one worker per 64 MiB of execution memory, with a minimum of one. This leaves room for the index, native Cases and reports. The pool size does not reserve those bytes. Each worker still needs admission against measured pressure and live allocations.
 
-**Adaptive discovery.** Normal and deep recovery use the resolved memory budget to size the pending task queue, record learning sample and field-pair search. The fast profile keeps its smaller search limits. When testing record identifiers, a unique prefix rules out every wider identifier at that offset. The tool spends the remaining checks on other offsets. A larger budget cannot supply missing sessions or remove evidence graph limits.
+**TCP coverage.** The default per-range limits are 4 MiB and 4,096 observations, including control packets and retransmissions. The application parsers accept contiguous inputs up to the same 4 MiB ceiling. Ordinary evidence nodes retain up to 4,096 source ranges. HTTP bodies can reference a separate input-range receipt and retain exact dechunked source mappings within the Case budget. The HTTP parser counts up to 65,536 data chunks separately from its 256 message, header and trailer entries per direction. The overall Case limit stays at 131,072 ranges. Older readers that enforce the previous 1,024-range ceiling can reject evidence containing larger nodes.
+
+**Adaptive discovery.** Normal and deep recovery use the resolved memory budget to size the pending task queue, record learning sample and field-pair search. The fast profile keeps its smaller search limits. It uses native boundaries for completely covered HTTP messages, strictly recognized SMTP exchanges and validated decoded ustar archives. The evidence records the framing choice. Unrecognized or partially covered streams, explicit interpretations and the normal and deep profiles keep general wire framing. When testing record identifiers, a unique prefix rules out every wider identifier at that offset. The tool spends the remaining checks on other offsets. A larger budget cannot supply missing sessions or remove evidence graph limits.
+
+**HTTP chunk limits.** Fast recovery skips speculative wire framing on a single recognized HTTP response when its parser receipts confirm chunk exhaustion. The original stream and unparsed suffix remain available. The export stays partial. To try broader framing, repeat extraction into a fresh directory with `--profile normal` or `--profile deep`. Both keep the same native parser limits.
 
 **Framing evidence.** Bootstrap reports keep the first 256 ranges per candidate by default. For longer runs, `additional_fixed_frames` counts consecutive frames of the stated fixed size. For variable sizes, decode `additional_lengths_uleb128_hex` as hex bytes containing unsigned LEB128 lengths. Start at the end of the last explicit range (zero if absent) and advance by each length. `omitted_frames` counts only ranges absent from both representations. The trailing partial range stays separate.
 
+**Repeating a search under different memory budgets.** Set `--memory-limit` to the same explicit value for each extraction to freeze memory-dependent search settings. For example, `--memory-limit 512MiB --execution-memory-limit 128MiB` uses the 512 MiB analysis plan with a 128 MiB budget for tracked allocations. The execution override applies only to the current invocation. If the budget is too small, work may still block. The job records its actual budget and peak separately from the plan. Existing valid outputs can be reused, so compare fresh output paths when measuring runs.
+
+**Disk-backed framing.** Dense fixed-width TCP partitions and delimiter runs with verified uniform spacing can use private scratch files and a SQLite queue under export staging. The executor checks the spooled bytes against the source, retains the final short tail separately and visits pending partitions in round-robin order. The input, offsets, hashes and ordered queue survive through a compatible recovery checkpoint. The scheduler checks each row against its digest and cursor, then reconciles the number of rows before saving or draining the queue. Scratch files close when their work finishes. An ordinary `--no-cache` run discards the recovery state when the process exits. Use an explicit workspace to keep it.
+
+A `framing_evidence_page` describes consecutive frames. Frame numbers start at zero. Frame `i` starts at `stream_start + (i - first_frame) * frame_width` in the input. One-byte hypotheses use a mapped representative for each distinct byte where the graph budget permits. Denser partitions can use a fully indexed interval with its own analysis receipt. For wider partitions the scheduler shares the available graph budget across discovery groups and framing rules. A bounded prefix goes through individual analysis and the remaining occurrences receive file checks in pages of at most 4 KiB. Explicit recipes and record schemas keep individual inputs.
+
+**Interpreting a file check.** A `framing_analysis` receipt covers the half-open interval from `first_frame` to `end_frame`. The sum of `content_negative`, `scheduled_children` and `inconclusive` equals its length. A negative refers only to the file checks performed. A scheduled child has its own evidence and may still fail validation. The `bitmap_hex` field of a `framing_search_gaps` record identifies inconclusive transforms. Decode the hex pairs in order. Bit zero of the first byte corresponds to `first_frame`, with one bit per ordinal and the least significant bit first. Inspect `unexamined_frame_occurrences`, `inconclusive_frame_transforms`, `record_learning_frames_not_sampled` and `omitted_record_input_frames` separately in `discovery_coverage.recovery`. One occurrence can be included in several categories.
+
+**Record coverage.** The `paged_inputs` section of a discovery report describes the original fixed-width runs and any selected frames beyond the learning sample. An existing family selector can select an indexed frame even when its session contributed no matching prefix. Frames skipped during learning can still be tested during application. A missing schema, a failed parse and unavailable inputs have different meanings. For larger fixed-width families, a `record_application_run` can describe the source, frame layout and frozen selector without a node for each selected frame. Parse receipts retain original frame ordinals, including rejected records. A short final fragment stays outside the complete-frame index. Sampling, per-session parsing limits and resource admission can still leave analysis incomplete.
+
+The `record_applications` counters in the recovery ledger report assemblies, selected inputs, parsed records, rejected inputs and pages. Each application of a rule counts separately. A resumed rule checks its cursor against its original source before continuing.
+
+**Record provenance.** Use `record_assembly` and the parse receipt for ordered inputs, schema, group identifiers and contradictions. Dense, unresolved candidates with one record per frame can share a node when their ordered source frames, group ordinal and output bytes agree. The node identifies its first receipt. Follow each `derived_from` edge and use the same `group_index` to inspect the other interpretations. For embedded files in mapped TCP runs, packet ranges refer to the exact source bytes. Derived files retain the operation path when direct byte offsets are unavailable.
+
+**Independent checks.** Run `l2solver verify-extract DIRECTORY` on a copied package. Add `--source CAPTURE` to verify the input and `--manifest-sha256 DIGEST` to compare against a separately retained manifest digest. A successful check returns 0 for a complete export, 3 for a partial export or incomplete hashes, and 1 for a verification error. The JSON fields distinguish the export status, hash completeness and source verification. `exact_frame_coverage` means that the verifier could reconcile the recorded frame intervals exactly. Check the separate omission and inconclusive counts even when it is true. Older packages with insufficient interval detail and packages missing whole Cases report false. Verification checks consistency with the recorded evidence. It cannot establish who acquired the capture or prove every possible interpretation was searched.
+
+**Recovery accounting.** Evidence version 8 records counts for each scheduler task type and state in `scope.recovery_ledger` for each Case. The verifier reconciles those counts with `discovery_coverage.recovery.stages` and checks work budgets and frame totals. A complete export cannot have queued, running, context-pending, omitted or resource-exhausted tasks. In the verifier's JSON, `recovery_ledger_verified` is false for earlier formats or when whole Cases are omitted. A verified ledger can describe a partial export. Large verification indexes use private temporary SQLite storage, so allow free space in the system temporary directory.
+
+**Progress and diagnostics.** `--progress json` writes newline-delimited snapshots to standard error. Each snapshot includes cumulative counters and bounded transition samples. `recovery_transitions.funnel_omission_reasons.progress_view` counts cohort rows left out of that display only. In the published `manifest.json`, read `recovery_diagnostics` if present, otherwise `l2solver_result.job.recovery_transitions`. The separate field preserves retained cohort details when they exceed the receipt's metadata limits. Check the reported omission reasons and per-cohort limits for any details unavailable during recovery.
+
 **File recovery.** L2Solver searches contiguous data and selected archive members for PDF, GIF, JPEG, boxed JPEG XL, RIFF/WAVE, MP3 and MP4 boundaries. It checks structure without decoding pixels or playing media. A bare JPEG XL signature is a hint only on an already bounded object. Complete HTTP bodies, FTP candidates and validated archive members retain their original bytes even when the type is unknown. The summary and manifest flag conflicting member extensions, some one-byte header differences and possible GIF or JPEG files with replaced headers. The exporter never repairs the original bytes.
 
-An `extract` exit status of **3** means the export is partial. Check the incomplete components at the top of `summary.txt`. If a protocol parser reaches a separate limit, `limitations.txt` identifies the parser and the limit. The `application_checks` evidence records the untested ranges. If `recovery_memory` appears, retry with `l2solver extract traffic.pcapng --output recovered --refresh --jobs 1`. The previous export is retained. A capture with missing packets can remain partial even after a successful retry.
+An `extract` exit status of **3** means the export is partial. Check the incomplete components at the top of `summary.txt`. The human-readable limitations report puts recovery coverage first and groups repeated Case caveats by reason. Match the listed Case ordinals to headers in `evidence.jsonl.gz` for the original observations. If a protocol parser reaches a separate limit, `limitations.txt` identifies the parser and the limit. The `application_checks` evidence records the untested ranges. If `recovery_memory` appears, retry with `l2solver extract traffic.pcapng --output recovered --refresh --jobs 1`. The previous export is retained. A capture with missing packets can remain partial even after a successful retry.
 
-`--no-cache` skips recovery cache reads and writes. An existing matching output directory can still be reused. Use `--refresh` to recompute it.
+`--no-cache` skips shared recovery cache reads and writes. An existing matching output directory can still be reused. Use `--refresh` to recompute it.
+
+**Decoded archives.** In the fast profile, an independently decoded POSIX ustar archive can supply its own frame boundaries. The reader validates the whole archive before accepting any members. It retains the original bytes and member offsets and schedules each nonempty member for content analysis. Incomplete archives, unsupported headers and shared learning cohorts keep generic framing. Normal and deep profiles retain the speculative search over the original decoded bytes. Explicit framing selections remain available.
+
+**Continuing an investigation.** The default private workspace is `case.job`. Use `l2solver resume case.job` after an interruption or `l2solver extend case.job -o deeper --max-depth 12` to keep the original result and follow more levels. See [collection recovery, storage, search and provenance](docs/capture-regressions.md) for the workflow.
+
+**ZIP integrity.** The ordinary extraction summary groups observations by ZIP payload digest. A containing stream can have a nonzero prefix and a different full file hash. Check verified, failed and unchecked member counts before relying on the container. A CRC warning applies even when the structure is recognized.
+
+**Resuming an extraction on Linux.** Use separate paths for the original capture, a new private job directory and the published output. The parent directories must exist. The first command below creates a durable job. Run the second after an interruption. The final command checks the exported package without the workspace.
+
+```sh
+l2solver extract --workspace case.job --no-cache traffic.pcapng -o recovered
+l2solver extract --resume case.job --jobs 1
+l2solver verify-extract recovered --source traffic.pcapng --json
+```
+
+The workspace name first appears with its source-bound plan. An interruption before that commit can leave a private staging directory. Restart with the original command if the job name is absent. The workspace stores original paths, the source SHA-256, resolved memory budget, profile, analysis versions and tool settings in `plan.json`. Resume restores that plan. Use `--jobs` to change worker count and `--execution-memory-limit` to change the working budget for one attempt. For example, `l2solver extract --resume case.job --execution-memory-limit 4GiB` retries with a 4 GiB budget and the original search settings. Only one process may open a job for writing. Keep the original paths available. `status.json` records the attempt number, state and reuse count. A published attempt also records completeness and the manifest SHA-256. Retain a copy of that digest independently. Before replacing the output, the job records the candidate digest in `staged_publication` and keeps the previous digest. If interrupted during replacement, resume accepts an existing package matching either recorded publication. A hard stop can leave the state marked `running` until the next attempt.
+
+Recovery stage 52 uses checkpoint version 15. At the end of a cross-session application, a due checkpoint retains the applied cohort and remaining budgets. Resume can advance to the next cohort or publish the finished result. It records an ordered disposition for each scheduler candidate and counts grouped negative frame checks separately. The verifier checks those counts against the decoder links in each Case. The native cache uses version 11 for 64-bit extraction and version 10 for standalone workbench operations. On 64-bit systems, disposable, shared-cache and workspace extraction share the same graph limits. Cases beyond the legacy node, blob, mapping, detail or relationship limits require SQLite for checkpoints and worker handoff. The same applies when a live Case moves a large compressed report to a private file. SQLite preserves those bytes in checked chunks. Start a new workspace for a job created with an incompatible analysis version. Keep the previous workspace and publication until their contents have been checked. The verifier can still read supported older packages.
+
+Plain resume verifies and reuses an existing complete result. If a partial package records a recovery memory denial, resume retries the unfinished work. An explicit `--execution-memory-limit` also retries a verified partial result. Completed stages remain available, and the prior package stays in place until the next one is ready. A partial result caused by the frozen analysis policy can remain partial with more memory.
+
+Extraction from a regular file pins its SHA-256 and streams every admitted Case into the evidence sidecar, including runs with caching disabled. Allow disk space for evidence to grow larger than the capture. Standard input retains a 512 MiB aggregate sidecar budget. A failed write aborts publication. With a workspace, previously committed stages remain available for retry.
+
+The workspace can contain copies of sensitive bytes and can grow well beyond the capture size. It stays outside the shared cache and survives shared cache pruning. Allow space for private staging, the last good generation and its replacement. The initial `--cache-max-bytes` setting also bounds a workspace checkpoint, including its graph, even with `--no-cache`. The default is 2 GiB. Resume preserves that setting. Keep the job through verification. A successful restart cannot supply bytes missing from the input. See [forensic storage and qualification](docs/forensic-recovery-architecture.md) for the operating limits.
 
 > [!CAUTION]
 > **Treat recovered files as untrusted.** Review `recovered/summary.txt` and `recovered/manifest.json` before opening extracted files.
@@ -156,7 +205,7 @@ l2solver active stp guard-assess -i eth0 --allow-superior-bpdu --dedicated-inter
 - **Recovery & carving:** HTTP/1, FTP, DNS-TCP, SMB2, ZIP, PNG, PE, ELF, ASN.1 DER, `aes_gcm`, `scrypt`, `xor_repeat`, `zlib`/`gzip`, bit-plane carriers.
   - PNG recovery works by default. Pixel analysis requires `image-analysis`, included in the standard install and Linux package.
 - **Offline commands:** `assess`, `wifi assess`, `relationships`, `capture`, `baseline`, `policy`, `history`, `air-history`, `controls`, `report-validate`.
-- **Workbench commands:** `extract`, `refine`, `cache`, `workbench {index, indexed, build, stream, query, records, decode, expand, image-reachability, carrier*, tshark, endpoint, journal, correlate, review}`.
+- **Recovery and review** — Run `l2solver --help` for task groups and `l2solver workbench --help` for individual evidence operations.
 - **Active & ops commands:** `active`, `interfaces`, `aggregate`, `evidence`, `playbook`, `daemon`, `reports`, `version`, `doctor`, `completions`.
 
 </details>
@@ -184,7 +233,9 @@ L2Solver forbids `unsafe` in its own Rust code. The CLI runs unprivileged and de
 
 ---
 
-On Linux with a systemd user session, run [the extraction regression suite](scripts/test-extraction.sh) with `scripts/test-extraction.sh`. It starts the tests in a neutral scope inside the current slice so the TShark tests can exercise both permitted and refused launches.
+On Linux with a systemd user session, run [the extraction regression suite](scripts/test-extraction.sh) with `scripts/test-extraction.sh`. It starts the tests in a neutral scope inside the current slice so the TShark tests can exercise both permitted and refused launches. Use `scripts/test-extraction.sh --scale` for the generated flow sweep and `scripts/test-extraction.sh --graph-scale` for optimized graph qualification.
+
+Run `scripts/test-extraction.sh --qualification` on Linux with repository and generated inputs. It runs the workbench and extraction test targets, both graph scale tests, frame screening, the memory sweep, workspace interruption and relational analysis. The large tests use temporary disk space. The optional [capture regressions](docs/capture-regressions.md) run separately.
 
 Run `l2solver --help` or `l2solver <command> --help` for full usage.
 
