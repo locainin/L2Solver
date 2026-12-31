@@ -31,7 +31,7 @@ fn receipt_reuses_small_reservations_until_parser_returns() -> TestResult {
 fn receipt_borrows_plain_keys_and_decodes_escaped_duplicates() -> TestResult {
     let raw: &RawValue = serde_json::from_str(r#"{"z":false,"a":0,"\u0061":42,"abc":"ok"}"#)?;
     let scratch = Scratch::new(None)?;
-    let fields = RawObject::parse(raw, &scratch)?;
+    let fields = RawObject::parse(super::Json::parse(raw.get().as_bytes())?, &scratch)?;
     let (key, _) = fields.unique().nth(1).ok_or("missing key")?;
     let original = raw.get();
     let start = original.find("abc").ok_or("missing literal")?;
@@ -88,6 +88,75 @@ fn receipt_preserves_numeric_and_string_encoding() -> TestResult {
             })
             .is_err()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_fields_keep_json_boundaries_and_last_duplicate() -> TestResult {
+    let scratch = Scratch::new(None)?;
+    let row = r#" { "ü" : [ -7, 3e-4, null, [true, false], { "": [] } ],
+        "a":[ "},][", "\\", "\"\\", "λ", "\uD834\uDD1E" ],
+        "\u00fc": [ {"内": "a\tb"}, {}, 42 ] } "#;
+    let input = format!("[{}]", vec![row; 128].join(",\r\n"));
+    let actual = serde_json::to_vec(&CanonicalJson {
+        bytes: input.as_bytes(),
+        scratch: &scratch,
+    })?;
+    assert_eq!(
+        actual,
+        serde_json::to_vec(&serde_json::from_str::<serde_json::Value>(&input)?)?
+    );
+    for invalid in [
+        r#"{"a":[] "b":0}"#,
+        "[1,]",
+        "[[}]",
+        r#"[{"a":"\ud800"}]"#,
+        "[true]{}",
+    ] {
+        assert!(
+            serde_json::to_vec(&CanonicalJson {
+                bytes: invalid.as_bytes(),
+                scratch: &scratch
+            })
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+proptest::proptest! {
+    #[test]
+    fn receipt_strings_match_serde(
+        fields in proptest::collection::vec((".{0,32}", ".{0,48}"), 0..16),
+    ) {
+        let entries = fields.into_iter().enumerate().map(|(index, (key, text))| {
+            (key, serde_json::json!([index, {"text": text}, [], false]))
+        });
+        let reference = serde_json::Value::Object(entries.collect());
+        let bytes = serde_json::to_vec_pretty(&reference)?;
+        let scratch = Scratch::new(None)?;
+        let encoded = serde_json::to_vec(&CanonicalJson { bytes: &bytes, scratch: &scratch })?;
+        proptest::prop_assert_eq!(encoded, serde_json::to_vec(&reference)?);
+        let arena_encoded = crate::evidence::canonicalize_json(&bytes)?;
+        proptest::prop_assert_eq!(arena_encoded, serde_json::to_vec(&reference)?);
+    }
+}
+
+#[test]
+fn arena_canonicalize_matches_serde_and_rejects_invalid() -> TestResult {
+    let input = br#"{"z":1,"a":-0,"m":"\u0061\n\"\\","nested":{"start":1,"end":2},"a":2}"#;
+    let actual = crate::evidence::canonicalize_json(input)?;
+    let expected = serde_json::to_vec(&serde_json::from_slice::<serde_json::Value>(input)?)?;
+    assert_eq!(actual, expected);
+    for invalid in [
+        br#""\ud800""#.as_slice(),
+        br#"{"a":1,}"#,
+        br#""unterminated"#,
+        b"\"ctrl\x01char\"",
+        b"[1] trailing",
+    ] {
+        assert!(crate::evidence::canonicalize_json(invalid).is_err());
     }
     Ok(())
 }

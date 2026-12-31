@@ -7,10 +7,6 @@ use super::{
 use crate::evidence::{
     Case, DiskGraph, GraphRead, MAX_SOURCES, Node, RetainedEdge, SCHEMA_VERSION, Source,
 };
-use serde::{
-    Serialize,
-    ser::{Error, SerializeSeq},
-};
 use std::{borrow::Cow, io};
 
 #[derive(Clone, Copy)]
@@ -137,23 +133,3 @@ impl<'a> View<'a> {
 }
 
 type Page<'a, T> = io::Result<Cow<'a, [T]>>;
-
-// Page boundaries never enter the canonical Case identity
-pub(super) struct Section<F>(pub(super) F);
-
-impl<'a, T, I, F> Serialize for Section<F>
-where
-    T: Clone + Serialize + 'a,
-    I: Iterator<Item = Page<'a, T>>,
-    F: Fn() -> I,
-{
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(None)?;
-        for page in (self.0)() {
-            for item in page.map_err(S::Error::custom)?.iter() {
-                seq.serialize_element(item)?;
-            }
-        }
-        seq.end()
-    }
-}

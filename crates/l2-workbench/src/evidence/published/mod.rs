@@ -3,6 +3,7 @@
 mod api;
 mod arena_json;
 mod blob_index;
+mod blob_stream;
 mod canonical;
 mod canonical_json;
 mod details_budget;
@@ -22,4 +23,4 @@ pub use api::{
 pub use arena_json::canonicalize_json;
 pub use reader::{decode_published_evidence, visit_published_evidence};
 pub use receipts::{PrepackedReceipt, ReceiptPacker};
-pub use writer::write_published_case;
+pub use writer::{write_published_case, write_published_case_single_threaded};

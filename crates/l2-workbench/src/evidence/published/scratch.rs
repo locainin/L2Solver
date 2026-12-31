@@ -10,10 +10,12 @@ use std::{
 // release their leases promptly so one receipt cannot monopolize the job budget
 const REUSABLE_BYTES: u64 = 64 * 1024;
 
+// Retain a warm lease across consecutive blobs inside a chunk worker
 pub(super) struct Scratch {
     live: Cell<u64>,
     lease: RefCell<Option<MemoryLease>>,
     failure: Cell<Option<MemoryError>>,
+    reusable_cap: Cell<u64>,
 }
 
 impl Scratch {
@@ -26,7 +28,32 @@ impl Scratch {
             live: Cell::new(0),
             lease: RefCell::new(lease),
             failure: Cell::new(None),
+            reusable_cap: Cell::new(REUSABLE_BYTES),
         })
+    }
+
+    /// Allow a worker processing a bounded batch to retain up to `cap` bytes between blobs
+    /// without re-acquiring the global `MemoryBudget` mutex on every blob
+    pub(super) fn with_reusable_cap(budget: Option<&MemoryBudget>, cap: u64) -> io::Result<Self> {
+        let scratch = Self::new(budget)?;
+        scratch.reusable_cap.set(cap);
+        Ok(scratch)
+    }
+
+    /// Release any cached reusable capacity back to the shared budget
+    pub(super) fn flush_reusable(&self) -> io::Result<()> {
+        let mut lease = self.lease.borrow_mut();
+        let Some(lease) = lease.as_mut() else {
+            return Ok(());
+        };
+        let live = self.live.get();
+        if lease.bytes() > live
+            && let Err(error) = lease.try_resize(live)
+        {
+            self.failure.set(Some(error));
+            return Err(io::Error::other(error));
+        }
+        Ok(())
     }
 
     pub(super) fn claim(&self, bytes: u64) -> io::Result<Charge<'_>> {
@@ -71,6 +98,11 @@ impl Scratch {
         };
         let live = self.live.get() - bytes;
         self.live.set(live);
+        let cap = self.reusable_cap.get();
+        // Retain up to `cap` across sibling fields or bounded worker chunks to avoid mutex churn
+        if cap > REUSABLE_BYTES && lease.bytes() - live <= cap {
+            return;
+        }
         // The enclosing parser charge flushes spare capacity on success or error
         if reusable && live != 0 && lease.bytes() - live <= REUSABLE_BYTES {
             return;

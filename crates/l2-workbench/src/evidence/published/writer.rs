@@ -1,10 +1,11 @@
 //! Write one Case using bounded shared strings and compact graph references
 
-use super::super::{Case, DiskGraph, SourceRange, record::RecordRef};
-use super::view::{Section, View};
+use super::super::{Case, DiskGraph, EvidenceStatus, Node, RetainedEdge, SourceRange, record::RecordRef};
+use super::view::View;
 use super::{
     PublishedCaseUsage,
-    canonical::{BlobRecords, CanonicalRecord, HASH_DOMAIN, PLACEHOLDER},
+    blob_stream::write_blobs,
+    canonical::{BlobRecords, HASH_DOMAIN, Metadata, PLACEHOLDER, Pass},
     format::{HeaderRef, MAX_DICTIONARY_BYTES, MAX_STRINGS, VERSION},
     runs::next_run,
     scratch::Scratch,
@@ -19,7 +20,7 @@ use serde::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Write},
 };
 
@@ -39,7 +40,21 @@ pub fn write_published_case<W: Write>(
     writer: W,
     budget: Option<&MemoryBudget>,
 ) -> io::Result<PublishedCaseUsage> {
-    publish(View::Memory(case), None, scope, ordinal, writer, budget)
+    publish(View::Memory(case), None, scope, ordinal, writer, budget, 8)
+}
+
+/// Write one normalized Case without spawning inner worker threads (for callers already parallelizing across Cases)
+///
+/// # Errors
+/// Returns an error for an invalid ordinal, invalid receipt JSON, or a failed write
+pub fn write_published_case_single_threaded<W: Write>(
+    case: &Case,
+    scope: &Value,
+    ordinal: u64,
+    writer: W,
+    budget: Option<&MemoryBudget>,
+) -> io::Result<PublishedCaseUsage> {
+    publish(View::Memory(case), None, scope, ordinal, writer, budget, 1)
 }
 
 impl DiskGraph {
@@ -59,7 +74,7 @@ impl DiskGraph {
         let workspace = Scratch::new(budget)?;
         workspace.grow(4 * 1024 * 1024)?;
         self.verified_snapshot(|limit| {
-            publish(View::Disk(self), limit, scope, ordinal, writer, budget)
+            publish(View::Disk(self), limit, scope, ordinal, writer, budget, 1)
         })
     }
 }
@@ -71,44 +86,68 @@ fn publish(
     ordinal: u64,
     writer: impl Write,
     budget: Option<&MemoryBudget>,
+    max_workers: usize,
 ) -> io::Result<PublishedCaseUsage> {
     if ordinal == 0 {
         return Err(io::Error::other("evidence ordinal must be one-based"));
     }
-    let scratch = Scratch::new(budget)?;
+    // In single-threaded multi-Case worker mode, retain a small reusable lease across blobs
+    // to avoid thrashing the shared MemoryBudget mutex
+    let scratch = if max_workers == 1
+        && budget.and_then(|b| b.snapshot().ok()).is_some_and(|s| {
+            s.limit_bytes.saturating_sub(s.used_bytes) >= 32 * 1024 * 1024
+        }) {
+        Scratch::with_reusable_cap(budget, 2 * 1024 * 1024)?
+    } else {
+        Scratch::new(budget)?
+    };
     let (counts, metadata) = case.header(blob_limit)?;
     let blobs = BlobRecords::new(case, counts.blobs, &scratch)?;
-    let canonical = CanonicalRecord {
-        case_id: PLACEHOLDER,
-        scope,
-        metadata,
-        sources: Section(|| case.sources()),
-        blobs: &blobs,
-        nodes: super::receipts::LogicalNodes(case, &blobs.index),
-        edges: Section(|| case.edges()),
-        limitations: Section(|| case.limitations()),
-    };
     let mut hash = Sha256Writer::new();
     // The ordinal preserves identity when equal Cases are selected more than once
     hash.update(HASH_DOMAIN);
     hash.update(ordinal.to_be_bytes());
-    serde_json::to_writer(&mut hash, &canonical).map_err(|error| scratch.error(error))?;
-    hash.write_all(b"\n")?;
+    let mut collected = DictionaryCollector::default();
+    // Stream the canonical record into the digest while gathering dictionary candidates
+    {
+        let mut buffer = io::BufWriter::with_capacity(64 * 1024, &mut hash);
+        write_canonical_identity(
+            &mut buffer,
+            case,
+            scope,
+            &metadata,
+            &blobs,
+            budget,
+            max_workers,
+            &mut collected,
+        )
+        .map_err(|error| scratch.error(error))?;
+        buffer.flush()?;
+    }
     let case_id = format!("case-{}", hash.finalize_hex());
 
-    let dictionary = build_dictionary(case, &scratch)?;
+    let dictionary = collected.finish(case, &scratch)?;
     let mut output = BoundedWriter::new(writer, u64::MAX);
     let header = HeaderRef {
         version: VERSION,
         case_id: &case_id,
         ordinal,
         scope,
-        metadata: &canonical.metadata,
+        metadata: &metadata,
         strings: &dictionary.values,
         counts,
     };
-    write_graph(&mut output, case, canonical.blobs, &header, &dictionary)
-        .map_err(|error| scratch.error(error))?;
+    write_graph(
+        &mut output,
+        case,
+        &blobs,
+        budget,
+        max_workers,
+        &header,
+        &dictionary,
+    )
+    .map_err(|error| scratch.error(error))?;
+    scratch.flush_reusable()?;
     scratch.check()?;
     Ok(PublishedCaseUsage {
         case_id,
@@ -116,46 +155,230 @@ fn publish(
     })
 }
 
-fn build_dictionary(case: View<'_>, scratch: &Scratch) -> io::Result<Dictionary> {
-    // Dictionary entries must survive the page that first introduced them
-    let mut dictionary = Dictionary::default();
-    // Keep graph kinds and relationship text ahead of less frequently repeated details
-    for page in case.nodes() {
-        for node in page?.iter() {
-            dictionary.add(&node.kind, scratch)?;
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Streams canonical record sections into the identity digest while collecting dictionary strings"
+)]
+fn write_canonical_identity<W: Write>(
+    out: &mut W,
+    case: View<'_>,
+    scope: &Value,
+    metadata: &Metadata,
+    blobs: &BlobRecords<'_>,
+    budget: Option<&MemoryBudget>,
+    max_workers: usize,
+    collected: &mut DictionaryCollector,
+) -> io::Result<()> {
+    out.write_all(b"{\"case_id\":")?;
+    serde_json::to_writer(&mut *out, PLACEHOLDER).map_err(io::Error::other)?;
+    out.write_all(b",\"scope\":")?;
+    serde_json::to_writer(&mut *out, scope).map_err(io::Error::other)?;
+    out.write_all(b",\"metadata\":")?;
+    serde_json::to_writer(&mut *out, metadata).map_err(io::Error::other)?;
+    out.write_all(b",\"sources\":[")?;
+    let mut first = true;
+    for page in case.sources() {
+        for source in page?.iter() {
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            serde_json::to_writer(&mut *out, source).map_err(io::Error::other)?;
         }
     }
+    out.write_all(b"],\"blobs\":[")?;
+    write_blobs(blobs, Pass::Identity, budget, max_workers, out)?;
+    out.write_all(b"],\"nodes\":[")?;
+    first = true;
+    for page in case.nodes() {
+        for node in page?.iter() {
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            collected.observe_node(node);
+            write_logical_node(&mut *out, node, &blobs.index)?;
+        }
+    }
+    out.write_all(b"],\"edges\":[")?;
+    first = true;
+    let mut edge_buf = Vec::with_capacity(512);
     for page in case.edges() {
         for edge in page?.iter() {
-            dictionary.add(&edge.relation, scratch)?;
-            dictionary.add(&edge.reason, scratch)?;
+            edge_buf.clear();
+            if !first {
+                edge_buf.push(b',');
+            }
+            first = false;
+            collected.observe_edge(&edge.relation, &edge.reason);
+            format_canonical_edge(edge, &mut edge_buf)?;
+            out.write_all(&edge_buf)?;
         }
     }
-    for page in case.nodes() {
-        for node in page?.iter() {
-            if let Value::Object(fields) = &node.details {
-                for (key, value) in fields {
-                    dictionary.add(key, scratch)?;
-                    if let Value::String(text) = value {
-                        // Digests are usually unique and would crowd useful shared descriptions out
-                        if !(text.starts_with("sha256:")
-                            || text.len() == 64
-                                && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                        {
-                            dictionary.add(text, scratch)?;
-                        }
-                    }
+    out.write_all(b"],\"limitations\":[")?;
+    first = true;
+    for page in case.limitations() {
+        for limitation in page?.iter() {
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            serde_json::to_writer(&mut *out, limitation).map_err(io::Error::other)?;
+        }
+    }
+    out.write_all(b"]}\n")
+}
+
+#[derive(Serialize)]
+struct LogicalNodeRef<'a> {
+    id: u64,
+    kind: &'a str,
+    blob: Option<&'a str>,
+    ranges: &'a [SourceRange],
+    details: &'a Value,
+}
+
+fn write_logical_node<W: Write>(
+    out: &mut W,
+    node: &Node,
+    index: &super::blob_index::BlobIndex,
+) -> io::Result<()> {
+    if let Some(report) = index.report(node.blob.as_deref())? {
+        if !super::receipts::eligible(&node.kind) || !node.ranges.is_empty() {
+            return Err(super::receipts::invalid());
+        }
+        let logical = LogicalNodeRef {
+            id: node.id,
+            kind: &node.kind,
+            blob: Some(&report.id),
+            ranges: &node.ranges,
+            details: &node.details,
+        };
+        serde_json::to_writer(out, &logical).map_err(io::Error::other)
+    } else {
+        serde_json::to_writer(out, node).map_err(io::Error::other)
+    }
+}
+
+#[derive(Default)]
+struct StringBucket {
+    seen: HashSet<String>,
+    values: Vec<String>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl StringBucket {
+    fn push(&mut self, value: &str, max_strings: usize, max_bytes: usize) {
+        if self.overflowed || self.seen.contains(value) {
+            return;
+        }
+        let Some(next_bytes) = self.bytes.checked_add(value.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        if self.values.len() >= max_strings || next_bytes > max_bytes {
+            self.overflowed = true;
+            return;
+        }
+        let owned = value.to_owned();
+        self.seen.insert(owned.clone());
+        self.values.push(owned);
+        self.bytes = next_bytes;
+    }
+}
+
+#[derive(Default)]
+struct DictionaryCollector {
+    kinds: StringBucket,
+    edges: StringBucket,
+    details: StringBucket,
+}
+
+impl DictionaryCollector {
+    fn observe_node(&mut self, node: &Node) {
+        self.kinds
+            .push(&node.kind, MAX_STRINGS, MAX_DICTIONARY_BYTES);
+        if let Value::Object(fields) = &node.details {
+            // Allow modest headroom so strings shared with kinds/edges cannot truncate details early
+            let max_s = MAX_STRINGS + 256;
+            let max_b = MAX_DICTIONARY_BYTES + 64 * 1024;
+            for (key, value) in fields {
+                if !self.kinds.seen.contains(key.as_str()) {
+                    self.details.push(key, max_s, max_b);
+                }
+                if let Value::String(text) = value
+                    && !(text.starts_with("sha256:")
+                        || text.len() == 64
+                            && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    && !self.kinds.seen.contains(text.as_str())
+                {
+                    self.details.push(text, max_s, max_b);
                 }
             }
         }
     }
-    Ok(dictionary)
+
+    fn observe_edge(&mut self, relation: &str, reason: &str) {
+        let max_s = MAX_STRINGS + 256;
+        let max_b = MAX_DICTIONARY_BYTES + 64 * 1024;
+        if !self.kinds.seen.contains(relation) {
+            self.edges.push(relation, max_s, max_b);
+        }
+        if !self.kinds.seen.contains(reason) {
+            self.edges.push(reason, max_s, max_b);
+        }
+    }
+
+    fn finish(self, case: View<'_>, scratch: &Scratch) -> io::Result<Dictionary> {
+        let mut dictionary = Dictionary::default();
+        for text in &self.kinds.values {
+            dictionary.add(text, scratch)?;
+        }
+        if self.edges.overflowed {
+            for page in case.edges() {
+                for edge in page?.iter() {
+                    dictionary.add(&edge.relation, scratch)?;
+                    dictionary.add(&edge.reason, scratch)?;
+                }
+            }
+        } else {
+            for text in &self.edges.values {
+                dictionary.add(text, scratch)?;
+            }
+        }
+        if self.details.overflowed {
+            for page in case.nodes() {
+                for node in page?.iter() {
+                    if let Value::Object(fields) = &node.details {
+                        for (key, value) in fields {
+                            dictionary.add(key, scratch)?;
+                            if let Value::String(text) = value
+                                && !(text.starts_with("sha256:")
+                                    || text.len() == 64
+                                        && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                            {
+                                dictionary.add(text, scratch)?;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for text in &self.details.values {
+                dictionary.add(text, scratch)?;
+            }
+        }
+        Ok(dictionary)
+    }
 }
 
 fn write_graph<W: Write>(
     output: &mut BoundedWriter<W>,
     case: View<'_>,
     blobs: &BlobRecords<'_>,
+    budget: Option<&MemoryBudget>,
+    max_workers: usize,
     header: &HeaderRef<'_>,
     dictionary: &Dictionary,
 ) -> io::Result<()> {
@@ -165,9 +388,7 @@ fn write_graph<W: Write>(
             write_record(output, "source", source)?;
         }
     }
-    for blob in blobs.iter() {
-        write_record(output, "blob", &blob?.normalized())?;
-    }
+    write_blobs(blobs, Pass::Output, budget, max_workers, output)?;
     for page in case.nodes() {
         for node in page?.iter() {
             let ranges = Ranges {
@@ -194,36 +415,23 @@ fn write_graph<W: Write>(
             write_record(output, "node", &record)?;
         }
     }
+    let mut edge_buf = Vec::with_capacity(256);
     for page in case.edges() {
         let page = page?;
         let mut edges = page.as_ref();
         while let Some((edge, rest)) = edges.split_first() {
+            edge_buf.clear();
             // Encode only consecutive identical descriptions and keep every edge position
             if let Some(run) = next_run(edges) {
-                let record = (
-                    edge.from,
-                    edge.to,
-                    run.from_step,
-                    run.to_step,
-                    run.length,
-                    dictionary.reference(&edge.relation),
-                    edge.status,
-                    dictionary.reference(&edge.reason),
-                );
-                write_record(output, "edge_run", &record)?;
+                format_published_edge_run(edge, &run, dictionary, &mut edge_buf)?;
+                output.write_all(&edge_buf)?;
                 edges = edges
                     .get(run.length..)
                     .ok_or_else(|| io::Error::other("invalid evidence edge run"))?;
                 continue;
             }
-            let record = (
-                edge.from,
-                edge.to,
-                dictionary.reference(&edge.relation),
-                edge.status,
-                dictionary.reference(&edge.reason),
-            );
-            write_record(output, "edge", &record)?;
+            format_published_edge(edge, dictionary, &mut edge_buf)?;
+            output.write_all(&edge_buf)?;
             edges = rest;
         }
     }
@@ -243,6 +451,131 @@ fn write_record<W: Write, T: Serialize + ?Sized>(
 ) -> io::Result<()> {
     serde_json::to_writer(&mut *output, &RecordRef { record, value }).map_err(io::Error::other)?;
     output.write_all(b"\n")
+}
+
+const fn status_json(status: EvidenceStatus) -> &'static [u8] {
+    match status {
+        EvidenceStatus::Observed => b"\"observed\"",
+        EvidenceStatus::Hypothesis => b"\"hypothesis\"",
+        EvidenceStatus::ConstraintSatisfied => b"\"constraint_satisfied\"",
+        EvidenceStatus::ConstraintFailed => b"\"constraint_failed\"",
+        EvidenceStatus::Unresolved => b"\"unresolved\"",
+    }
+}
+
+fn push_u64(value: u64, out: &mut Vec<u8>) {
+    let mut buf = [0_u8; 20];
+    let mut n = value;
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        if let Some(slot) = buf.get_mut(pos) {
+            let [digit, ..] = (n % 10).to_le_bytes();
+            *slot = b'0' + digit;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Some(digits) = buf.get(pos..) {
+        out.extend_from_slice(digits);
+    }
+}
+
+fn push_i8(value: i8, out: &mut Vec<u8>) {
+    match value {
+        -1 => out.extend_from_slice(b"-1"),
+        0 => out.push(b'0'),
+        1 => out.push(b'1'),
+        _ => {
+            if value < 0 {
+                out.push(b'-');
+            }
+            push_u64(u64::from(value.unsigned_abs()), out);
+        }
+    }
+}
+
+fn push_json_str(value: &str, out: &mut Vec<u8>) -> io::Result<()> {
+    if value
+        .bytes()
+        .all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+    {
+        out.push(b'"');
+        out.extend_from_slice(value.as_bytes());
+        out.push(b'"');
+        return Ok(());
+    }
+    serde_json::to_writer(out, value).map_err(io::Error::other)
+}
+
+fn push_text_ref(dictionary: &Dictionary, value: &str, out: &mut Vec<u8>) -> io::Result<()> {
+    if let Some(&idx) = dictionary.indexes.get(value) {
+        push_u64(idx as u64, out);
+        return Ok(());
+    }
+    push_json_str(value, out)
+}
+
+fn format_canonical_edge(edge: &RetainedEdge, out: &mut Vec<u8>) -> io::Result<()> {
+    out.extend_from_slice(b"{\"from\":");
+    push_u64(edge.from, out);
+    out.extend_from_slice(b",\"to\":");
+    push_u64(edge.to, out);
+    out.extend_from_slice(b",\"relation\":");
+    push_json_str(&edge.relation, out)?;
+    out.extend_from_slice(b",\"status\":");
+    out.extend_from_slice(status_json(edge.status));
+    out.extend_from_slice(b",\"reason\":");
+    push_json_str(&edge.reason, out)?;
+    out.push(b'}');
+    Ok(())
+}
+
+fn format_published_edge(
+    edge: &RetainedEdge,
+    dictionary: &Dictionary,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    out.extend_from_slice(b"{\"record\":\"edge\",\"value\":[");
+    push_u64(edge.from, out);
+    out.push(b',');
+    push_u64(edge.to, out);
+    out.push(b',');
+    push_text_ref(dictionary, &edge.relation, out)?;
+    out.push(b',');
+    out.extend_from_slice(status_json(edge.status));
+    out.push(b',');
+    push_text_ref(dictionary, &edge.reason, out)?;
+    out.extend_from_slice(b"]}\n");
+    Ok(())
+}
+
+fn format_published_edge_run(
+    edge: &RetainedEdge,
+    run: &super::runs::Run,
+    dictionary: &Dictionary,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    out.extend_from_slice(b"{\"record\":\"edge_run\",\"value\":[");
+    push_u64(edge.from, out);
+    out.push(b',');
+    push_u64(edge.to, out);
+    out.push(b',');
+    push_i8(run.from_step, out);
+    out.push(b',');
+    push_i8(run.to_step, out);
+    out.push(b',');
+    push_u64(run.length as u64, out);
+    out.push(b',');
+    push_text_ref(dictionary, &edge.relation, out)?;
+    out.push(b',');
+    out.extend_from_slice(status_json(edge.status));
+    out.push(b',');
+    push_text_ref(dictionary, &edge.reason, out)?;
+    out.extend_from_slice(b"]}\n");
+    Ok(())
 }
 
 #[derive(Default)]

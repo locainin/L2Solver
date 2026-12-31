@@ -296,3 +296,62 @@ fn live_metadata_streams_past_the_read_budget() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn metadata_only_packages_still_require_valid_json() -> TestResult {
+    let mut case = Case::new();
+    let mut body = receipt();
+    body.push(b'}');
+    case.add_export_receipt_node("recovery_record_discovery_report", &body, json!({}))?;
+    assert!(case.resource_usage().blob_bytes < body.len());
+    let mut output = Vec::new();
+    assert!(write_published_case(&case, &json!({}), 1, &mut output, None).is_err());
+    assert!(output.is_empty());
+    Ok(())
+}
+
+#[test]
+fn prepacked_and_high_budget_plain_receipts_publish_identically() -> TestResult {
+    use l2_workbench::{evidence::ReceiptPacker, job::MemoryBudget};
+
+    const KIND: &str = "record_parse_receipt";
+    let body = receipt();
+    let details = json!({"representation":"json_blob"});
+    let scope = json!({"kind":"flow","flow_id":7});
+
+    let mut reference = Case::new();
+    reference.add_export_receipt_node(KIND, &body, details.clone())?;
+    let mut expected = Vec::new();
+    let expected_usage = write_published_case(&reference, &scope, 1, &mut expected, None)?;
+
+    // Packed prepack path (no budget -> packs off-Case)
+    let mut packer = ReceiptPacker::new();
+    let prepacked = packer.prepack(KIND, &body)?;
+    let mut packed_case = Case::new();
+    packed_case.add_prepacked_export_receipt_node(KIND, &body, prepacked, details.clone())?;
+    let mut packed_out = Vec::new();
+    assert_eq!(
+        write_published_case(&packed_case, &scope, 1, &mut packed_out, None)?,
+        expected_usage
+    );
+    assert_eq!(packed_out, expected);
+
+    // High-budget plain-preferred path (>= 512 MiB budget)
+    let budget = MemoryBudget::new(512 << 20);
+    let mut plain_case = Case::with_memory_budget(&budget)?;
+    assert!(plain_case.prefers_plain_receipt(body.len()));
+    let prehashed = Some(ReceiptPacker::prehash_plain(&body));
+    let id = plain_case.add_prepacked_export_receipt_node(KIND, &body, prehashed, details)?;
+    assert_eq!(
+        plain_case.read_export_receipt::<serde_json::Value>(id)?,
+        serde_json::from_slice::<serde_json::Value>(&body)?
+    );
+    assert_eq!(plain_case.analysis_blob_bytes(), body.len());
+    let mut plain_out = Vec::new();
+    assert_eq!(
+        write_published_case(&plain_case, &scope, 1, &mut plain_out, Some(&budget))?,
+        expected_usage
+    );
+    assert_eq!(plain_out, expected);
+    Ok(())
+}

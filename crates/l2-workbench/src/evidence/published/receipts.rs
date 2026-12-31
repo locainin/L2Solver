@@ -10,10 +10,6 @@ use crate::evidence::case::payloads::{
 };
 use crate::{evidence::graph::CHUNK, job::MemoryClass};
 use flate2::{Compress, Compression, FlushCompress, Status};
-use serde::{
-    Serialize,
-    ser::{Error as _, SerializeSeq},
-};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -748,22 +744,6 @@ impl Receipt {
         }))
     }
 
-    pub(super) fn decode(&self, stored: &[u8]) -> io::Result<Vec<u8>> {
-        let mut decoded = self.reader(stored)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.length)
-            .map_err(io::Error::other)?;
-        bytes.resize(self.length, 0);
-        decoded.read_exact(&mut bytes)?;
-        // The final checksum can follow an exactly full output buffer
-        if decoded.read(&mut [0])? != 0 {
-            return Err(invalid());
-        }
-        serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).map_err(io::Error::other)?;
-        Ok(bytes)
-    }
-
     pub(super) const fn scratch_bytes(&self) -> u64 {
         self.length as u64 + CODEC_BYTES
     }
@@ -816,32 +796,5 @@ impl BlobIndex {
             }
         }
         Ok(())
-    }
-}
-
-pub(super) struct LogicalNodes<'a>(pub(super) View<'a>, pub(super) &'a BlobIndex);
-
-impl Serialize for LogicalNodes<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(None)?;
-        for page in self.0.nodes() {
-            for node in page.map_err(S::Error::custom)?.iter() {
-                if let Some(report) = self
-                    .1
-                    .report(node.blob.as_deref())
-                    .map_err(S::Error::custom)?
-                {
-                    if !eligible(&node.kind) || !node.ranges.is_empty() {
-                        return Err(S::Error::custom(invalid()));
-                    }
-                    let mut original = node.clone();
-                    original.blob = Some(report.into_owned().id);
-                    sequence.serialize_element(&original)?;
-                } else {
-                    sequence.serialize_element(node)?;
-                }
-            }
-        }
-        sequence.end()
     }
 }
