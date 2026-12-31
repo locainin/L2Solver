@@ -160,3 +160,33 @@ fn arena_canonicalize_matches_serde_and_rejects_invalid() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn wide_arrays_require_more_than_depth_workspace() -> TestResult {
+    let budget = MemoryBudget::new(8192);
+    let scratch = Scratch::new(Some(&budget))?;
+    let input = format!("[{}0]", "0,".repeat(4096));
+    let value = CanonicalJson {
+        bytes: input.as_bytes(),
+        scratch: &scratch,
+    };
+    assert!(serde_json::to_vec(&value).is_err());
+    assert_eq!(budget.snapshot()?.used_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn reused_array_storage_stays_charged_until_drop() -> TestResult {
+    let budget = MemoryBudget::new(128 * 1024);
+    let scratch = Scratch::new(Some(&budget))?;
+    let mut arena = super::super::arena_json::JsonArena::new(&scratch);
+    let input = format!("[{}0]", "0,".repeat(1023));
+    arena.parse(input.as_bytes(), &scratch)?;
+    let retained = budget.snapshot()?.used_bytes;
+    assert!(retained >= 1024 * 8);
+    arena.parse(b"[1,2]", &scratch)?;
+    assert_eq!(budget.snapshot()?.used_bytes, retained);
+    drop(arena);
+    assert_eq!(budget.snapshot()?.used_bytes, 0);
+    Ok(())
+}

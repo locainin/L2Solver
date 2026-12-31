@@ -56,6 +56,14 @@ impl Scratch {
         Ok(())
     }
 
+    pub(super) fn empty_charge(&self) -> Charge<'_> {
+        Charge {
+            scratch: self,
+            bytes: 0,
+            reusable: false,
+        }
+    }
+
     pub(super) fn claim(&self, bytes: u64) -> io::Result<Charge<'_>> {
         self.grow(bytes)?;
         Ok(Charge {

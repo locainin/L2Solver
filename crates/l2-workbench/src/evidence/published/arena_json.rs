@@ -7,7 +7,7 @@
 use super::{
     canonical_json::MAX_DEPTH,
     schema::{MAX_SCHEMA_BYTES, MAX_SCHEMA_FIELDS, MAX_SCHEMA_SOURCE_DEPTH, MAX_SCHEMAS},
-    scratch::Scratch,
+    scratch::{Charge, Scratch},
 };
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
@@ -18,7 +18,10 @@ use std::{
 #[derive(Clone, Copy)]
 enum KeyRef {
     // Plain unescaped key slice in the input (inner bytes without quotes)
-    Borrowed { start: u32, len: u32 },
+    Borrowed {
+        start: u32,
+        len: u32,
+    },
     // Unescaped key stored in `arena.decoded_keys` (decoded UTF-8) + JSON-quoted slice in `arena.escaped_out`
     Escaped {
         decoded_start: u32,
@@ -34,10 +37,19 @@ enum ArenaNode {
     False,
     True,
     // Already-canonical raw JSON slice in input bytes (quoted plain string or canonical int)
-    InputRaw { start: u32, len: u32 },
+    InputRaw {
+        start: u32,
+        len: u32,
+    },
     // Already-canonical JSON slice in `arena.escaped_out` (escaped string or normalized number)
-    ArenaRaw { start: u32, len: u32 },
-    Array { start: u32, len: u32 },
+    ArenaRaw {
+        start: u32,
+        len: u32,
+    },
+    Array {
+        start: u32,
+        len: u32,
+    },
     Object {
         start: u32,
         len: u32,
@@ -49,14 +61,14 @@ enum ArenaNode {
 const NO_SCHEMA: u16 = u16::MAX;
 
 /// Reusable single-pass JSON arena shared across receipts on one thread
-#[derive(Default)]
-pub(super) struct JsonArena {
+pub(super) struct JsonArena<'budget> {
+    storage: Charge<'budget>,
     nodes: Vec<ArenaNode>,
     members: Vec<(KeyRef, u32)>,
     elements: Vec<u32>,
     temp_members: Vec<(KeyRef, u32)>,
     temp_elements: Vec<u32>,
-    decoded_keys: String,
+    decoded_keys: Vec<u8>,
     escaped_out: Vec<u8>,
     max_depth: usize,
     root: u32,
@@ -66,9 +78,53 @@ pub(super) struct JsonArena {
     schema_lookup: HashMap<u64, Vec<u16>>,
 }
 
-impl JsonArena {
-    pub(super) fn new() -> Self {
-        Self::default()
+// Admit capacity increases before allocation. Clearing a reused vector keeps its charge
+#[inline]
+fn reserve<T>(values: &mut Vec<T>, additional: usize, storage: &mut Charge<'_>) -> io::Result<()> {
+    let capacity = values.capacity();
+    if additional <= capacity - values.len() {
+        return Ok(());
+    }
+    grow_storage(values, additional, storage)
+}
+
+// Reused buffers normally have enough space for the next receipt
+#[cold]
+fn grow_storage<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    storage: &mut Charge<'_>,
+) -> io::Result<()> {
+    let capacity = values.capacity();
+    let overflow = || io::Error::other("receipt arena capacity overflow");
+    let needed = values.len().checked_add(additional).ok_or_else(overflow)?;
+    let target = needed.max(capacity.saturating_mul(2)).max(4);
+    let bytes = (target - capacity)
+        .checked_mul(size_of::<T>())
+        .ok_or_else(overflow)?;
+    storage.grow(u64::try_from(bytes).map_err(io::Error::other)?)?;
+    values
+        .try_reserve_exact(target - values.len())
+        .map_err(io::Error::other)
+}
+
+impl<'budget> JsonArena<'budget> {
+    pub(super) fn new(scratch: &'budget Scratch) -> Self {
+        Self {
+            storage: scratch.empty_charge(),
+            nodes: Vec::new(),
+            members: Vec::new(),
+            elements: Vec::new(),
+            temp_members: Vec::new(),
+            temp_elements: Vec::new(),
+            decoded_keys: Vec::new(),
+            escaped_out: Vec::new(),
+            max_depth: 0,
+            root: 0,
+            schema_shapes: Vec::new(),
+            schema_keys: Vec::new(),
+            schema_lookup: HashMap::new(),
+        }
     }
 
     pub(super) const fn within_schema_depth(&self) -> bool {
@@ -123,12 +179,7 @@ impl JsonArena {
         self.write_canonical_node(self.root, bytes, out)
     }
 
-    fn write_canonical_node(
-        &self,
-        index: u32,
-        bytes: &[u8],
-        out: &mut Vec<u8>,
-    ) -> io::Result<()> {
+    fn write_canonical_node(&self, index: u32, bytes: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let node = *self
             .nodes
             .get(index as usize)
@@ -310,9 +361,8 @@ impl JsonArena {
         let end = (start as usize)
             .checked_add(count)
             .ok_or_else(|| io::Error::other("member range overflow"))?;
-        self.schema_keys
-            .try_reserve(count)
-            .map_err(io::Error::other)?;
+        reserve(&mut self.schema_keys, count, &mut self.storage)?;
+        reserve(&mut self.schema_shapes, 1, &mut self.storage)?;
         for pos in (start as usize)..end {
             let key = self
                 .members
@@ -336,13 +386,7 @@ impl JsonArena {
         Ok(hasher.finish())
     }
 
-    fn find_shape(
-        &self,
-        start: u32,
-        len: u32,
-        hash: u64,
-        bytes: &[u8],
-    ) -> io::Result<Option<u16>> {
+    fn find_shape(&self, start: u32, len: u32, hash: u64, bytes: &[u8]) -> io::Result<Option<u16>> {
         let Some(bucket) = self.schema_lookup.get(&hash) else {
             return Ok(None);
         };
@@ -442,7 +486,6 @@ impl JsonArena {
                     .checked_add(decoded_len as usize)
                     .ok_or_else(|| io::Error::other("key range overflow"))?;
                 self.decoded_keys
-                    .as_bytes()
                     .get(s..e)
                     .ok_or_else(|| io::Error::other("invalid decoded key slice"))
             }
@@ -473,15 +516,15 @@ impl JsonArena {
     }
 }
 
-struct Parser<'a, 'b> {
-    arena: &'a mut JsonArena,
+struct Parser<'a, 'b, 'budget> {
+    arena: &'a mut JsonArena<'budget>,
     bytes: &'b [u8],
     text: &'b str,
     pos: usize,
     scratch: &'a Scratch,
 }
 
-impl Parser<'_, '_> {
+impl Parser<'_, '_, '_> {
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
@@ -514,6 +557,7 @@ impl Parser<'_, '_> {
 
     fn push_node(&mut self, node: ArenaNode) -> io::Result<u32> {
         let index = u32::try_from(self.arena.nodes.len()).map_err(io::Error::other)?;
+        reserve(&mut self.arena.nodes, 1, &mut self.arena.storage)?;
         self.arena.nodes.push(node);
         Ok(index)
     }
@@ -543,7 +587,9 @@ impl Parser<'_, '_> {
             .get(..offset)
             .ok_or_else(|| io::Error::other("invalid JSON string slice"))?;
         if inner.iter().any(|&b| b < 0x20) {
-            return Err(io::Error::other("unescaped control character in JSON string"));
+            return Err(io::Error::other(
+                "unescaped control character in JSON string",
+            ));
         }
         let hit = inner_start + offset;
         if self.bytes.get(hit) == Some(&b'\\') {
@@ -573,9 +619,14 @@ impl Parser<'_, '_> {
             .ok_or_else(|| io::Error::other("receipt string size overflow"))?;
         let _charge = self.scratch.claim_field(cost)?;
         let out_start = u32::try_from(self.arena.escaped_out.len()).map_err(io::Error::other)?;
+        reserve(
+            &mut self.arena.escaped_out,
+            raw_len,
+            &mut self.arena.storage,
+        )?;
         serde_json::to_writer(&mut self.arena.escaped_out, &decoded).map_err(io::Error::other)?;
-        let out_len =
-            u32::try_from(self.arena.escaped_out.len() - out_start as usize).map_err(io::Error::other)?;
+        let out_len = u32::try_from(self.arena.escaped_out.len() - out_start as usize)
+            .map_err(io::Error::other)?;
         self.pos = start + raw_len;
         self.push_node(ArenaNode::ArenaRaw {
             start: out_start,
@@ -613,17 +664,31 @@ impl Parser<'_, '_> {
                 .ok_or_else(|| io::Error::other("invalid escaped JSON key"))?
                 .map_err(io::Error::other)?;
             let raw_len = stream.byte_offset();
+            let _temporary = self
+                .scratch
+                .claim_field(u64::try_from(decoded.capacity()).map_err(io::Error::other)?)?;
             let decoded_start =
                 u32::try_from(self.arena.decoded_keys.len()).map_err(io::Error::other)?;
-            self.arena.decoded_keys.push_str(&decoded);
+            reserve(
+                &mut self.arena.decoded_keys,
+                decoded.len(),
+                &mut self.arena.storage,
+            )?;
+            self.arena
+                .decoded_keys
+                .extend_from_slice(decoded.as_bytes());
             let decoded_len = u32::try_from(decoded.len()).map_err(io::Error::other)?;
             let quoted_start =
                 u32::try_from(self.arena.escaped_out.len()).map_err(io::Error::other)?;
+            reserve(
+                &mut self.arena.escaped_out,
+                raw_len,
+                &mut self.arena.storage,
+            )?;
             serde_json::to_writer(&mut self.arena.escaped_out, &decoded)
                 .map_err(io::Error::other)?;
-            let quoted_len =
-                u32::try_from(self.arena.escaped_out.len() - quoted_start as usize)
-                    .map_err(io::Error::other)?;
+            let quoted_len = u32::try_from(self.arena.escaped_out.len() - quoted_start as usize)
+                .map_err(io::Error::other)?;
             self.pos = start + raw_len;
             return Ok(KeyRef::Escaped {
                 decoded_start,
@@ -660,6 +725,7 @@ impl Parser<'_, '_> {
             .ok_or_else(|| io::Error::other("invalid number slice"))?;
         let number: serde_json::Number = serde_json::from_str(slice).map_err(io::Error::other)?;
         let out_start = u32::try_from(self.arena.escaped_out.len()).map_err(io::Error::other)?;
+        reserve(&mut self.arena.escaped_out, 32, &mut self.arena.storage)?;
         serde_json::to_writer(&mut self.arena.escaped_out, &number).map_err(io::Error::other)?;
         let out_len = u32::try_from(self.arena.escaped_out.len() - out_start as usize)
             .map_err(io::Error::other)?;
@@ -714,7 +780,13 @@ impl Parser<'_, '_> {
         Ok(has_frac_or_exp)
     }
 
-    fn is_canonical_integer(&self, start: usize, end: usize, negative: bool, is_zero: bool) -> bool {
+    fn is_canonical_integer(
+        &self,
+        start: usize,
+        end: usize,
+        negative: bool,
+        is_zero: bool,
+    ) -> bool {
         let len = end - start;
         if negative {
             !is_zero
@@ -749,6 +821,7 @@ impl Parser<'_, '_> {
         }
         loop {
             let child = self.parse_value(next_depth)?;
+            reserve(&mut self.arena.temp_elements, 1, &mut self.arena.storage)?;
             self.arena.temp_elements.push(child);
             self.skip_ws();
             match self.bytes.get(self.pos) {
@@ -766,6 +839,7 @@ impl Parser<'_, '_> {
         let start = u32::try_from(self.arena.elements.len()).map_err(io::Error::other)?;
         let count = self.arena.temp_elements.len() - base;
         let len = u32::try_from(count).map_err(io::Error::other)?;
+        reserve(&mut self.arena.elements, count, &mut self.arena.storage)?;
         self.arena
             .elements
             .extend_from_slice(self.arena.temp_elements.get(base..).unwrap_or_default());
@@ -781,7 +855,8 @@ impl Parser<'_, '_> {
         self.arena.max_depth = self.arena.max_depth.max(next_depth);
         self.pos += 1;
         self.skip_ws();
-        let mut charge = self.scratch.claim_field(256)?;
+        // Member vectors are charged as they grow. Only escaped keys and sorting
+        // need extra temporary storage beyond the parser workspace
         let base = self.arena.temp_members.len();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
@@ -791,25 +866,8 @@ impl Parser<'_, '_> {
                 schema_id: NO_SCHEMA,
             });
         }
-        let mut batched_cost = 0_u64;
         loop {
             let key = self.parse_key()?;
-            let key_len = match key {
-                KeyRef::Borrowed { len, .. } => len as usize,
-                KeyRef::Escaped { decoded_len, .. } => decoded_len as usize,
-            };
-            let entry_cost = u64::try_from(key_len)
-                .ok()
-                .and_then(|l| l.checked_mul(3))
-                .and_then(|b| b.checked_add(128))
-                .ok_or_else(|| io::Error::other("receipt object size overflow"))?;
-            batched_cost = batched_cost
-                .checked_add(entry_cost)
-                .ok_or_else(|| io::Error::other("receipt object size overflow"))?;
-            if batched_cost >= 8192 {
-                charge.grow(batched_cost)?;
-                batched_cost = 0;
-            }
             self.skip_ws();
             if self.bytes.get(self.pos) != Some(&b':') {
                 return Err(io::Error::other("expected ':' after JSON object key"));
@@ -817,6 +875,7 @@ impl Parser<'_, '_> {
             self.pos += 1;
             self.skip_ws();
             let value = self.parse_value(next_depth)?;
+            reserve(&mut self.arena.temp_members, 1, &mut self.arena.storage)?;
             self.arena.temp_members.push((key, value));
             self.skip_ws();
             match self.bytes.get(self.pos) {
@@ -831,12 +890,9 @@ impl Parser<'_, '_> {
                 _ => return Err(io::Error::other("expected ',' or '}' in JSON object")),
             }
         }
-        if batched_cost > 0 {
-            charge.grow(batched_cost)?;
-        }
         let start = self.commit_object_members(base)?;
-        let len = u32::try_from(self.arena.members.len() - start as usize)
-            .map_err(io::Error::other)?;
+        let len =
+            u32::try_from(self.arena.members.len() - start as usize).map_err(io::Error::other)?;
         self.push_node(ArenaNode::Object {
             start,
             len,
@@ -847,7 +903,7 @@ impl Parser<'_, '_> {
     fn commit_object_members(&mut self, base: usize) -> io::Result<u32> {
         let start = u32::try_from(self.arena.members.len()).map_err(io::Error::other)?;
         let bytes = self.bytes;
-        let decoded = self.arena.decoded_keys.as_bytes();
+        let decoded = self.arena.decoded_keys.as_slice();
         // UTF-8 lexicographic order matches raw byte slice order; input was already UTF-8 validated
         let key_of = |key: KeyRef| -> &[u8] {
             match key {
@@ -872,19 +928,24 @@ impl Parser<'_, '_> {
             .temp_members
             .get_mut(base..)
             .ok_or_else(|| io::Error::other("invalid member stack"))?;
-        let already_strictly_sorted = slice
-            .windows(2)
-            .all(|pair| match pair {
-                [a, b] => key_of(a.0) < key_of(b.0),
-                _ => true,
-            });
+        reserve(
+            &mut self.arena.members,
+            slice.len(),
+            &mut self.arena.storage,
+        )?;
+        let already_strictly_sorted = slice.windows(2).all(|pair| match pair {
+            [a, b] => key_of(a.0) < key_of(b.0),
+            _ => true,
+        });
         if already_strictly_sorted {
             self.arena.members.extend_from_slice(slice);
         } else {
             // Stable sort + keep last occurrence per key matches serde_json::Value / RawObject
+            let _sort = self.scratch.claim_field(
+                u64::try_from(std::mem::size_of_val(slice)).map_err(io::Error::other)?,
+            )?;
             slice.sort_by(|a, b| key_of(a.0).cmp(key_of(b.0)));
             let total = slice.len();
-            self.arena.members.reserve(total);
             for i in 0..total {
                 let is_last = match (slice.get(i), slice.get(i + 1)) {
                     (Some(cur), Some(next)) => key_of(cur.0) != key_of(next.0),
@@ -964,7 +1025,7 @@ fn write_u16(value: u16, out: &mut Vec<u8>) {
 /// or exceeds the maximum supported nesting depth
 pub fn canonicalize_json(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let scratch = Scratch::new(None)?;
-    let mut arena = JsonArena::new();
+    let mut arena = JsonArena::new(&scratch);
     arena.parse(bytes, &scratch)?;
     let mut out = Vec::new();
     out.try_reserve(bytes.len()).map_err(io::Error::other)?;
@@ -1041,7 +1102,9 @@ fn validate_string(bytes: &[u8], text: &str, pos: &mut usize) -> io::Result<()> 
         .get(..offset)
         .ok_or_else(|| io::Error::other("invalid JSON string slice"))?;
     if inner.iter().any(|&b| b < 0x20) {
-        return Err(io::Error::other("unescaped control character in JSON string"));
+        return Err(io::Error::other(
+            "unescaped control character in JSON string",
+        ));
     }
     let hit = inner_start + offset;
     if bytes.get(hit) == Some(&b'\\') {

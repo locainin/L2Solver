@@ -72,7 +72,7 @@ fn write_blobs_sequential<W: Write>(
     writer: &mut W,
 ) -> io::Result<()> {
     let mut decoder = DecodeScratch::new();
-    let mut arena = JsonArena::new();
+    let mut arena = JsonArena::new(blobs.scratch);
     let mut out = Vec::new();
     let mut first = true;
     for row in blobs.index.flags() {
@@ -142,7 +142,7 @@ fn write_blobs_parallel<W: Write>(
                     return;
                 };
                 let mut decoder = DecodeScratch::new();
-                let mut arena = JsonArena::new();
+                let mut arena = JsonArena::new(&scratch);
                 loop {
                     let chunk = {
                         let Ok(guard) = rx.lock() else {
@@ -207,7 +207,13 @@ fn write_blobs_parallel<W: Write>(
                 }
                 let packed = blobs.index.report(Some(id))?.map(Cow::into_owned);
                 let job_scratch = packed.as_ref().map_or_else(
-                    || if flags.is_some() { blob.bytes.len() as u64 } else { 0 },
+                    || {
+                        if flags.is_some() {
+                            blob.bytes.len() as u64
+                        } else {
+                            0
+                        }
+                    },
                     Receipt::scratch_bytes,
                 );
                 let needs_comma = matches!(pass, Pass::Identity) && !first_blob;
@@ -349,7 +355,7 @@ fn format_one_memory(
     pass: Pass,
     scratch: &Scratch,
     decoder: &mut DecodeScratch,
-    arena: &mut JsonArena,
+    arena: &mut JsonArena<'_>,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     let inline = job.flags.is_some();
@@ -415,7 +421,7 @@ fn format_one_view(
     pass: Pass,
     scratch: &Scratch,
     decoder: &mut DecodeScratch,
-    arena: &mut JsonArena,
+    arena: &mut JsonArena<'_>,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     let inline = flags.is_some();
@@ -493,15 +499,7 @@ fn format_one_view(
         );
     }
     let result = emit_blob_record(
-        &id,
-        length,
-        &raw_bytes,
-        inline,
-        schema,
-        pass,
-        scratch,
-        arena,
-        out,
+        &id, length, &raw_bytes, inline, schema, pass, scratch, arena, out,
     );
     drop(disk_charge);
     result
@@ -519,7 +517,7 @@ fn emit_blob_record(
     schema: bool,
     pass: Pass,
     scratch: &Scratch,
-    arena: &mut JsonArena,
+    arena: &mut JsonArena<'_>,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     let normalized = matches!(pass, Pass::Output);
@@ -550,10 +548,7 @@ fn emit_blob_record(
 }
 
 fn write_json_str(value: &str, out: &mut Vec<u8>) -> io::Result<()> {
-    if value
-        .bytes()
-        .all(|b| b >= 0x20 && b != b'"' && b != b'\\')
-    {
+    if value.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
         out.push(b'"');
         out.extend_from_slice(value.as_bytes());
         out.push(b'"');

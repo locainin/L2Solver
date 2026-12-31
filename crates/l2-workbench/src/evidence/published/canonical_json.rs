@@ -1,4 +1,4 @@
-//! Canonical receipt JSON without materializing complete arrays or nested values
+//! Canonical receipt JSON using the shared arena encoder
 
 #[cfg(test)]
 use super::scratch::Charge;
@@ -18,7 +18,7 @@ pub(super) struct CanonicalJson<'a> {
 
 impl Serialize for CanonicalJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut arena = super::arena_json::JsonArena::new();
+        let mut arena = super::arena_json::JsonArena::new(self.scratch);
         arena
             .parse(self.bytes, self.scratch)
             .map_err(serde::ser::Error::custom)?;
