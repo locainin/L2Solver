@@ -1,4 +1,4 @@
-use super::format::{bounded_report_bytes, build_framing_report};
+use super::format::build_bounded_framing_report;
 use crate::workbench::recovery_executor::{
     Executor, RecoveryCandidateId, RecoveryExecutionError, RecoveryOmission, RecoveryStage,
     RecoveryTask,
@@ -510,6 +510,10 @@ impl Executor<'_> {
         None
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Serializes, validates, charges, and retains one framing report node with its selection cache registration"
+    )]
     fn retain_framing_report(
         &mut self,
         candidate_id: RecoveryCandidateId,
@@ -525,10 +529,14 @@ impl Executor<'_> {
         let limits = ProtocolLimits::default();
         let execution = analysis.map(|(execution, _)| execution);
         let bootstrap = execution.map(|execution| &execution.report);
-        let full_report =
-            build_framing_report(context, &context.inputs, requested_work, limits, bootstrap);
-        let (report_bytes, report_truncated) =
-            bounded_report_bytes(&full_report, bootstrap, limits.max_report_bytes)?;
+        let (report_bytes, report_truncated) = build_bounded_framing_report(
+            context,
+            &context.inputs,
+            requested_work,
+            limits,
+            bootstrap,
+            limits.max_report_bytes,
+        )?;
         self.record_framing_report_omissions(context, bootstrap, report_truncated)?;
         if !self.check_output(
             candidate_id,
@@ -597,6 +605,16 @@ impl Executor<'_> {
             }
             Err(error) => return Err(error),
         };
+        if !context.source_id.is_empty()
+            && let Some(blob_id) = self
+                .case
+                .node(report_node)
+                .and_then(|node| node.blob.as_deref())
+                .map(str::to_owned)
+        {
+            // This report was just serialized with version 1 and current_case scope
+            self.frame_queue.selection.mark_verified(&blob_id);
+        }
         Ok(Some(report_node))
     }
 
@@ -700,10 +718,10 @@ pub(in crate::workbench::recovery_executor) struct FramingDiscoveryContext {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct NativeHttpCoverageReceipt {
-    input_run_node_id: u64,
-    application_checks_node_id: u64,
-    message_candidate_node_ids: Vec<u64>,
-    fully_covers_observed_run: bool,
+    pub(super) input_run_node_id: u64,
+    pub(super) application_checks_node_id: u64,
+    pub(super) message_candidate_node_ids: Vec<u64>,
+    pub(super) fully_covers_observed_run: bool,
 }
 
 fn candidate_origins(

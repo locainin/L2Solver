@@ -4,16 +4,28 @@ use l2_workbench::{
     evidence::{ByteMapping, Case, CheckedByteMappingCursor, EvidenceError, clip_byte_mappings},
     protocol::{ByteRange, FramingKind},
 };
-use std::{error::Error, ops::Range};
+use std::{collections::HashSet, error::Error, ops::Range};
+
+const MAX_CACHED_REPORTS: usize = 256;
 
 // An immutable physical blob digest witnesses both its packed header and bytes.
-// This one-entry cache never enters a checkpoint or replaces a CLI rule check
+// This bounded cache never enters a checkpoint or replaces a CLI rule check
 #[derive(Default)]
 pub(in crate::workbench) struct SelectionCache {
-    verified: Option<String>,
+    verified: HashSet<String>,
 }
 
 impl SelectionCache {
+    pub(in crate::workbench) fn mark_verified(&mut self, blob_id: &str) {
+        if self.verified.contains(blob_id) {
+            return;
+        }
+        if self.verified.len() >= MAX_CACHED_REPORTS {
+            self.verified.clear();
+        }
+        self.verified.insert(blob_id.to_owned());
+    }
+
     pub(super) fn validate(
         &mut self,
         case: &Case,
@@ -23,11 +35,14 @@ impl SelectionCache {
             return Ok(None);
         };
         let blob_id = report_blob(case, id)?;
-        if self.verified.as_deref() != Some(blob_id) {
+        if !self.verified.contains(blob_id) {
             retained_discovery_report(case, id)?;
-            self.verified = Some(blob_id.to_owned());
+            if self.verified.len() >= MAX_CACHED_REPORTS {
+                self.verified.clear();
+            }
+            self.verified.insert(blob_id.to_owned());
         }
-        Ok(self.verified.clone())
+        Ok(Some(blob_id.to_owned()))
     }
 }
 
