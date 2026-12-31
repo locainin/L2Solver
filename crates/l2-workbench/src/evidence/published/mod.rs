@@ -1,6 +1,7 @@
 //! Streaming publication records and their canonical evidence representation
 
 mod api;
+mod arena_json;
 mod blob_index;
 mod canonical;
 mod canonical_json;
@@ -18,5 +19,6 @@ pub use api::{
     PUBLISHED_EVIDENCE_ENCODING_VERSION, PublishedCaseUsage, PublishedEvent,
     PublishedEvidenceLimits,
 };
+pub use arena_json::canonicalize_json;
 pub use reader::{decode_published_evidence, visit_published_evidence};
 pub use writer::write_published_case;
