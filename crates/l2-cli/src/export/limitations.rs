@@ -163,11 +163,9 @@ impl LimitationSpool {
                 let cohort: Option<String> = stats.get(4)?;
                 write_issue(output, stats.get(3)?, cohort.as_deref(), message)?;
             } else {
-                writeln!(
-                    output,
-                    "- {seen} observations: {}",
-                    message.escape_default()
-                )?;
+                write!(output, "- {seen} observations: ")?;
+                write_escaped(output, message)?;
+                writeln!(output)?;
             }
             write_ordinals(output, affected.query([id])?)?;
             if cases > 1 {
@@ -187,6 +185,17 @@ impl LimitationSpool {
     }
 }
 
+fn write_escaped(output: &mut impl Write, text: &str) -> io::Result<()> {
+    // Printable ASCII without quotes or backslashes matches `escape_default` byte-for-byte
+    if text
+        .bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) && !matches!(b, b'\\' | b'\'' | b'"'))
+    {
+        return output.write_all(text.as_bytes());
+    }
+    write!(output, "{}", text.escape_default())
+}
+
 fn write_issue(
     output: &mut impl Write,
     flow: Option<i64>,
@@ -197,9 +206,11 @@ fn write_issue(
     if let Some(id) = flow {
         write!(output, "Flow {id}: ")?;
     } else if let Some(label) = cohort {
-        write!(output, "{}: ", label.escape_default())?;
+        write_escaped(output, label)?;
+        output.write_all(b": ")?;
     }
-    writeln!(output, "{}", message.escape_default())
+    write_escaped(output, message)?;
+    output.write_all(b"\n")
 }
 
 // Keep only the active run in memory and wrap sparse sets at range boundaries
