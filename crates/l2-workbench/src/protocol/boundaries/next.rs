@@ -1,6 +1,7 @@
 use super::super::{ByteOrder, FramingKind, LengthMeaning};
 use crate::integer::decode_unsigned;
 
+#[inline]
 pub(in crate::protocol) fn next_boundary(
     bytes: &[u8],
     cursor: usize,
@@ -9,6 +10,7 @@ pub(in crate::protocol) fn next_boundary(
     next_boundary_parts(bytes, &[], cursor, kind)
 }
 
+#[inline]
 pub(in crate::protocol) fn next_boundary_parts(
     prefix: &[u8],
     suffix: &[u8],
@@ -43,6 +45,7 @@ impl ByteView<'_> {
         self.prefix.len().checked_add(self.suffix.len())
     }
 
+    #[inline]
     fn get(self, index: usize) -> Option<u8> {
         if let Some(byte) = self.prefix.get(index) {
             return Some(*byte);
@@ -51,28 +54,21 @@ impl ByteView<'_> {
         self.suffix.get(suffix_index).copied()
     }
 
+    #[inline]
     fn find(self, cursor: usize, byte: u8) -> Option<usize> {
         if cursor <= self.prefix.len() {
-            if let Some(offset) = self
-                .prefix
-                .get(cursor..)?
-                .iter()
-                .position(|candidate| *candidate == byte)
-            {
+            if let Some(offset) = memchr::memchr(byte, self.prefix.get(cursor..)?) {
                 return cursor.checked_add(offset);
             }
-            return self
-                .suffix
-                .iter()
-                .position(|candidate| *candidate == byte)
+            if self.suffix.is_empty() {
+                return None;
+            }
+            return memchr::memchr(byte, self.suffix)
                 .and_then(|offset| self.prefix.len().checked_add(offset));
         }
 
         let suffix_cursor = cursor.checked_sub(self.prefix.len())?;
-        self.suffix
-            .get(suffix_cursor..)?
-            .iter()
-            .position(|candidate| *candidate == byte)
+        memchr::memchr(byte, self.suffix.get(suffix_cursor..)?)
             .and_then(|offset| cursor.checked_add(offset))
     }
 

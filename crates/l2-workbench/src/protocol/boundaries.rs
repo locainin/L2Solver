@@ -351,6 +351,40 @@ enum FingerprintMode {
     Skip,
 }
 
+const fn extract_fixed_size_unchecked(
+    bytes: &[u8],
+    size: usize,
+    result: &mut BoundaryCandidate,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(complete_frames) = bytes.len().checked_div(size) {
+        result.frame_count = complete_frames;
+        result.omitted_frames = complete_frames;
+        let covered = complete_frames * size;
+        if covered < bytes.len() {
+            result.status = BoundaryStatus::IncompleteTail;
+            result.issue_offset = Some(covered);
+            result.trailing = Some(ByteRange {
+                start: covered,
+                end: bytes.len(),
+            });
+        }
+    } else {
+        result.status = BoundaryStatus::InvalidCandidate;
+        result.issue_offset = Some(0);
+        result.trailing = Some(ByteRange {
+            start: 0,
+            end: bytes.len(),
+        });
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Streams boundary extraction with batched SHA-256 fingerprint updates"
+)]
 fn extract_one(
     bytes: &[u8],
     kind: &FramingKind,
@@ -369,8 +403,20 @@ fn extract_one(
         status: BoundaryStatus::Complete,
         issue_offset: None,
     };
+    // Fast O(1) path for non-retained FixedSize candidates (no frames or fingerprint needed)
+    if maximum_frames == 0
+        && matches!(fingerprint_mode, FingerprintMode::Skip)
+        && let FramingKind::FixedSize { bytes: size } = kind
+    {
+        extract_fixed_size_unchecked(bytes, *size, &mut result);
+        return Ok((result, None));
+    }
+
     // Skip SHA-256 hashing when the candidate details will not be retained
     let mut signature = matches!(fingerprint_mode, FingerprintMode::Compute).then(Sha256::new);
+    // Batch per-frame digest entries (17 bytes each) to cut Sha256::update call overhead
+    let mut digest_batch = [0_u8; 17 * 8];
+    let mut batch_len = 0_usize;
     let mut cursor = 0_usize;
     while cursor < bytes.len() {
         let next = next_boundary(bytes, cursor, kind);
@@ -378,9 +424,20 @@ fn extract_one(
             NextBoundary::Frame(end) => {
                 // Keep a digest of every range, including ranges omitted from the report
                 if let Some(signature) = &mut signature {
-                    signature.update([0]);
-                    signature.update(cursor.to_be_bytes());
-                    signature.update(end.to_be_bytes());
+                    if batch_len + 17 > digest_batch.len() {
+                        if let Some(filled) = digest_batch.get(..batch_len) {
+                            signature.update(filled);
+                        }
+                        batch_len = 0;
+                    }
+                    if let Some(slot) = digest_batch.get_mut(batch_len..batch_len + 17) {
+                        let (tag, rest) = slot.split_at_mut(1);
+                        let (start_dst, end_dst) = rest.split_at_mut(8);
+                        tag.copy_from_slice(&[0]);
+                        start_dst.copy_from_slice(&cursor.to_be_bytes());
+                        end_dst.copy_from_slice(&end.to_be_bytes());
+                        batch_len += 17;
+                    }
                 }
                 retain_boundary(&mut result, cursor, end, maximum_frames, budget)?;
                 cursor = end;
@@ -389,9 +446,19 @@ fn extract_one(
                 result.status = BoundaryStatus::IncompleteTail;
                 result.issue_offset = Some(cursor);
                 if let Some(signature) = &mut signature {
-                    signature.update([1]);
-                    signature.update(cursor.to_be_bytes());
-                    signature.update(bytes.len().to_be_bytes());
+                    if let Some(filled) = digest_batch.get(..batch_len)
+                        && !filled.is_empty()
+                    {
+                        signature.update(filled);
+                    }
+                    batch_len = 0;
+                    let mut entry = [0_u8; 17];
+                    let (tag, rest) = entry.split_at_mut(1);
+                    let (start_dst, end_dst) = rest.split_at_mut(8);
+                    tag.copy_from_slice(&[1]);
+                    start_dst.copy_from_slice(&cursor.to_be_bytes());
+                    end_dst.copy_from_slice(&bytes.len().to_be_bytes());
+                    signature.update(entry);
                 }
                 result.trailing = Some(ByteRange {
                     start: cursor,
@@ -403,9 +470,19 @@ fn extract_one(
                 result.status = BoundaryStatus::InvalidCandidate;
                 result.issue_offset = Some(cursor);
                 if let Some(signature) = &mut signature {
-                    signature.update([2]);
-                    signature.update(cursor.to_be_bytes());
-                    signature.update(bytes.len().to_be_bytes());
+                    if let Some(filled) = digest_batch.get(..batch_len)
+                        && !filled.is_empty()
+                    {
+                        signature.update(filled);
+                    }
+                    batch_len = 0;
+                    let mut entry = [0_u8; 17];
+                    let (tag, rest) = entry.split_at_mut(1);
+                    let (start_dst, end_dst) = rest.split_at_mut(8);
+                    tag.copy_from_slice(&[2]);
+                    start_dst.copy_from_slice(&cursor.to_be_bytes());
+                    end_dst.copy_from_slice(&bytes.len().to_be_bytes());
+                    signature.update(entry);
                 }
                 result.trailing = Some(ByteRange {
                     start: cursor,
@@ -416,12 +493,20 @@ fn extract_one(
         }
     }
     let fingerprint = signature.map(|mut signature| {
-        signature.update([match result.status {
+        if let Some(filled) = digest_batch.get(..batch_len)
+            && !filled.is_empty()
+        {
+            signature.update(filled);
+        }
+        let mut tail = [0_u8; 9];
+        let (tag, count_dst) = tail.split_at_mut(1);
+        tag.copy_from_slice(&[match result.status {
             BoundaryStatus::Complete => 3,
             BoundaryStatus::IncompleteTail => 4,
             BoundaryStatus::InvalidCandidate => 5,
         }]);
-        signature.update(result.frame_count.to_be_bytes());
+        count_dst.copy_from_slice(&result.frame_count.to_be_bytes());
+        signature.update(tail);
         signature.finalize().into()
     });
     Ok((result, fingerprint))
