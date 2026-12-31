@@ -31,6 +31,11 @@ pub(super) fn open(schema: &str) -> io::Result<Connection> {
 }
 
 pub(super) const RESIDENT: usize = 8192;
+// Bound in-memory flag and report caches inside Data::Disk so moderate Cases
+// avoid tens of thousands of SQLite lookups while keeping scratch memory bounded
+const MAX_CACHED_FLAGS: usize = 131_072;
+const MAX_CACHED_REPORTS: usize = 8192;
+const CACHED_REPORT_BYTES: u64 = 320;
 
 pub(super) struct BlobIndex {
     count: usize,
@@ -45,7 +50,11 @@ enum Data {
     },
     Disk {
         db: Connection,
-        reports: bool,
+        // Resident fast-path caches backed by SQLite when budgets or counts exceed bounds
+        flags: Option<Vec<Option<bool>>>,
+        cached_stored: HashMap<String, Receipt>,
+        cached_originals: HashSet<String>,
+        spilled_reports: bool,
     },
 }
 
@@ -64,6 +73,17 @@ impl BlobIndex {
         } else {
             // A single SQLite cache covers both sparse flags and packed report IDs
             scratch.grow(1024 * 1024)?;
+            let flags = if count <= MAX_CACHED_FLAGS && scratch.grow(count as u64).is_ok() {
+                let mut vec = Vec::new();
+                if vec.try_reserve_exact(count).is_ok() {
+                    vec.resize(count, None);
+                    Some(vec)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Data::Disk {
                 db: open(
                     "CREATE TABLE flags(ordinal INTEGER PRIMARY KEY, schema_json INTEGER NOT NULL) STRICT;
@@ -71,7 +91,10 @@ impl BlobIndex {
                          stored TEXT PRIMARY KEY, original TEXT UNIQUE NOT NULL, bytes INTEGER NOT NULL
                      ) STRICT, WITHOUT ROWID;",
                 )?,
-                reports: false,
+                flags,
+                cached_stored: HashMap::new(),
+                cached_originals: HashSet::new(),
+                spilled_reports: false,
             }
         };
         Ok(Self { count, data })
@@ -86,7 +109,10 @@ impl BlobIndex {
             return Err(io::Error::other("missing node blob"));
         }
         match &mut self.data {
-            Data::Memory { flags, .. } => {
+            Data::Memory { flags, .. }
+            | Data::Disk {
+                flags: Some(flags), ..
+            } => {
                 let flag = flags
                     .get_mut(index)
                     .ok_or_else(|| io::Error::other("missing node blob"))?;
@@ -110,7 +136,10 @@ impl BlobIndex {
         let mut tile = [None; PAGE];
         (0..self.count).map(move |index| {
             let flags = match &self.data {
-                Data::Memory { flags, .. } => flags.get(index),
+                Data::Memory { flags, .. }
+                | Data::Disk {
+                    flags: Some(flags), ..
+                } => flags.get(index),
                 Data::Disk { db, .. } => {
                     if index.is_multiple_of(PAGE) {
                         tile.fill(None);
@@ -144,12 +173,31 @@ impl BlobIndex {
                 }
                 stored.insert(id.to_owned(), receipt);
             }
-            Data::Disk { db, reports } => {
+            Data::Disk {
+                db,
+                cached_stored,
+                cached_originals,
+                spilled_reports,
+                ..
+            } => {
+                if cached_originals.contains(&receipt.id) || cached_stored.contains_key(id) {
+                    return Err(io::Error::other("duplicate recovery receipt blob"));
+                }
+                if !*spilled_reports
+                    && cached_stored.len() < MAX_CACHED_REPORTS
+                    && scratch.grow(CACHED_REPORT_BYTES).is_ok()
+                    && cached_stored.try_reserve(1).is_ok()
+                    && cached_originals.try_reserve(1).is_ok()
+                {
+                    cached_originals.insert(receipt.id.clone());
+                    cached_stored.insert(id.to_owned(), receipt);
+                    return Ok(());
+                }
                 db.prepare_cached("INSERT INTO reports VALUES(?1,?2,?3)")
                     .map_err(io::Error::other)?
                     .execute(params![id, receipt.id, receipt.length])
                     .map_err(io::Error::other)?;
-                *reports = true;
+                *spilled_reports = true;
             }
         }
         Ok(())
@@ -161,30 +209,52 @@ impl BlobIndex {
         };
         match &self.data {
             Data::Memory { stored, .. } => Ok(stored.get(id).map(Cow::Borrowed)),
-            Data::Disk { reports: false, .. } => Ok(None),
-            Data::Disk { db, .. } => db
-                .prepare_cached("SELECT original,bytes FROM reports WHERE stored=?1")
-                .map_err(io::Error::other)?
-                .query_row([id], |row| {
-                    Ok(Cow::Owned(Receipt {
-                        id: row.get(0)?,
-                        length: row.get(1)?,
-                    }))
-                })
-                .optional()
-                .map_err(io::Error::other),
+            Data::Disk {
+                cached_stored,
+                spilled_reports,
+                db,
+                ..
+            } => {
+                if let Some(receipt) = cached_stored.get(id) {
+                    return Ok(Some(Cow::Borrowed(receipt)));
+                }
+                if !*spilled_reports {
+                    return Ok(None);
+                }
+                db.prepare_cached("SELECT original,bytes FROM reports WHERE stored=?1")
+                    .map_err(io::Error::other)?
+                    .query_row([id], |row| {
+                        Ok(Cow::Owned(Receipt {
+                            id: row.get(0)?,
+                            length: row.get(1)?,
+                        }))
+                    })
+                    .optional()
+                    .map_err(io::Error::other)
+            }
         }
     }
 
     pub(super) fn is_original(&self, id: &str) -> io::Result<bool> {
         match &self.data {
             Data::Memory { originals, .. } => Ok(originals.contains(id)),
-            Data::Disk { reports: false, .. } => Ok(false),
-            Data::Disk { db, .. } => db
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM reports WHERE original=?1)")
-                .map_err(io::Error::other)?
-                .query_row([id], |row| row.get(0))
-                .map_err(io::Error::other),
+            Data::Disk {
+                cached_originals,
+                spilled_reports,
+                db,
+                ..
+            } => {
+                if cached_originals.contains(id) {
+                    return Ok(true);
+                }
+                if !*spilled_reports {
+                    return Ok(false);
+                }
+                db.prepare_cached("SELECT EXISTS(SELECT 1 FROM reports WHERE original=?1)")
+                    .map_err(io::Error::other)?
+                    .query_row([id], |row| row.get(0))
+                    .map_err(io::Error::other)
+            }
         }
     }
 }
