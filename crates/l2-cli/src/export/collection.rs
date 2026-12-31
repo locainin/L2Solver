@@ -13,11 +13,11 @@ pub(super) use artifacts::{CaseArtifactIndex, collect_cohort_artifacts};
 use super::{
     artifact_collection::{ArtifactCollection, ArtifactLimits},
     coverage::{RecoveryCoverage, retention_limit_names},
-    evidence::{EvidenceInput, EvidenceSidecar},
+    evidence::{EvidenceInput, EvidenceSidecar, PrecompressedEvidence},
     limitations::{CaseLimitationOrigin, LimitationSpool, add_source_limitations},
     processing::{
-        self, CollectionPhases, PendingCase, RecoveredCase, batch_ready, process_case_batch,
-        recovery_worker_count,
+        self, CollectionPhases, PendingCase, PrepublishContext, RecoveredCase, batch_ready,
+        process_case_batch_with_prepublish, recovery_worker_count,
     },
     recovery_cache::{CachedRecovery, RecoveryContext},
     tshark_objects,
@@ -190,6 +190,10 @@ fn collect_tshark_and_finish(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Coordinates indexed capture replay, batching, prepublish context, and ordered collection"
+)]
 fn collect_flow_cases(
     indexed: &workbench::full_source::IndexedSource,
     options: &ExportOptions,
@@ -203,12 +207,30 @@ fn collect_flow_cases(
     let source_label = workbench::full_source::source_label(&options.capture);
     let worker_count = pool.current_num_threads();
     let mut batch = Vec::with_capacity(worker_count);
-    let mut collect_case = |mut case: RecoveredCase| {
-        // Bind the request's basename after cached recovery and before evidence identity is written
-        if case.recovery.graph.is_none() {
-            processing::case_mut(&mut case.item).rebind_source_label(source_id, source_label)?;
-        }
-        collect_recovered_case(case, collection)
+    let flush_batch = |batch: &mut Vec<PendingCase>,
+                       collection: &mut CaseCollection|
+     -> Result<(), Box<dyn Error>> {
+        let prepublish = PrepublishContext {
+            base_ordinal: collection.evidence.coverage().selected_cases,
+            source_id,
+            source_label,
+            enabled: batch.len() > 1 && collection.evidence.coverage().budget_bytes > 0,
+        };
+        process_case_batch_with_prepublish(
+            batch,
+            pool,
+            staging,
+            context,
+            Some(prepublish),
+            |mut case| {
+                // Bind the request's basename after cached recovery and before evidence identity is written
+                if !case.source_rebound && case.recovery.graph.is_none() {
+                    processing::case_mut(&mut case.item)
+                        .rebind_source_label(source_id, source_label)?;
+                }
+                collect_recovered_case(case, collection)
+            },
+        )
     };
     let analysis = workbench::full_source::analyze_indexed_source_with_replay(
         &indexed.store,
@@ -237,12 +259,19 @@ fn collect_flow_cases(
             }
             if let Some((scope, recovery)) = replay {
                 // Finish earlier misses before streaming a later sealed generation
-                process_case_batch(&mut batch, pool, staging, context, &mut collect_case)?;
-                return collect_case(RecoveredCase {
+                flush_batch(&mut batch, collection)?;
+                let mut case = RecoveredCase {
                     item,
                     scope,
                     recovery,
-                });
+                    precompressed: None,
+                    source_rebound: false,
+                };
+                if case.recovery.graph.is_none() {
+                    processing::case_mut(&mut case.item)
+                        .rebind_source_label(source_id, source_label)?;
+                }
+                return collect_recovered_case(case, collection);
             }
             // A workspace pins the capture path. Bind it before the first durable
             // snapshot so both fresh and resumed publication use exactly this label
@@ -252,13 +281,13 @@ fn collect_flow_cases(
             let pending = PendingCase::new(item)?;
             batch.push(pending);
             if batch_ready(&mut batch, worker_count, context.memory)? {
-                process_case_batch(&mut batch, pool, staging, context, &mut collect_case)?;
+                flush_batch(&mut batch, collection)?;
             }
             Ok(())
         },
     );
     let analysis = analysis.and_then(|coverage| {
-        process_case_batch(&mut batch, pool, staging, context, &mut collect_case)?;
+        flush_batch(&mut batch, collection)?;
         Ok(coverage)
     });
     let coverage = analysis?;
@@ -305,6 +334,8 @@ fn collect_recovered_case(
         item,
         recovery,
         mut scope,
+        precompressed,
+        ..
     } = case;
     // Publish suffixes after recovery so they affect the Case identity, never the lookup key
     scope
@@ -316,13 +347,13 @@ fn collect_recovered_case(
         );
     match item {
         workbench::full_source::FullSourceItem::Flow(analysis) => {
-            collect_flow_case(&analysis, &recovery, &scope, collection)
+            collect_flow_case(&analysis, &recovery, &scope, precompressed, collection)
         }
         workbench::full_source::FullSourceItem::FlowPage(page) => {
-            collect_flow_page_case(&page, &recovery, &scope, collection)
+            collect_flow_page_case(&page, &recovery, &scope, precompressed, collection)
         }
         workbench::full_source::FullSourceItem::Cohort(cohort) => {
-            collect_cohort_case(&cohort, &recovery, &scope, collection)
+            collect_cohort_case(&cohort, &recovery, &scope, precompressed, collection)
         }
     }
 }
@@ -331,6 +362,7 @@ fn collect_flow_case(
     analysis: &workbench::full_source::FlowAnalysis,
     recovery: &CachedRecovery,
     scope: &serde_json::Value,
+    precompressed: Option<PrecompressedEvidence>,
     collection: &mut CaseCollection,
 ) -> Result<(), Box<dyn Error>> {
     let flow_id = analysis.flow.id;
@@ -369,6 +401,7 @@ fn collect_flow_case(
         &analysis.flow,
         recovery,
         scope,
+        precompressed,
         collection,
     )
 }
@@ -377,6 +410,7 @@ fn collect_flow_page_case(
     page: &workbench::full_source::SupplementaryFlowPage,
     recovery: &CachedRecovery,
     scope: &serde_json::Value,
+    precompressed: Option<PrecompressedEvidence>,
     collection: &mut CaseCollection,
 ) -> Result<(), Box<dyn Error>> {
     let flow_id = page.flow.id;
@@ -408,6 +442,7 @@ fn collect_flow_page_case(
         &page.flow,
         recovery,
         scope,
+        precompressed,
         collection,
     )
 }
@@ -417,6 +452,7 @@ fn collect_flow_case_artifacts_and_limitations(
     flow: &l2_workbench::store::Flow,
     recovery: &CachedRecovery,
     scope: &serde_json::Value,
+    precompressed: Option<PrecompressedEvidence>,
     collection: &mut CaseCollection,
 ) -> Result<(), Box<dyn Error>> {
     let origin = CaseLimitationOrigin::Flow(flow.id);
@@ -429,6 +465,7 @@ fn collect_flow_case_artifacts_and_limitations(
         input,
         recovery,
         scope,
+        precompressed,
         origin,
         &mut collection.limitations,
     )?;
@@ -463,6 +500,7 @@ fn collect_cohort_case(
     cohort: &workbench::full_source::CohortAnalysis,
     recovery: &CachedRecovery,
     scope: &serde_json::Value,
+    precompressed: Option<PrecompressedEvidence>,
     collection: &mut CaseCollection,
 ) -> Result<(), Box<dyn Error>> {
     let cohort_label = cohort_label(cohort.member_flows.iter().map(|flow| flow.id));
@@ -482,6 +520,7 @@ fn collect_cohort_case(
         input,
         recovery,
         scope,
+        precompressed,
         CaseLimitationOrigin::Cohort(&cohort_label),
         &mut collection.limitations,
     )?;
@@ -543,21 +582,26 @@ fn record_case_evidence(
     input: EvidenceInput<'_>,
     recovery: &CachedRecovery,
     scope: &serde_json::Value,
+    precompressed: Option<PrecompressedEvidence>,
     origin: CaseLimitationOrigin<'_>,
     limitations: &mut LimitationSpool,
 ) -> Result<Option<String>, Box<dyn Error>> {
-    // Bind the ledger to the Case digest once, without copying it to each artifact
-    let mut stored = scope.clone();
-    let fields = stored.as_object_mut().ok_or("invalid Case scope")?;
-    fields.insert(
-        "recovery_ledger".into(),
-        serde_json::to_value(recovery.coverage)?,
-    );
-    fields.insert(
-        "task_dispositions".into(),
-        serde_json::Value::String(recovery.task_dispositions.clone()),
-    );
-    let result = evidence.record_case(input, &stored)?;
+    let result = if let Some(pre) = precompressed {
+        evidence.record_precompressed(pre)?
+    } else {
+        // Bind the ledger to the Case digest once, without copying it to each artifact
+        let mut stored = scope.clone();
+        let fields = stored.as_object_mut().ok_or("invalid Case scope")?;
+        fields.insert(
+            "recovery_ledger".into(),
+            serde_json::to_value(recovery.coverage)?,
+        );
+        fields.insert(
+            "task_dispositions".into(),
+            serde_json::Value::String(recovery.task_dispositions.clone()),
+        );
+        evidence.record_case(input, &stored)?
+    };
     if result.retained {
         return Ok(Some(result.case_id));
     }

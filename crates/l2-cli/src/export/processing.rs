@@ -326,11 +326,22 @@ pub(super) const fn progress_counter(
     }
 }
 
+/// Pre-publication parameters shared across workers in a multi-Case batch
+#[derive(Clone, Copy)]
+pub(super) struct PrepublishContext<'a> {
+    pub(super) base_ordinal: u64,
+    pub(super) source_id: &'a str,
+    pub(super) source_label: &'a str,
+    pub(super) enabled: bool,
+}
+
 /// One Case with cached or freshly computed recovery, ready for serial output
 pub(super) struct RecoveredCase<R = BuildResult> {
     pub(super) item: workbench::full_source::FullSourceItem<R>,
     pub(super) scope: serde_json::Value,
     pub(super) recovery: CachedRecovery,
+    pub(super) precompressed: Option<super::evidence::PrecompressedEvidence>,
+    pub(super) source_rebound: bool,
 }
 
 fn handoff_limits(
@@ -356,19 +367,37 @@ fn handoff_limits(
 }
 
 /// Recover a bounded batch in parallel, then emit each result in source order
+#[cfg(test)]
 pub(super) fn process_case_batch(
     batch: &mut Vec<PendingCase>,
     pool: &rayon::ThreadPool,
     temporary_parent: &Path,
     context: &RecoveryContext<'_>,
+    emit: impl FnMut(RecoveredCase) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    process_case_batch_with_prepublish(batch, pool, temporary_parent, context, None, emit)
+}
+
+/// Recover a bounded batch in parallel, optionally pre-compressing evidence members
+#[expect(
+    clippy::too_many_lines,
+    reason = "Coordinates parallel recovery, optional evidence precompression, spilling, and ordered emission"
+)]
+pub(super) fn process_case_batch_with_prepublish(
+    batch: &mut Vec<PendingCase>,
+    pool: &rayon::ThreadPool,
+    temporary_parent: &Path,
+    context: &RecoveryContext<'_>,
+    prepublish: Option<PrepublishContext<'_>>,
     mut emit: impl FnMut(RecoveredCase) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     if batch.is_empty() {
         return Ok(());
     }
+    let batch_len = batch.len();
     let (memory_limit, available) = admission::batch_memory(context)?;
     // Later resident results share one quarter of the allowance; emit the earliest directly
-    let resident_limit = memory_limit / CASE_BUFFER_DIVISOR / u64::try_from(batch.len())?;
+    let resident_limit = memory_limit / CASE_BUFFER_DIVISOR / u64::try_from(batch_len)?;
     let next = AtomicUsize::new(0);
     let mut exclusive = false;
     // Workers finish independently; only small descriptors need to wait for source order
@@ -392,6 +421,62 @@ pub(super) fn process_case_batch(
             let PendingCase {
                 mut item, scope, ..
             } = pending;
+            let mut precompressed = None;
+            let mut source_rebound = false;
+            if let Some(pre) = prepublish
+                && pre.enabled
+                && batch_len > 1
+            {
+                if recovery.graph.is_none() {
+                    case_mut(&mut item)
+                        .rebind_source_label(pre.source_id, pre.source_label)
+                        .map_err(|error| classify_worker_error(&error))?;
+                    source_rebound = true;
+                }
+                let mut stored = scope.clone();
+                let fields = stored
+                    .as_object_mut()
+                    .ok_or_else(|| WorkerFailure {
+                        message: "invalid recovery scope".into(),
+                        cause: None,
+                    })?;
+                fields.insert(
+                    "blocked_frames".into(),
+                    serde_json::to_value(&recovery.blocked_frames)
+                        .map_err(|error| classify_worker_error(&error))?,
+                );
+                fields.insert(
+                    "recovery_ledger".into(),
+                    serde_json::to_value(recovery.coverage)
+                        .map_err(|error| classify_worker_error(&error))?,
+                );
+                fields.insert(
+                    "task_dispositions".into(),
+                    serde_json::Value::String(recovery.task_dispositions.clone()),
+                );
+                let ordinal = pre
+                    .base_ordinal
+                    .checked_add(index as u64)
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| WorkerFailure {
+                        message: "evidence ordinal overflow".into(),
+                        cause: None,
+                    })?;
+                let input = recovery.graph.as_ref().map_or_else(
+                    || super::evidence::EvidenceInput::Resident(case_mut(&mut item)),
+                    super::evidence::EvidenceInput::Stored,
+                );
+                precompressed = Some(
+                    super::evidence::precompress_case_member(
+                        input,
+                        &stored,
+                        ordinal,
+                        temporary_parent,
+                        working_set.memory(),
+                    )
+                    .map_err(|error| classify_worker_error(&error))?,
+                );
+            }
             let retained_bytes = case_mut(&mut item).charged_memory_bytes().unwrap_or(0);
             let spill = index > next.load(Ordering::Acquire) && retained_bytes > resident_limit;
             let mut observation = None;
@@ -423,6 +508,8 @@ pub(super) fn process_case_batch(
                     item,
                     scope,
                     recovery,
+                    precompressed,
+                    source_rebound,
                 },
             ))
         },
@@ -439,6 +526,8 @@ pub(super) fn process_case_batch(
                 item,
                 scope: case.scope,
                 recovery: case.recovery,
+                precompressed: case.precompressed,
+                source_rebound: case.source_rebound,
             })?;
             next.fetch_add(1, Ordering::Release);
             Ok(())

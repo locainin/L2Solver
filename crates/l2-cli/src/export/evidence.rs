@@ -7,6 +7,7 @@ mod tests;
 use flate2::{Compression, write::GzEncoder};
 use l2_workbench::evidence::{
     Case, DiskGraph, PUBLISHED_EVIDENCE_ENCODING_VERSION, write_published_case,
+    write_published_case_single_threaded,
 };
 use l2_workbench::job::{MemoryBudget, MemoryClass};
 use serde::Serialize;
@@ -74,6 +75,59 @@ pub(super) struct EvidenceRecordResult {
     pub(super) compressed_bytes: u64,
 }
 
+/// Standalone gzip member pre-compressed on a recovery worker thread
+pub(super) struct PrecompressedEvidence {
+    pub(super) case_id: String,
+    pub(super) encoded_bytes: u64,
+    pub(super) compressed_bytes: u64,
+    pub(super) ordinal: u64,
+    file: File,
+}
+
+/// Publish and compress one standalone Case gzip member into a private temporary file
+pub(super) fn precompress_case_member(
+    case: EvidenceInput<'_>,
+    scope: &Value,
+    ordinal: u64,
+    temporary_parent: &Path,
+    memory: Option<&MemoryBudget>,
+) -> io::Result<PrecompressedEvidence> {
+    let _lease = memory
+        .map(|budget| budget.try_reserve(MemoryClass::Publication, COMPRESSOR_MEMORY_BYTES))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let mut file = tempfile::tempfile_in(temporary_parent)?;
+    let member = MemberWriter {
+        writer: BufWriter::with_capacity(RECORD_BUFFER_CAPACITY, &mut file),
+        available: u64::MAX,
+        total_bytes: 0,
+    };
+    let encoder = GzEncoder::new(member, Compression::new(CASE_COMPRESSION_LEVEL));
+    let mut buffered = BufWriter::with_capacity(RECORD_BUFFER_CAPACITY, encoder);
+    let usage = match case {
+        EvidenceInput::Resident(resident) => {
+            write_published_case_single_threaded(resident, scope, ordinal, &mut buffered, memory)?
+        }
+        EvidenceInput::Stored(graph) => {
+            graph.write_published_case(scope, ordinal, &mut buffered, memory)?
+        }
+    };
+    let encoder = buffered
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    let mut member = encoder.finish()?;
+    member.flush()?;
+    let compressed_bytes = member.total_bytes;
+    drop(member);
+    Ok(PrecompressedEvidence {
+        case_id: usage.case_id,
+        encoded_bytes: usage.encoded_bytes,
+        compressed_bytes,
+        ordinal,
+        file,
+    })
+}
+
 /// Only complete gzip members advance the published coverage and file position
 pub(super) struct EvidenceSidecar {
     file: File,
@@ -135,6 +189,61 @@ impl EvidenceSidecar {
         if !matches!(&result, Ok(member) if member.retained) {
             // An over-budget disposable member or failed write can have a prefix
             // on disk. Roll back that prefix before permitting another append
+            let end = self.coverage.retained_bytes;
+            let rewind = self
+                .file
+                .set_len(end)
+                .and_then(|()| self.file.seek(SeekFrom::Start(end)));
+            if let Err(rollback) = rewind {
+                let Err(primary) = result else {
+                    return Err(rollback.into());
+                };
+                return Err(io::Error::new(
+                    primary.kind(),
+                    format!("{primary} (evidence rollback also failed: {rollback})"),
+                )
+                .into());
+            }
+        }
+        let member = result?;
+        self.coverage = next;
+        Ok(member)
+    }
+
+    pub(super) fn record_precompressed(
+        &mut self,
+        mut pre: PrecompressedEvidence,
+    ) -> Result<EvidenceRecordResult, Box<dyn Error>> {
+        let mut next = self.coverage;
+        let result: io::Result<EvidenceRecordResult> = (|| {
+            next.selected_cases = evidence_add(next.selected_cases, 1)?;
+            if next.selected_cases != pre.ordinal {
+                return Err(io::Error::other("precompressed evidence ordinal mismatch"));
+            }
+            let retained_end = evidence_add(next.retained_bytes, pre.compressed_bytes)?;
+            let retained = retained_end <= next.budget_bytes;
+            if retained {
+                pre.file.seek(SeekFrom::Start(0))?;
+                let copied = io::copy(&mut pre.file, &mut self.file)?;
+                if copied != pre.compressed_bytes {
+                    return Err(io::Error::other("short copy of precompressed evidence"));
+                }
+                next.retained_cases = evidence_add(next.retained_cases, 1)?;
+                next.retained_bytes = retained_end;
+                next.raw_retained_bytes = evidence_add(next.raw_retained_bytes, pre.encoded_bytes)?;
+            } else {
+                next.omitted_cases = evidence_add(next.omitted_cases, 1)?;
+                next.omitted_bytes = evidence_add(next.omitted_bytes, pre.compressed_bytes)?;
+                next.raw_omitted_bytes = evidence_add(next.raw_omitted_bytes, pre.encoded_bytes)?;
+            }
+            Ok(EvidenceRecordResult {
+                case_id: pre.case_id,
+                retained,
+                encoded_bytes: pre.encoded_bytes,
+                compressed_bytes: pre.compressed_bytes,
+            })
+        })();
+        if !matches!(&result, Ok(member) if member.retained) {
             let end = self.coverage.retained_bytes;
             let rewind = self
                 .file
