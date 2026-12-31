@@ -142,12 +142,11 @@ pub(in crate::workbench) fn prepare_recovery_prepacked(
         input.schema,
         input.limits,
     )?;
-    let prepacked = if pack_receipt && case.blob_byte_limit().is_none() {
-        if case.prefers_plain_receipt(analysis.receipt.len()) {
-            Some(ReceiptPacker::prehash_plain(&analysis.receipt))
-        } else {
-            packer.prepack("record_parse_receipt", &analysis.receipt)?
-        }
+    let prepacked = if pack_receipt
+        && case.blob_byte_limit().is_none()
+        && !case.prefers_plain_receipt(analysis.receipt.len())
+    {
+        packer.prepack("record_parse_receipt", &analysis.receipt)?
     } else {
         None
     };
@@ -217,10 +216,9 @@ fn commit_with_rejections(
         omissions,
     } = prepared;
 
-    let mut prepacked_receipt = prepacked_receipt;
     let outcome = case.transaction(|case| {
         let receipt_node_id =
-            evidence::add_receipt_node(case, &analysis, prepacked_receipt.take(), issues, export)?;
+            evidence::add_receipt_node(case, &analysis, prepacked_receipt, issues, export)?;
         evidence::add_receipt_edges(case, receipt_node_id, &analysis, issues)?;
         let group_nodes = evidence::record_groups(case, receipt_node_id, &analysis, issues)?;
         case.add_limitation(RECORDS_LIMITATION)?;

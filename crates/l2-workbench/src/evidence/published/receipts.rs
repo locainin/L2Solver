@@ -38,17 +38,6 @@ impl ReceiptPacker {
         }
     }
 
-    /// Compute only the content digest when the target Case keeps receipts uncompressed
-    #[must_use]
-    pub fn prehash_plain(bytes: &[u8]) -> PrepackedReceipt {
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        PrepackedReceipt {
-            original_id: format!("sha256:{}", l2_core::hex::encode_hex(&digest)),
-            packed: None,
-            plain_only: true,
-        }
-    }
-
     /// Hash and compress a receipt payload ahead of committing it to a `Case`
     ///
     /// # Errors
@@ -62,26 +51,19 @@ impl ReceiptPacker {
             return Ok(None);
         }
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        let original_id = format!("sha256:{}", l2_core::hex::encode_hex(&digest));
-        let packed = self.scratch.pack(bytes, &digest)?.map(|package| {
-            let package_digest: [u8; 32] = Sha256::digest(&package).into();
-            (package, package_digest)
-        });
-        Ok(Some(PrepackedReceipt {
-            original_id,
-            packed,
-            plain_only: false,
-        }))
+        let packed = self.scratch.pack(bytes, &digest)?;
+        Ok(Some(PrepackedReceipt { digest, packed }))
     }
 }
 
 /// Detached hash and optional compressed package ready for `Case::add_prepacked_export_receipt_node`
 #[derive(Debug)]
 pub struct PrepackedReceipt {
-    original_id: String,
-    packed: Option<(Vec<u8>, [u8; 32])>,
-    plain_only: bool,
+    digest: [u8; 32],
+    packed: Option<PackedBytes>,
 }
+
+type PackedBytes = (Vec<u8>, [u8; 32]);
 
 /// Reusable deflate/inflate states and scratch buffer to avoid repeated large allocations
 pub(in crate::evidence) struct CompressScratch {
@@ -109,12 +91,17 @@ impl CompressScratch {
     }
 
     fn decoder(&mut self) -> &mut flate2::Decompress {
-        self.decoder.get_or_insert_with(|| flate2::Decompress::new(true))
+        self.decoder
+            .get_or_insert_with(|| flate2::Decompress::new(true))
     }
 
     // Compress into the reusable buffer in bounded increments so highly compressible
     // receipts never touch or zero-fill a multi-megabyte buffer
-    fn pack(&mut self, bytes: &[u8], digest: &[u8; 32]) -> Result<Option<Vec<u8>>, EvidenceError> {
+    fn pack(
+        &mut self,
+        bytes: &[u8],
+        digest: &[u8; 32],
+    ) -> Result<Option<PackedBytes>, EvidenceError> {
         let encoder = self
             .encoder
             .get_or_insert_with(|| Compress::new(Compression::fast(), true));
@@ -170,15 +157,18 @@ impl CompressScratch {
                     return Err(EvidenceError::WriteFailed);
                 }
                 let mut result = Vec::new();
-                result.try_reserve_exact(out_pos).map_err(|_| {
-                    EvidenceError::AllocationFailed {
+                result
+                    .try_reserve_exact(out_pos)
+                    .map_err(|_| EvidenceError::AllocationFailed {
                         field: "packed receipt",
-                    }
-                })?;
+                    })?;
                 result.extend_from_slice(
-                    self.buffer.get(..out_pos).ok_or(EvidenceError::WriteFailed)?,
+                    self.buffer
+                        .get(..out_pos)
+                        .ok_or(EvidenceError::WriteFailed)?,
                 );
-                return Ok(Some(result));
+                let digest = Sha256::digest(&result).into();
+                return Ok(Some((result, digest)));
             }
             if out_pos >= bytes.len() {
                 // Incompressible receipt would not save space over the plain payload
@@ -316,7 +306,9 @@ impl Case {
     /// Whether this Case currently stores automatic receipts uncompressed in memory
     #[must_use]
     pub fn prefers_plain_receipt(&self, bytes_len: usize) -> bool {
-        if self.packed_any_receipt || self.blob_byte_limit().is_some() {
+        // Only smaller packages are retained. Savings track committed packages
+        // through rollback and restore, including cases with shared receipts
+        if self.receipt_savings != 0 || self.blob_byte_limit().is_some() {
             return false;
         }
         let Some(limit) = self.memory_limit_bytes() else {
@@ -347,49 +339,14 @@ impl Case {
         bytes: &[u8],
         details: Value,
     ) -> Result<u64, EvidenceError> {
-        // Caller-selected blob limits continue to apply to the original bytes
-        if self.blob_byte_limit().is_some()
-            || !(MIN_BYTES..=receipt_limit(kind)).contains(&bytes.len())
-        {
-            return self.add_bytes_node(kind, bytes, Vec::new(), details);
-        }
-        // Reuse existing plain bytes even when another node owns the original
-        // JSON. A second physical blob would alias it in the published index
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        let original = format!("sha256:{}", l2_core::hex::encode_hex(&digest));
-        if self.blob(&original).is_some() || self.prefers_plain_receipt(bytes.len()) {
-            return self.add_bytes_node_with_digest(kind, bytes, original, Vec::new(), details);
-        }
-        self.packed_any_receipt = true;
-        let _charge = self
-            .memory_budget()
-            .map(|budget| {
-                budget.try_reserve(MemoryClass::Executor, CODEC_BYTES + bytes.len() as u64)
-            })
-            .transpose()
-            .map_err(EvidenceError::Memory)?;
-        let packed = {
-            let slot = self
-                .receipt_scratch
-                .get_mut()
-                .map_err(|_| EvidenceError::WriteFailed)?;
-            let scratch = slot.get_or_insert_with(|| Box::new(CompressScratch::new()));
-            scratch.pack(bytes, &digest)?
-        };
-        let Some(stored) = packed else {
-            return self.add_bytes_node_with_digest(kind, bytes, original, Vec::new(), details);
-        };
-        let package_digest: [u8; 32] = Sha256::digest(&stored).into();
-        self.retain_package(kind, bytes, original, &stored, package_digest, details)
+        self.add_prepacked_export_receipt_node(kind, bytes, None, details)
     }
 
-    /// Retain a receipt whose digest and compressed package were precomputed off-thread
-    ///
-    /// Performs the exact same blob-limit, deduplication, and memory-admission checks as
-    /// [`Self::add_export_receipt_node`]
+    /// Commit a worker's optional compressed package under the current Case limits
     ///
     /// # Errors
-    /// Returns an error if admission or the evidence write fails
+    /// Rejects a package prepared for different bytes before changing the Case.
+    /// Compression, admission and storage errors propagate to the caller
     pub fn add_prepacked_export_receipt_node(
         &mut self,
         kind: &str,
@@ -397,27 +354,24 @@ impl Case {
         prepacked: Option<PrepackedReceipt>,
         details: Value,
     ) -> Result<u64, EvidenceError> {
-        let Some(prepacked) = prepacked else {
-            return self.add_export_receipt_node(kind, bytes, details);
-        };
+        // The worker and the caller supply independent inputs. Check their
+        // association even when admission now selects plain storage
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if prepacked
+            .as_ref()
+            .is_some_and(|prepared| prepared.digest != digest)
+        {
+            return Err(EvidenceError::HashMismatch);
+        }
+        let original = format!("sha256:{}", l2_core::hex::encode_hex(&digest));
+        // A second physical blob for existing plain bytes would alias the published index
         if self.blob_byte_limit().is_some()
             || !(MIN_BYTES..=receipt_limit(kind)).contains(&bytes.len())
+            || self.prefers_plain_receipt(bytes.len())
+            || self.blob(&original).is_some()
         {
-            return self.add_bytes_node(kind, bytes, Vec::new(), details);
+            return self.add_bytes_node_with_digest(kind, bytes, original, Vec::new(), details);
         }
-        if self.blob(&prepacked.original_id).is_some() || self.prefers_plain_receipt(bytes.len()) {
-            return self.add_bytes_node_with_digest(
-                kind,
-                bytes,
-                prepacked.original_id,
-                Vec::new(),
-                details,
-            );
-        }
-        if prepacked.plain_only {
-            return self.add_export_receipt_node(kind, bytes, details);
-        }
-        self.packed_any_receipt = true;
         let _charge = self
             .memory_budget()
             .map(|budget| {
@@ -425,23 +379,20 @@ impl Case {
             })
             .transpose()
             .map_err(EvidenceError::Memory)?;
-        let Some((package, package_digest)) = prepacked.packed else {
-            return self.add_bytes_node_with_digest(
-                kind,
-                bytes,
-                prepacked.original_id,
-                Vec::new(),
-                details,
-            );
+        let packed = if let Some(prepared) = prepacked {
+            prepared.packed
+        } else {
+            let slot = self
+                .receipt_scratch
+                .get_mut()
+                .map_err(|_| EvidenceError::WriteFailed)?;
+            let scratch = slot.get_or_insert_with(|| Box::new(CompressScratch::new()));
+            scratch.pack(bytes, &digest)?
         };
-        self.retain_package(
-            kind,
-            bytes,
-            prepacked.original_id,
-            &package,
-            package_digest,
-            details,
-        )
+        let Some((package, package_digest)) = packed else {
+            return self.add_bytes_node_with_digest(kind, bytes, original, Vec::new(), details);
+        };
+        self.retain_package(kind, bytes, original, &package, package_digest, details)
     }
 
     fn retain_package(
@@ -483,13 +434,7 @@ impl Case {
             if !remaining.is_empty() {
                 return Err(EvidenceError::HashCollision);
             }
-            return self.add_bytes_node_with_digest(
-                kind,
-                stored,
-                id.clone(),
-                Vec::new(),
-                details,
-            );
+            return self.add_bytes_node_with_digest(kind, stored, id.clone(), Vec::new(), details);
         }
         // A pre-existing Case can enable paging after a resident report has
         // already committed. Keep a single entry in the logical blob index
@@ -683,9 +628,6 @@ impl Case {
             return Err(EvidenceError::ReceiptStorage);
         }
         self.receipt_savings = savings;
-        if savings > 0 {
-            self.packed_any_receipt = true;
-        }
         drop(charge);
         Ok(())
     }

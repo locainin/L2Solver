@@ -306,7 +306,7 @@ fn metadata_only_packages_still_require_valid_json() -> TestResult {
     assert!(case.resource_usage().blob_bytes < body.len());
     let mut output = Vec::new();
     assert!(write_published_case(&case, &json!({}), 1, &mut output, None).is_err());
-    assert!(output.is_empty());
+    assert_eq!(output, b"");
     Ok(())
 }
 
@@ -324,7 +324,7 @@ fn prepacked_and_high_budget_plain_receipts_publish_identically() -> TestResult 
     let mut expected = Vec::new();
     let expected_usage = write_published_case(&reference, &scope, 1, &mut expected, None)?;
 
-    // Packed prepack path (no budget -> packs off-Case)
+    // A worker can compress the report before committing it to the Case
     let mut packer = ReceiptPacker::new();
     let prepacked = packer.prepack(KIND, &body)?;
     let mut packed_case = Case::new();
@@ -336,12 +336,16 @@ fn prepacked_and_high_budget_plain_receipts_publish_identically() -> TestResult 
     );
     assert_eq!(packed_out, expected);
 
-    // High-budget plain-preferred path (>= 512 MiB budget)
+    // The same worker result can arrive after a change in storage policy
     let budget = MemoryBudget::new(512 << 20);
     let mut plain_case = Case::with_memory_budget(&budget)?;
     assert!(plain_case.prefers_plain_receipt(body.len()));
-    let prehashed = Some(ReceiptPacker::prehash_plain(&body));
-    let id = plain_case.add_prepacked_export_receipt_node(KIND, &body, prehashed, details)?;
+    let id = plain_case.add_prepacked_export_receipt_node(
+        KIND,
+        &body,
+        packer.prepack(KIND, &body)?,
+        details,
+    )?;
     assert_eq!(
         plain_case.read_export_receipt::<serde_json::Value>(id)?,
         serde_json::from_slice::<serde_json::Value>(&body)?
@@ -353,5 +357,49 @@ fn prepacked_and_high_budget_plain_receipts_publish_identically() -> TestResult 
         expected_usage
     );
     assert_eq!(plain_out, expected);
+    Ok(())
+}
+
+#[test]
+fn mismatched_prepacked_receipt_leaves_case_unchanged() -> TestResult {
+    use l2_workbench::{
+        evidence::{EvidenceError, ReceiptPacker},
+        job::MemoryBudget,
+    };
+
+    let kind = "record_parse_receipt";
+    let body = receipt();
+    // Independent workers can finish out of order with identically sized reports
+    let other = String::from_utf8(body.clone())?.replacen("42", "43", 1);
+    let budget = MemoryBudget::new(512 << 20);
+    for mut case in [Case::new(), Case::with_memory_budget(&budget)?] {
+        let prepared = ReceiptPacker::new().prepack(kind, &body)?;
+        let before = case.resource_usage();
+        assert!(matches!(
+            case.add_prepacked_export_receipt_node(kind, other.as_bytes(), prepared, json!({})),
+            Err(EvidenceError::HashMismatch)
+        ));
+        assert_eq!(case.resource_usage(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_restores_plain_receipt_policy() -> TestResult {
+    use l2_workbench::{evidence::EvidenceError, job::MemoryBudget};
+
+    let budget = MemoryBudget::new(512 << 20);
+    let mut case = Case::with_memory_budget(&budget)?;
+    let body = receipt();
+    assert!(case.prefers_plain_receipt(body.len()));
+    let result = case.transaction(|case| {
+        // Cross the plain storage ceiling only inside the discarded transaction
+        case.add_bytes_node("input", &vec![0; 16 << 20], vec![], json!({}))?;
+        case.add_export_receipt_node("record_parse_receipt", &body, json!({}))?;
+        assert!(case.analysis_blob_bytes() > case.resource_usage().blob_bytes);
+        Err::<(), _>(EvidenceError::WriteFailed)
+    });
+    assert!(matches!(result, Err(EvidenceError::WriteFailed)));
+    assert!(case.prefers_plain_receipt(body.len()));
     Ok(())
 }

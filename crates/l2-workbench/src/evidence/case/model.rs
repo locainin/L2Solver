@@ -110,8 +110,6 @@ pub struct Case {
     // Lazily allocated deflate encoder + scratch buffer reused across receipt writes on this Case
     pub(in crate::evidence) receipt_scratch:
         Mutex<Option<Box<crate::evidence::published::receipts::CompressScratch>>>,
-    // Once any receipt in this Case is packed, keep packing all subsequent receipts
-    pub(in crate::evidence) packed_any_receipt: bool,
 }
 
 impl PartialEq for Case {
@@ -250,7 +248,6 @@ impl Case {
             transaction_checkpoints: Vec::new(),
             memory: None,
             receipt_scratch: Mutex::new(None),
-            packed_any_receipt: false,
         }
     }
 
@@ -328,7 +325,6 @@ impl Case {
             transaction_checkpoints: Vec::new(),
             memory,
             receipt_scratch: Mutex::new(None),
-            packed_any_receipt: self.packed_any_receipt,
         };
         let graph_bytes = copy
             .memory
