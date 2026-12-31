@@ -56,7 +56,7 @@ impl Scratch {
         Ok(())
     }
 
-    pub(super) fn empty_charge(&self) -> Charge<'_> {
+    pub(super) const fn empty_charge(&self) -> Charge<'_> {
         Charge {
             scratch: self,
             bytes: 0,

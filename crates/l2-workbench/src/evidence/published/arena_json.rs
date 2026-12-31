@@ -5,7 +5,6 @@
 //! and emits canonical JSON and schema-encoded JSON directly into byte buffers
 
 use super::{
-    canonical_json::MAX_DEPTH,
     schema::{MAX_SCHEMA_BYTES, MAX_SCHEMA_FIELDS, MAX_SCHEMA_SOURCE_DEPTH, MAX_SCHEMAS},
     scratch::{Charge, Scratch},
 };
@@ -14,6 +13,9 @@ use std::{
     hash::{Hash, Hasher},
     io,
 };
+
+// Preserve the nesting limit for previously accepted receipts
+pub(super) const MAX_DEPTH: usize = 128;
 
 #[derive(Clone, Copy)]
 enum KeyRef {
@@ -526,13 +528,7 @@ struct Parser<'a, 'b, 'budget> {
 
 impl Parser<'_, '_, '_> {
     fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
+        skip_ws_slice(self.bytes, &mut self.pos);
     }
 
     fn parse_value(&mut self, depth: usize) -> io::Result<u32> {
@@ -576,22 +572,7 @@ impl Parser<'_, '_, '_> {
 
     fn parse_string_value(&mut self) -> io::Result<u32> {
         let start = self.pos;
-        let inner_start = start + 1;
-        let tail = self
-            .bytes
-            .get(inner_start..)
-            .ok_or_else(|| io::Error::other("unterminated JSON string"))?;
-        let offset = memchr::memchr2(b'"', b'\\', tail)
-            .ok_or_else(|| io::Error::other("unterminated JSON string"))?;
-        let inner = tail
-            .get(..offset)
-            .ok_or_else(|| io::Error::other("invalid JSON string slice"))?;
-        if inner.iter().any(|&b| b < 0x20) {
-            return Err(io::Error::other(
-                "unescaped control character in JSON string",
-            ));
-        }
-        let hit = inner_start + offset;
+        let hit = string_prefix(self.bytes, start)?;
         if self.bytes.get(hit) == Some(&b'\\') {
             return self.parse_escaped_string_value(start);
         }
@@ -602,16 +583,7 @@ impl Parser<'_, '_, '_> {
     }
 
     fn parse_escaped_string_value(&mut self, start: usize) -> io::Result<u32> {
-        let tail = self
-            .text
-            .get(start..)
-            .ok_or_else(|| io::Error::other("invalid string offset"))?;
-        let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<String>();
-        let decoded = stream
-            .next()
-            .ok_or_else(|| io::Error::other("invalid escaped JSON string"))?
-            .map_err(io::Error::other)?;
-        let raw_len = stream.byte_offset();
+        let (decoded, raw_len) = escaped_string(self.text, start)?;
         let cost = u64::try_from(raw_len)
             .ok()
             .and_then(|v| v.checked_mul(2))
@@ -639,31 +611,9 @@ impl Parser<'_, '_, '_> {
         if self.bytes.get(start) != Some(&b'"') {
             return Err(io::Error::other("expected JSON object key"));
         }
-        let inner_start = start + 1;
-        let tail = self
-            .bytes
-            .get(inner_start..)
-            .ok_or_else(|| io::Error::other("unterminated JSON key"))?;
-        let offset = memchr::memchr2(b'"', b'\\', tail)
-            .ok_or_else(|| io::Error::other("unterminated JSON key"))?;
-        let inner = tail
-            .get(..offset)
-            .ok_or_else(|| io::Error::other("invalid JSON key slice"))?;
-        if inner.iter().any(|&b| b < 0x20) {
-            return Err(io::Error::other("unescaped control character in JSON key"));
-        }
-        let hit = inner_start + offset;
+        let hit = string_prefix(self.bytes, start)?;
         if self.bytes.get(hit) == Some(&b'\\') {
-            let tail = self
-                .text
-                .get(start..)
-                .ok_or_else(|| io::Error::other("invalid key offset"))?;
-            let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<String>();
-            let decoded = stream
-                .next()
-                .ok_or_else(|| io::Error::other("invalid escaped JSON key"))?
-                .map_err(io::Error::other)?;
-            let raw_len = stream.byte_offset();
+            let (decoded, raw_len) = escaped_string(self.text, start)?;
             let _temporary = self
                 .scratch
                 .claim_field(u64::try_from(decoded.capacity()).map_err(io::Error::other)?)?;
@@ -697,7 +647,8 @@ impl Parser<'_, '_, '_> {
                 quoted_len,
             });
         }
-        let len = u32::try_from(offset).map_err(io::Error::other)?;
+        let inner_start = start + 1;
+        let len = u32::try_from(hit - inner_start).map_err(io::Error::other)?;
         let s = u32::try_from(inner_start).map_err(io::Error::other)?;
         self.pos = hit + 1;
         Ok(KeyRef::Borrowed { start: s, len })
@@ -705,25 +656,12 @@ impl Parser<'_, '_, '_> {
 
     fn parse_number(&mut self) -> io::Result<u32> {
         let start = self.pos;
-        let negative = self.bytes.get(self.pos) == Some(&b'-');
-        if negative {
-            self.pos += 1;
-        }
-        let is_zero = self.scan_integer_digits()?;
-        let has_frac_or_exp = self.scan_fraction_and_exponent()?;
-        let end = self.pos;
-        let len = end - start;
-        if !has_frac_or_exp && self.is_canonical_integer(start, end, negative, is_zero) {
+        let Some(number) = scan_number(self.bytes, self.text, &mut self.pos)? else {
+            let len = self.pos - start;
             let s = u32::try_from(start).map_err(io::Error::other)?;
             let l = u32::try_from(len).map_err(io::Error::other)?;
             return self.push_node(ArenaNode::InputRaw { start: s, len: l });
-        }
-        // Floats, -0, and out-of-range integers delegate to serde_json::Number for exact formatting
-        let slice = self
-            .text
-            .get(start..end)
-            .ok_or_else(|| io::Error::other("invalid number slice"))?;
-        let number: serde_json::Number = serde_json::from_str(slice).map_err(io::Error::other)?;
+        };
         let out_start = u32::try_from(self.arena.escaped_out.len()).map_err(io::Error::other)?;
         reserve(&mut self.arena.escaped_out, 32, &mut self.arena.storage)?;
         serde_json::to_writer(&mut self.arena.escaped_out, &number).map_err(io::Error::other)?;
@@ -733,77 +671,6 @@ impl Parser<'_, '_, '_> {
             start: out_start,
             len: out_len,
         })
-    }
-
-    fn scan_integer_digits(&mut self) -> io::Result<bool> {
-        match self.bytes.get(self.pos) {
-            Some(&b'0') => {
-                self.pos += 1;
-                Ok(true)
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-                Ok(false)
-            }
-            _ => Err(io::Error::other("invalid JSON number")),
-        }
-    }
-
-    fn scan_fraction_and_exponent(&mut self) -> io::Result<bool> {
-        let mut has_frac_or_exp = false;
-        if self.bytes.get(self.pos) == Some(&b'.') {
-            has_frac_or_exp = true;
-            self.pos += 1;
-            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                return Err(io::Error::other("invalid JSON fraction"));
-            }
-            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-            has_frac_or_exp = true;
-            self.pos += 1;
-            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                return Err(io::Error::other("invalid JSON exponent"));
-            }
-            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                self.pos += 1;
-            }
-        }
-        Ok(has_frac_or_exp)
-    }
-
-    fn is_canonical_integer(
-        &self,
-        start: usize,
-        end: usize,
-        negative: bool,
-        is_zero: bool,
-    ) -> bool {
-        let len = end - start;
-        if negative {
-            !is_zero
-                && (len <= 19
-                    || self
-                        .text
-                        .get(start..end)
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .is_some())
-        } else {
-            len <= 19
-                || self
-                    .text
-                    .get(start..end)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .is_some()
-        }
     }
 
     fn parse_array(&mut self, depth: usize) -> io::Result<u32> {
@@ -940,7 +807,7 @@ impl Parser<'_, '_, '_> {
         if already_strictly_sorted {
             self.arena.members.extend_from_slice(slice);
         } else {
-            // Stable sort + keep last occurrence per key matches serde_json::Value / RawObject
+            // Stable sorting keeps the last occurrence of each key, as serde_json::Value does
             let _sort = self.scratch.claim_field(
                 u64::try_from(std::mem::size_of_val(slice)).map_err(io::Error::other)?,
             )?;
@@ -1023,7 +890,7 @@ fn write_u16(value: u16, out: &mut Vec<u8>) {
 /// # Errors
 /// Returns an error if the input is not valid UTF-8, violates RFC 8259 JSON syntax,
 /// or exceeds the maximum supported nesting depth
-pub fn canonicalize_json(bytes: &[u8]) -> io::Result<Vec<u8>> {
+pub(super) fn canonicalize_json(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let scratch = Scratch::new(None)?;
     let mut arena = JsonArena::new(&scratch);
     arena.parse(bytes, &scratch)?;
@@ -1033,7 +900,7 @@ pub fn canonicalize_json(bytes: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Zero-allocation strict JSON validator matching `serde_json::from_slice::<IgnoredAny>`
+// Metadata-only reports need the same string and number checks without retaining a tree
 pub(super) fn validate_json(bytes: &[u8]) -> io::Result<()> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| io::Error::other("receipt JSON is not valid UTF-8"))?;
@@ -1074,7 +941,7 @@ fn validate_value(bytes: &[u8], text: &str, pos: &mut usize, depth: usize) -> io
         b't' => validate_lit(bytes, pos, b"true"),
         b'f' => validate_lit(bytes, pos, b"false"),
         b'n' => validate_lit(bytes, pos, b"null"),
-        b'-' | b'0'..=b'9' => validate_number(bytes, text, pos),
+        b'-' | b'0'..=b'9' => scan_number(bytes, text, pos).map(|_| ()),
         _ => Err(io::Error::other("unexpected token in receipt JSON")),
     }
 }
@@ -1090,8 +957,8 @@ fn validate_lit(bytes: &[u8], pos: &mut usize, lit: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_string(bytes: &[u8], text: &str, pos: &mut usize) -> io::Result<()> {
-    let start = *pos;
+// Find the closing quote or the first escape without allocating for plain strings
+fn string_prefix(bytes: &[u8], start: usize) -> io::Result<usize> {
     let inner_start = start + 1;
     let tail = bytes
         .get(inner_start..)
@@ -1106,25 +973,38 @@ fn validate_string(bytes: &[u8], text: &str, pos: &mut usize) -> io::Result<()> 
             "unescaped control character in JSON string",
         ));
     }
-    let hit = inner_start + offset;
-    if bytes.get(hit) == Some(&b'\\') {
-        let tail = text
-            .get(start..)
-            .ok_or_else(|| io::Error::other("invalid string offset"))?;
-        let mut stream =
-            serde_json::Deserializer::from_str(tail).into_iter::<serde::de::IgnoredAny>();
-        stream
-            .next()
-            .ok_or_else(|| io::Error::other("invalid escaped JSON string"))?
-            .map_err(io::Error::other)?;
-        *pos = start + stream.byte_offset();
-        return Ok(());
+    Ok(inner_start + offset)
+}
+
+fn escaped_string(text: &str, start: usize) -> io::Result<(String, usize)> {
+    let tail = text
+        .get(start..)
+        .ok_or_else(|| io::Error::other("invalid string offset"))?;
+    // Ignoring the value would accept unpaired UTF-16 surrogates in metadata-only receipts
+    let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<String>();
+    let value = stream
+        .next()
+        .ok_or_else(|| io::Error::other("invalid escaped JSON string"))?
+        .map_err(io::Error::other)?;
+    Ok((value, stream.byte_offset()))
+}
+
+fn validate_string(bytes: &[u8], text: &str, pos: &mut usize) -> io::Result<()> {
+    let hit = string_prefix(bytes, *pos)?;
+    if bytes.get(hit) == Some(&b'"') {
+        *pos = hit + 1;
+    } else {
+        *pos += escaped_string(text, *pos)?.1;
     }
-    *pos = hit + 1;
     Ok(())
 }
 
-fn validate_number(bytes: &[u8], text: &str, pos: &mut usize) -> io::Result<()> {
+// Return a normalized number only when the original integer text cannot be reused
+fn scan_number(
+    bytes: &[u8],
+    text: &str,
+    pos: &mut usize,
+) -> io::Result<Option<serde_json::Number>> {
     let start = *pos;
     if bytes.get(*pos) == Some(&b'-') {
         *pos += 1;
@@ -1163,14 +1043,17 @@ fn validate_number(bytes: &[u8], text: &str, pos: &mut usize) -> io::Result<()> 
             *pos += 1;
         }
     }
-    let len = *pos - start;
-    if needs_serde || len > 19 {
-        let slice = text
-            .get(start..*pos)
-            .ok_or_else(|| io::Error::other("invalid number slice"))?;
-        let _: serde_json::Number = serde_json::from_str(slice).map_err(io::Error::other)?;
+    // Up to 19 positive digits or 18 negative digits fit in Serde's integer types
+    // Negative zero, larger integers and floats need Serde's exact formatting
+    if !needs_serde && *pos - start <= 19 && bytes.get(start..*pos) != Some(b"-0") {
+        return Ok(None);
     }
-    Ok(())
+    serde_json::from_str(
+        text.get(start..*pos)
+            .ok_or_else(|| io::Error::other("invalid number slice"))?,
+    )
+    .map(Some)
+    .map_err(io::Error::other)
 }
 
 fn validate_array(bytes: &[u8], text: &str, pos: &mut usize, next_depth: usize) -> io::Result<()> {
@@ -1236,3 +1119,7 @@ fn validate_object(bytes: &[u8], text: &str, pos: &mut usize, next_depth: usize)
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/evidence/published/canonical_json.rs"]
+mod tests;

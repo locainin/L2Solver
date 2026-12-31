@@ -31,8 +31,8 @@ pub use graph::{DiskGraph, EdgeFilter, EdgePages, GraphBatch, GraphMetadata, Gra
 pub use model::{Blob, ByteMapping, Edge, EvidenceStatus, Node, Source, SourceRange};
 pub use published::{
     PUBLISHED_EVIDENCE_ENCODING_VERSION, PrepackedReceipt, PublishedCaseUsage, PublishedEvent,
-    PublishedEvidenceLimits, ReceiptPacker, canonicalize_json, decode_published_evidence,
-    visit_published_evidence, write_published_case, write_published_case_single_threaded,
+    PublishedEvidenceLimits, ReceiptPacker, decode_published_evidence, visit_published_evidence,
+    write_published_case, write_published_case_single_threaded,
 };
 pub use receipt_verification::{
     IndexFlowSelectionVerification, ReceiptVerificationError, ReceiptVerificationLimits,

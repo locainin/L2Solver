@@ -410,7 +410,6 @@ fn format_one_memory(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "Sequential fallback shares reusable decoder, arena, and output buffers across blobs"
 )]
 fn format_one_view(

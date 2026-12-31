@@ -1,6 +1,6 @@
 //! Reconstruct schema-encoded receipt JSON while validating all references
 
-use super::super::canonical_json::MAX_DEPTH;
+use super::super::arena_json::MAX_DEPTH;
 use super::{MAX_SCHEMA_BYTES, MAX_SCHEMA_FIELDS, MAX_SCHEMAS};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,

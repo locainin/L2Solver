@@ -1,6 +1,6 @@
 //! Count decoded node details before constructing their JSON values
 
-use super::{canonical_json::CanonicalJson, scratch::Scratch};
+use super::arena_json::canonicalize_json;
 use crate::{evidence::MAX_NODE_DETAILS_BYTES, serialization::CountWriter};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -8,7 +8,6 @@ use std::io::{self, Write};
 
 pub(super) struct DetailBudget {
     bytes: CountWriter,
-    scratch: Scratch,
     fields: usize,
 }
 
@@ -17,7 +16,6 @@ pub(super) fn count_details(
 ) -> io::Result<usize> {
     let mut budget = DetailBudget {
         bytes: CountWriter::new(MAX_NODE_DETAILS_BYTES),
-        scratch: Scratch::new(None)?,
         fields: 0,
     };
     let result = count(&mut budget);
@@ -60,13 +58,7 @@ impl DetailBudget {
 
     pub(super) fn raw(&mut self, value: &RawValue) -> io::Result<()> {
         // Raw values need canonical ordering and duplicate-key handling before counting
-        serde_json::to_writer(
-            &mut self.bytes,
-            &CanonicalJson {
-                bytes: value.get().as_bytes(),
-                scratch: &self.scratch,
-            },
-        )
-        .map_err(io::Error::other)
+        self.bytes
+            .write_all(&canonicalize_json(value.get().as_bytes())?)
     }
 }
