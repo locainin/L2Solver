@@ -86,7 +86,7 @@ impl EdgeLinks {
 }
 
 /// Description shared by an ordered group of incoming or outgoing edges
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, Hash, PartialEq)]
 pub struct EdgeDescription {
     /// Name of the directed relationship
     pub relation: String,
@@ -104,6 +104,24 @@ pub struct RetainedEdge {
     pub from: u64,
     /// Stable target node ID
     pub to: u64,
+}
+
+impl RetainedEdge {
+    pub(super) const fn with_description(
+        from: u64,
+        to: u64,
+        description: Arc<EdgeDescription>,
+    ) -> Self {
+        Self {
+            description,
+            from,
+            to,
+        }
+    }
+
+    pub(super) fn shared_description(&self) -> Arc<EdgeDescription> {
+        Arc::clone(&self.description)
+    }
 }
 
 impl Deref for RetainedEdge {

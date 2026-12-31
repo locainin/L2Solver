@@ -491,3 +491,73 @@ fn workspace_restart_requires_read_only_generation() -> TestResult {
     assert!(!path.exists());
     Ok(())
 }
+
+#[test]
+fn spilled_bloom_and_inline_fallback_preserve_exact_membership() -> TestResult {
+    let mut case = filled()?;
+    // Push past BLOOM_ENABLE_VISIBLE and past the 256-entry interned description cap
+    for idx in 0..300_usize {
+        case.add_edge(Edge {
+            from: 1,
+            to: 2,
+            relation: "contains".into(),
+            reason: format!("unique-reason-{idx}"),
+            status: EvidenceStatus::Observed,
+        })?;
+    }
+    assert!(case.contains_exact_edge(
+        1,
+        2,
+        "contains",
+        EvidenceStatus::Observed,
+        "unique-reason-0"
+    )?);
+    assert!(case.contains_exact_edge(
+        1,
+        2,
+        "contains",
+        EvidenceStatus::Observed,
+        "unique-reason-299"
+    )?);
+    assert!(!case.contains_exact_edge(
+        1,
+        2,
+        "contains",
+        EvidenceStatus::Observed,
+        "never-inserted"
+    )?);
+    assert!(!case.has_edge(2, 1, "contains", EvidenceStatus::Observed)?);
+
+    // Rolled-back edge must not report as present even though its Bloom bits were set
+    let abort = case.transaction(|tx| {
+        tx.add_edge(Edge {
+            from: 2,
+            to: 3,
+            relation: "ephemeral".into(),
+            reason: "rolled-back-reason".into(),
+            status: EvidenceStatus::Hypothesis,
+        })?;
+        assert!(tx.contains_exact_edge(
+            2,
+            3,
+            "ephemeral",
+            EvidenceStatus::Hypothesis,
+            "rolled-back-reason"
+        )?);
+        Err::<(), _>(EvidenceError::WriteFailed)
+    });
+    assert_eq!(abort, Err(EvidenceError::WriteFailed));
+    assert!(!case.has_edge(2, 3, "ephemeral", EvidenceStatus::Hypothesis)?);
+    assert!(!case.contains_exact_edge(
+        2,
+        3,
+        "ephemeral",
+        EvidenceStatus::Hypothesis,
+        "rolled-back-reason"
+    )?);
+
+    let cloned = case.try_clone()?;
+    assert_eq!(cloned, case);
+    cloned.validate()?;
+    Ok(())
+}
