@@ -2,7 +2,7 @@ use super::super::file_signatures;
 use super::analysis::Analysis;
 use super::service::RecordGroupIssues;
 use l2_workbench::{
-    evidence::{Case, Edge, EvidenceStatus},
+    evidence::{Case, Edge, EvidenceStatus, PrepackedReceipt},
     protocol::{RecordError, RecordGroupReceipt},
 };
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ struct GroupContext<'a> {
 pub(super) fn add_receipt_node(
     case: &mut Case,
     analysis: &Analysis,
+    prepacked: Option<PrepackedReceipt>,
     issues: RecordGroupIssues<'_>,
     export: bool,
 ) -> Result<u64, Box<dyn Error>> {
@@ -89,9 +90,10 @@ pub(super) fn add_receipt_node(
         );
     }
     if export {
-        return Ok(case.add_export_receipt_node(
+        return Ok(case.add_prepacked_export_receipt_node(
             "record_parse_receipt",
             &analysis.receipt,
+            prepacked,
             Value::Object(details),
         )?);
     }

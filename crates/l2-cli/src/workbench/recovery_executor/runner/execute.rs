@@ -421,6 +421,8 @@ pub(in crate::workbench::recovery_executor) fn new_executor<'case>(
         pending_record_assemblies: VecDeque::new(),
         pending_record_suffixes: VecDeque::new(),
         pending_record_assembly_count: 0,
+        prefetched_records: VecDeque::new(),
+        receipt_packers: Vec::new(),
         relational_samples: RelationalSampleCollections::default(),
         relational_discoveries: HashMap::new(),
         transform_proposal_receipts: HashMap::new(),

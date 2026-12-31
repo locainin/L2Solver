@@ -14,9 +14,10 @@ use std::collections::{HashSet, VecDeque};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(in crate::workbench::recovery_executor) struct PendingRecordAssembly {
-    pub(super) input_node_ids: Vec<u64>,
-    pub(super) parent_child_pairs: Option<Vec<(RecoveryCandidateId, u64)>>,
-    pub(super) schema: RecordSchema,
+    pub(in crate::workbench::recovery_executor) input_node_ids: Vec<u64>,
+    pub(in crate::workbench::recovery_executor) parent_child_pairs:
+        Option<Vec<(RecoveryCandidateId, u64)>>,
+    pub(in crate::workbench::recovery_executor) schema: RecordSchema,
     pub(super) report_node_id: Option<u64>,
 }
 

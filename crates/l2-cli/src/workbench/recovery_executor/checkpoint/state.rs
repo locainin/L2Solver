@@ -184,6 +184,8 @@ impl State {
             frame_queue: self.frame_queue,
             pending_record_assemblies: self.pending_record_assemblies,
             pending_record_suffixes: self.pending_record_suffixes,
+            prefetched_records: std::collections::VecDeque::new(),
+            receipt_packers: Vec::new(),
             relational_samples: self.relational_samples,
             relational_discoveries: self.relational_discoveries,
             transform_proposal_receipts: self.transform_proposal_receipts,

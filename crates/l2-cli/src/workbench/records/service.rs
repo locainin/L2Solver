@@ -3,7 +3,7 @@ pub(in crate::workbench) use super::analysis::paged::RecordCursor;
 use super::{analysis, evidence};
 use crate::arguments::RecordCountSource;
 use l2_workbench::{
-    evidence::Case,
+    evidence::{Case, PrepackedReceipt, ReceiptPacker},
     protocol::{RecordError, RecordLimits, RecordSchema},
 };
 use std::error::Error;
@@ -59,6 +59,7 @@ pub(in crate::workbench) enum RecordGroupIssues<'a> {
 /// Detached record parsing and assembly results before evidence nodes are written
 pub(in crate::workbench) struct PreparedRecordService {
     analysis: analysis::Analysis,
+    prepacked_receipt: Option<PrepackedReceipt>,
     groups_complete: bool,
     omissions: RecordOmissions,
 }
@@ -109,7 +110,7 @@ pub(in crate::workbench) fn prepare(
         input.schema,
         input.limits,
     )?;
-    finish_preparation(analysis)
+    finish_preparation(analysis, None)
 }
 
 /// Prepare sibling inputs independently while keeping aggregate record limits
@@ -124,7 +125,33 @@ pub(in crate::workbench) fn prepare_recovery(
         input.schema,
         input.limits,
     )?;
-    finish_preparation(analysis)
+    finish_preparation(analysis, None)
+}
+
+/// Prepare sibling inputs and optionally pre-compress the export receipt off-Case
+pub(in crate::workbench) fn prepare_recovery_prepacked(
+    case: &Case,
+    input: &RecordServiceInput<'_>,
+    packer: &mut ReceiptPacker,
+    pack_receipt: bool,
+) -> Result<PreparedRecordService, Box<dyn Error>> {
+    let analysis = analysis::analyze_recovery(
+        case,
+        input.selected_node_ids,
+        input.count_sources,
+        input.schema,
+        input.limits,
+    )?;
+    let prepacked = if pack_receipt && case.blob_byte_limit().is_none() {
+        if case.prefers_plain_receipt(analysis.receipt.len()) {
+            Some(ReceiptPacker::prehash_plain(&analysis.receipt))
+        } else {
+            packer.prepack("record_parse_receipt", &analysis.receipt)?
+        }
+    } else {
+        None
+    };
+    finish_preparation(analysis, prepacked)
 }
 
 pub(in crate::workbench) fn prepare_index(
@@ -133,11 +160,12 @@ pub(in crate::workbench) fn prepare_index(
     schema: &RecordSchema,
     limits: RecordLimits,
 ) -> Result<PreparedRecordService, Box<dyn Error>> {
-    finish_preparation(cursor.finish(case, schema, limits)?)
+    finish_preparation(cursor.finish(case, schema, limits)?, None)
 }
 
 fn finish_preparation(
     analysis: analysis::Analysis,
+    prepacked_receipt: Option<PrepackedReceipt>,
 ) -> Result<PreparedRecordService, Box<dyn Error>> {
     let groups_complete = analysis.rejected_inputs.is_empty()
         && analysis
@@ -148,6 +176,7 @@ fn finish_preparation(
     let omissions = omissions(&analysis)?;
     Ok(PreparedRecordService {
         analysis,
+        prepacked_receipt,
         groups_complete,
         omissions,
     })
@@ -183,12 +212,15 @@ fn commit_with_rejections(
 ) -> Result<CommittedRecordService, Box<dyn Error>> {
     let PreparedRecordService {
         analysis,
+        prepacked_receipt,
         groups_complete,
         omissions,
     } = prepared;
 
+    let mut prepacked_receipt = prepacked_receipt;
     let outcome = case.transaction(|case| {
-        let receipt_node_id = evidence::add_receipt_node(case, &analysis, issues, export)?;
+        let receipt_node_id =
+            evidence::add_receipt_node(case, &analysis, prepacked_receipt.take(), issues, export)?;
         evidence::add_receipt_edges(case, receipt_node_id, &analysis, issues)?;
         let group_nodes = evidence::record_groups(case, receipt_node_id, &analysis, issues)?;
         case.add_limitation(RECORDS_LIMITATION)?;

@@ -68,6 +68,10 @@ pub(in crate::workbench::recovery_executor) struct Executor<'a> {
     pub(in crate::workbench::recovery_executor) pending_record_suffixes:
         VecDeque<record_discovery::PendingRecordSuffix>,
     pub(in crate::workbench::recovery_executor) pending_record_assembly_count: usize,
+    pub(in crate::workbench::recovery_executor) prefetched_records:
+        VecDeque<super::super::records::PrefetchedRecord>,
+    pub(in crate::workbench::recovery_executor) receipt_packers:
+        Vec<l2_workbench::evidence::ReceiptPacker>,
     pub(in crate::workbench::recovery_executor) relational_samples: RelationalSampleCollections,
     pub(in crate::workbench::recovery_executor) relational_discoveries:
         HashMap<RecoveryCandidateId, Vec<RelationalDiscoveryContext>>,

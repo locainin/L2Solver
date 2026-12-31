@@ -10,12 +10,26 @@ use super::{
 };
 use crate::arguments::RecordCountSource;
 use l2_workbench::{
-    evidence::{Case, Edge, EvidenceError, EvidenceStatus},
-    protocol::{RecordError, RecordSchema},
+    evidence::{Case, Edge, EvidenceError, EvidenceStatus, ReceiptPacker},
+    protocol::{RecordError, RecordLimits, RecordSchema},
     recovery::{RecoveryError, RecoveryResource, RecoveryResult},
 };
 use serde_json::json;
-use std::error::Error;
+use std::{
+    collections::VecDeque,
+    error::Error,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const RECORD_PREFETCH_BATCH: usize = 128;
+const RECORD_PREFETCH_MIN_PENDING: usize = 4;
+
+pub(in crate::workbench::recovery_executor) struct PrefetchedRecord {
+    input_node_ids: Vec<u64>,
+    schema: RecordSchema,
+    max_report_bytes: usize,
+    prepared: record_service::service::PreparedRecordService,
+}
 
 pub(super) fn discovered_record_task_allowed(
     kind: &str,
@@ -153,10 +167,25 @@ impl Executor<'_> {
         let mut record_limits = self.policy.record_limits;
         let report_work_limited = remaining_work < record_limits.max_report_bytes;
         record_limits.max_report_bytes = record_limits.max_report_bytes.min(remaining_work);
+        if report_work_limited {
+            self.prefetched_records.clear();
+        }
         let prepared = if let Some(indexed) = indexed {
             indexed.and_then(|cursor| {
                 record_service::service::prepare_index(self.case, *cursor, schema, record_limits)
             })
+        } else if !report_work_limited
+            && let Some(cached) =
+                self.take_prefetched_record(input_node_ids, schema, record_limits.max_report_bytes)
+        {
+            Ok(cached)
+        } else if !report_work_limited
+            && self.prefetched_records.is_empty()
+            && self.pending_record_assembly_count >= RECORD_PREFETCH_MIN_PENDING
+            && let Some(prefetched) =
+                self.prefetch_record_batch(input_node_ids, schema, record_limits)
+        {
+            Ok(prefetched)
         } else {
             record_service::service::prepare_recovery(
                 self.case,
@@ -182,6 +211,179 @@ impl Executor<'_> {
                 error,
             ),
         }
+    }
+
+    fn take_prefetched_record(
+        &mut self,
+        input_node_ids: &[u64],
+        schema: &RecordSchema,
+        max_report_bytes: usize,
+    ) -> Option<record_service::service::PreparedRecordService> {
+        let pos = self.prefetched_records.iter().position(|entry| {
+            entry.max_report_bytes == max_report_bytes
+                && entry.input_node_ids == input_node_ids
+                && entry.schema == *schema
+        })?;
+        self.prefetched_records
+            .remove(pos)
+            .map(|entry| entry.prepared)
+    }
+
+    fn peek_prefetch_batch(
+        &self,
+        current_inputs: &[u64],
+        current_schema: &RecordSchema,
+    ) -> Vec<(Vec<u64>, RecordSchema)> {
+        let mut batch = Vec::with_capacity(RECORD_PREFETCH_BATCH);
+        batch.push((current_inputs.to_vec(), current_schema.clone()));
+        let group_count = self.pending_record_assemblies.len();
+        if group_count == 0 {
+            return batch;
+        }
+        let mut cursors = vec![0_usize; group_count];
+        let mut active: VecDeque<usize> = (0..group_count).collect();
+        let max_input_bytes = self.policy.record_limits.max_input_bytes;
+        while batch.len() < RECORD_PREFETCH_BATCH {
+            let Some(group_idx) = active.pop_front() else {
+                break;
+            };
+            let Some(group) = self.pending_record_assemblies.get(group_idx) else {
+                continue;
+            };
+            let Some(cursor) = cursors.get_mut(group_idx) else {
+                continue;
+            };
+            let Some(request) = group.get(*cursor) else {
+                continue;
+            };
+            *cursor += 1;
+            if *cursor < group.len() {
+                active.push_back(group_idx);
+            }
+            if request.parent_child_pairs.is_some()
+                || request.input_node_ids.is_empty()
+                || request.input_node_ids.len() > record_service::service::RecordRun::INLINE_FRAMES
+            {
+                continue;
+            }
+            if !self.is_prefetchable_record_inputs(&request.input_node_ids, max_input_bytes) {
+                continue;
+            }
+            batch.push((request.input_node_ids.clone(), request.schema.clone()));
+        }
+        batch
+    }
+
+    fn is_prefetchable_record_inputs(&self, node_ids: &[u64], max_input_bytes: usize) -> bool {
+        let mut total_bytes = 0_usize;
+        for &node_id in node_ids {
+            let Some(node) = self.case.node(node_id) else {
+                return false;
+            };
+            if node.kind == "paged_framing_receipt"
+                || node.details.get("individually_materialized").is_some()
+            {
+                return false;
+            }
+            let Some(blob_id) = node.blob.as_deref() else {
+                return false;
+            };
+            let Some(blob) = self.case.blob(blob_id) else {
+                return false;
+            };
+            let Some(next) = total_bytes.checked_add(blob.bytes.len()) else {
+                return false;
+            };
+            if next > max_input_bytes {
+                return false;
+            }
+            total_bytes = next;
+        }
+        true
+    }
+
+    fn prefetch_record_batch(
+        &mut self,
+        current_inputs: &[u64],
+        current_schema: &RecordSchema,
+        record_limits: RecordLimits,
+    ) -> Option<record_service::service::PreparedRecordService> {
+        let batch = self.peek_prefetch_batch(current_inputs, current_schema);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(batch.len());
+        if workers <= 1 || batch.len() < 2 {
+            return None;
+        }
+        let case: &Case = self.case;
+        let pack_receipt = !self.snapshot_candidates;
+        // Reuse worker ReceiptPackers across prefetch batches so flate2::Compress
+        // (256 KiB each) is never repeatedly allocated and madvise-freed
+        if self.receipt_packers.len() < workers {
+            self.receipt_packers
+                .resize_with(workers, ReceiptPacker::new);
+        }
+        let packers = self.receipt_packers.get_mut(..workers)?;
+        let next_slot = AtomicUsize::new(0);
+        let mut slots: Vec<Option<record_service::service::PreparedRecordService>> =
+            (0..batch.len()).map(|_| None).collect();
+        let completed_batches = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for packer in packers.iter_mut() {
+                let batch = &batch;
+                let next_slot = &next_slot;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+                        let Some((inputs, schema)) = batch.get(slot) else {
+                            break;
+                        };
+                        let prepared = record_service::service::prepare_recovery_prepacked(
+                            case,
+                            &record_service::service::RecordServiceInput {
+                                selected_node_ids: inputs,
+                                count_sources: None::<&[RecordCountSource]>,
+                                schema,
+                                limits: record_limits,
+                            },
+                            packer,
+                            pack_receipt,
+                        )
+                        .ok();
+                        local.push((slot, prepared));
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(workers);
+            for handle in handles {
+                if let Ok(local) = handle.join() {
+                    all.push(local);
+                }
+            }
+            all
+        });
+        for local in completed_batches {
+            for (slot, prepared) in local {
+                if let Some(dest) = slots.get_mut(slot) {
+                    *dest = prepared;
+                }
+            }
+        }
+        let mut items = batch.into_iter().zip(slots);
+        let first = items.next().and_then(|(_, prepared)| prepared);
+        for ((input_node_ids, schema), prepared) in items {
+            if let Some(prepared) = prepared {
+                self.prefetched_records.push_back(PrefetchedRecord {
+                    input_node_ids,
+                    schema,
+                    max_report_bytes: record_limits.max_report_bytes,
+                    prepared,
+                });
+            }
+        }
+        first
     }
 
     fn handle_record_prepare_error(
