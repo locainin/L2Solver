@@ -300,7 +300,8 @@ fn send_and_drain<'a, W: Write>(
     recycle_pool: &Mutex<Vec<Vec<u8>>>,
     writer: &mut W,
 ) -> io::Result<()> {
-    while *in_flight >= max_in_flight {
+    // Completed chunks still occupy the window until the ordered writer consumes them
+    while *in_flight + ready.len() >= max_in_flight {
         let (id, result) = res_rx
             .recv()
             .map_err(|_| io::Error::other("blob worker exited unexpectedly"))?;
@@ -580,3 +581,7 @@ fn write_usize(value: usize, out: &mut Vec<u8>) {
         out.extend_from_slice(digits);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/evidence/published/blob_stream.rs"]
+mod tests;
