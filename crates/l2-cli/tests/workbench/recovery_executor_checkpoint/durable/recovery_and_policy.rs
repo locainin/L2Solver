@@ -128,8 +128,18 @@ fn relational_recovery_preserves_the_admitted_prefix_on_retry() -> TestResult {
             assert!(observed.rejected > 0 && !summary.discovery.search_exhaustive_within_plan);
             assert_relational_denial(&summary, case, &retry)?;
         } else {
-            assert!(case.checkpoint_prefix()?.matches(&retry)?);
-            assert!(retry.checkpoint_prefix()?.matches(case)?);
+            // A larger budget can keep receipts plain. Compare the full published
+            // identity, independent of either checkpoint's physical encoding
+            let identity = |case: &Case| {
+                l2_workbench::evidence::write_published_case(
+                    case,
+                    &json!({"kind":"test"}),
+                    1,
+                    std::io::sink(),
+                    None,
+                )
+            };
+            assert_eq!(identity(case)?, identity(&retry)?);
             assert_eq!(summary.omissions(), control.omissions());
             assert_eq!(summary.task_dispositions, control.task_dispositions);
             assert_eq!(summary.resources, control.resources);
@@ -187,27 +197,32 @@ fn assert_relational_denial(
             return Ok(());
         }
     }
-    // An optional family search can be refused without halting other tasks.
-    // Check the first differing receipt and why it changed on retry
-    let (before, after) = case
-        .nodes()
-        .iter()
-        .zip(retry.nodes())
-        .find(|(left, right)| left != right)
-        .ok_or("unexplained admission rejection")?;
-    assert_eq!(before.kind, "recovery_record_discovery_report");
-    assert_eq!(before.kind, after.kind);
-    assert_eq!(before.id, after.id);
-    let blocked: serde_json::Value = case.read_export_receipt(before.id)?;
-    let retried: serde_json::Value = retry.read_export_receipt(after.id)?;
-    let reason = "/family_search/reason";
-    let memory_limit = json!("message_family_memory_limit");
-    assert_eq!(blocked.pointer(reason), Some(&memory_limit));
-    assert_ne!(
-        retried.pointer(reason).ok_or("missing retry search")?,
-        &memory_limit
-    );
-    Ok(())
+    // Physical blob IDs can differ before an optional family search is refused
+    // Only skip a changed reference after checking the node and decoded receipt
+    for (before, after) in case.nodes().iter().zip(retry.nodes()) {
+        if before == after {
+            continue;
+        }
+        assert_eq!(before.kind, after.kind);
+        assert_eq!(before.id, after.id);
+        assert_eq!(before.ranges, after.ranges);
+        let blocked: serde_json::Value = case.read_export_receipt(before.id)?;
+        let retried: serde_json::Value = retry.read_export_receipt(after.id)?;
+        if blocked == retried {
+            assert_eq!(before.details, after.details);
+            continue;
+        }
+        assert_eq!(before.kind, "recovery_record_discovery_report");
+        let reason = "/family_search/reason";
+        let limit = json!("message_family_memory_limit");
+        assert_eq!(blocked.pointer(reason), Some(&limit));
+        assert_ne!(
+            retried.pointer(reason).ok_or("missing retry search")?,
+            &limit
+        );
+        return Ok(());
+    }
+    Err("unexplained admission rejection".into())
 }
 
 #[test]

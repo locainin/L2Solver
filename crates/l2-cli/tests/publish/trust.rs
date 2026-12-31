@@ -123,9 +123,15 @@ fn shared_targets_are_rejected() -> TestResult {
 fn relative_output_through_search_only_ancestor() -> TestResult {
     const CHILD: &str = "L2_TEST_SEARCH_ONLY_ANCESTOR";
     if std::env::var_os(CHILD).is_some() {
-        return Ok(publish::create(Path::new("report"), |file| {
-            file.write_all(b"complete")
-        })?);
+        // Exercise relative collisions in a known private directory regardless of checkout permissions
+        let report = Path::new("report");
+        publish::create(report, |file| file.write_all(b"complete"))?;
+        let collision = publish::create(report, |file| file.write_all(b"replacement"));
+        assert_eq!(
+            collision.err().map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        return Ok(());
     }
     let root = tempfile::tempdir()?;
     let ancestor = root.path().join("search-only");

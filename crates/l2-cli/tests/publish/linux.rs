@@ -99,18 +99,6 @@ fn unicode_destination_accepts_dot_components() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-fn relative_destination_directory_without_replacement() -> Result<(), Box<dyn std::error::Error>> {
-    let destination = Path::new("Cargo.toml");
-    let error = require_failure(
-        publish::create(destination, |file| file.write_all(b"replacement")),
-        "relative destination collision must be rejected",
-    )?;
-
-    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-    Ok(())
-}
-
-#[test]
 fn refuses_existing_destination_without_replacement() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let destination = root.path().join("output.json");
