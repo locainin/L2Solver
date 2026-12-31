@@ -471,6 +471,12 @@ impl MemoryLease {
         self.bytes
     }
 
+    /// Return the aggregate byte limit of the underlying memory budget
+    #[must_use]
+    pub(crate) fn budget_limit_bytes(&self) -> u64 {
+        self.budget.shared.limit
+    }
+
     /// Resize the charge without waiting, retaining the previous charge on failure
     ///
     /// Reserve growth before allocating; release bytes only after the allocation is gone

@@ -3,12 +3,8 @@
 
 mod reader;
 
-use super::{
-    super::{Case, EvidenceError, GraphRead, Node},
-    blob_index::BlobIndex,
-    scratch::Scratch,
-    view::View,
-};
+use super::super::{Case, EvidenceError, GraphRead, Node};
+use super::{blob_index::BlobIndex, scratch::Scratch, view::View};
 use crate::evidence::case::payloads::{
     DESCRIPTOR, Descriptor, EXTERNAL, HEADER, MAGIC, MIN_SPILL, describe,
 };
@@ -20,13 +16,289 @@ use serde::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{self, Read};
+use std::{
+    fmt,
+    io::{self, Read},
+};
+
+/// Reusable off-Case compressor for pre-packing export receipts on worker threads
+#[derive(Debug)]
+pub struct ReceiptPacker {
+    scratch: CompressScratch,
+}
+
+impl Default for ReceiptPacker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReceiptPacker {
+    /// Create a reusable receipt compressor with no upfront heap allocation
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            scratch: CompressScratch::new(),
+        }
+    }
+
+    /// Compute only the content digest when the target Case keeps receipts uncompressed
+    #[must_use]
+    pub fn prehash_plain(bytes: &[u8]) -> PrepackedReceipt {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        PrepackedReceipt {
+            original_id: format!("sha256:{}", l2_core::hex::encode_hex(&digest)),
+            packed: None,
+            plain_only: true,
+        }
+    }
+
+    /// Hash and compress a receipt payload ahead of committing it to a `Case`
+    ///
+    /// # Errors
+    /// Returns an error if compression or scratch allocation fails
+    pub fn prepack(
+        &mut self,
+        kind: &str,
+        bytes: &[u8],
+    ) -> Result<Option<PrepackedReceipt>, EvidenceError> {
+        if !(MIN_BYTES..=receipt_limit(kind)).contains(&bytes.len()) {
+            return Ok(None);
+        }
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let original_id = format!("sha256:{}", l2_core::hex::encode_hex(&digest));
+        let packed = self.scratch.pack(bytes, &digest)?.map(|package| {
+            let package_digest: [u8; 32] = Sha256::digest(&package).into();
+            (package, package_digest)
+        });
+        Ok(Some(PrepackedReceipt {
+            original_id,
+            packed,
+            plain_only: false,
+        }))
+    }
+}
+
+/// Detached hash and optional compressed package ready for `Case::add_prepacked_export_receipt_node`
+#[derive(Debug)]
+pub struct PrepackedReceipt {
+    original_id: String,
+    packed: Option<(Vec<u8>, [u8; 32])>,
+    plain_only: bool,
+}
+
+/// Reusable deflate/inflate states and scratch buffer to avoid repeated large allocations
+pub(in crate::evidence) struct CompressScratch {
+    encoder: Option<Compress>,
+    decoder: Option<flate2::Decompress>,
+    buffer: Vec<u8>,
+}
+
+impl fmt::Debug for CompressScratch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CompressScratch")
+            .field("buffer_capacity", &self.buffer.capacity())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompressScratch {
+    const fn new() -> Self {
+        Self {
+            encoder: None,
+            decoder: None,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn decoder(&mut self) -> &mut flate2::Decompress {
+        self.decoder.get_or_insert_with(|| flate2::Decompress::new(true))
+    }
+
+    // Compress into the reusable buffer in bounded increments so highly compressible
+    // receipts never touch or zero-fill a multi-megabyte buffer
+    fn pack(&mut self, bytes: &[u8], digest: &[u8; 32]) -> Result<Option<Vec<u8>>, EvidenceError> {
+        let encoder = self
+            .encoder
+            .get_or_insert_with(|| Compress::new(Compression::fast(), true));
+        encoder.reset();
+        let initial = bytes.len().clamp(HEADER + 256, 32 * 1024);
+        if self.buffer.capacity() < initial {
+            self.buffer
+                .try_reserve(initial - self.buffer.len())
+                .map_err(|_| EvidenceError::AllocationFailed {
+                    field: "packed receipt",
+                })?;
+        }
+        self.buffer.clear();
+        self.buffer.extend_from_slice(MAGIC);
+        self.buffer.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .map_err(|_| EvidenceError::WriteFailed)?
+                .to_le_bytes(),
+        );
+        self.buffer.extend_from_slice(digest);
+        let max_out = bytes.len().saturating_sub(HEADER);
+        let mut in_pos = 0usize;
+        let mut out_pos = HEADER;
+        loop {
+            let target_len = (out_pos + 32 * 1024).min(bytes.len());
+            if target_len > self.buffer.len() {
+                self.buffer
+                    .try_reserve(target_len - self.buffer.len())
+                    .map_err(|_| EvidenceError::AllocationFailed {
+                        field: "packed receipt",
+                    })?;
+                self.buffer.resize(target_len, 0);
+            }
+            let before_in = encoder.total_in();
+            let before_out = encoder.total_out();
+            let input = bytes.get(in_pos..).ok_or(EvidenceError::WriteFailed)?;
+            let output = self
+                .buffer
+                .get_mut(out_pos..target_len)
+                .ok_or(EvidenceError::WriteFailed)?;
+            let status = encoder
+                .compress(input, output, FlushCompress::Finish)
+                .map_err(|_| EvidenceError::WriteFailed)?;
+            in_pos += usize::try_from(encoder.total_in() - before_in)
+                .map_err(|_| EvidenceError::WriteFailed)?;
+            out_pos += usize::try_from(encoder.total_out() - before_out)
+                .map_err(|_| EvidenceError::WriteFailed)?;
+            if status == Status::StreamEnd {
+                if encoder.total_out() >= max_out as u64 {
+                    return Ok(None);
+                }
+                if encoder.total_in() != bytes.len() as u64 {
+                    return Err(EvidenceError::WriteFailed);
+                }
+                let mut result = Vec::new();
+                result.try_reserve_exact(out_pos).map_err(|_| {
+                    EvidenceError::AllocationFailed {
+                        field: "packed receipt",
+                    }
+                })?;
+                result.extend_from_slice(
+                    self.buffer.get(..out_pos).ok_or(EvidenceError::WriteFailed)?,
+                );
+                return Ok(Some(result));
+            }
+            if out_pos >= bytes.len() {
+                // Incompressible receipt would not save space over the plain payload
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Reusable inflate state and decoded output buffer for publication passes
+pub(super) struct DecodeScratch {
+    zlib: flate2::Decompress,
+    buffer: Vec<u8>,
+}
+
+impl DecodeScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            zlib: flate2::Decompress::new(true),
+            buffer: Vec::new(),
+        }
+    }
+
+    pub(super) fn decode_into(
+        &mut self,
+        receipt: &Receipt,
+        stored: &[u8],
+        verify_sha: bool,
+        validate_json: bool,
+    ) -> io::Result<&[u8]> {
+        let compressed = stored.get(HEADER..).ok_or_else(invalid)?;
+        self.zlib.reset(true);
+        // Only grow the reusable decode buffer; avoid zero-filling already-initialized bytes
+        if self.buffer.len() < receipt.length {
+            self.buffer
+                .try_reserve(receipt.length - self.buffer.len())
+                .map_err(io::Error::other)?;
+            self.buffer.resize(receipt.length, 0);
+        }
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            let before_in = self.zlib.total_in();
+            let before_out = self.zlib.total_out();
+            let input = compressed.get(in_pos..).ok_or_else(invalid)?;
+            let output = self
+                .buffer
+                .get_mut(out_pos..receipt.length)
+                .ok_or_else(invalid)?;
+            let status = self
+                .zlib
+                .decompress(input, output, flate2::FlushDecompress::None)
+                .map_err(|_| invalid())?;
+            let consumed =
+                usize::try_from(self.zlib.total_in() - before_in).map_err(io::Error::other)?;
+            let produced =
+                usize::try_from(self.zlib.total_out() - before_out).map_err(io::Error::other)?;
+            in_pos += consumed;
+            out_pos += produced;
+            if status == Status::StreamEnd {
+                if in_pos != compressed.len() || out_pos != receipt.length {
+                    return Err(invalid());
+                }
+                break;
+            }
+            if out_pos == receipt.length {
+                // Trailer may still follow an exactly full output buffer
+                let mut extra = [0u8; 1];
+                let before_trailer_in = self.zlib.total_in();
+                let before_trailer_out = self.zlib.total_out();
+                let input = compressed.get(in_pos..).ok_or_else(invalid)?;
+                let trailer_status = self
+                    .zlib
+                    .decompress(input, &mut extra, flate2::FlushDecompress::None)
+                    .map_err(|_| invalid())?;
+                in_pos += usize::try_from(self.zlib.total_in() - before_trailer_in)
+                    .map_err(io::Error::other)?;
+                let extra_out = self.zlib.total_out() - before_trailer_out;
+                if trailer_status != Status::StreamEnd
+                    || extra_out != 0
+                    || in_pos != compressed.len()
+                {
+                    return Err(invalid());
+                }
+                break;
+            }
+            if consumed == 0 && produced == 0 {
+                return Err(invalid());
+            }
+        }
+        let decoded = self.buffer.get(..receipt.length).ok_or_else(invalid)?;
+        if verify_sha {
+            let digest = Sha256::digest(decoded);
+            if receipt.id.strip_prefix("sha256:")
+                != Some(l2_core::hex::encode_hex(&digest).as_str())
+            {
+                return Err(invalid());
+            }
+        }
+        if validate_json {
+            super::arena_json::validate_json(decoded)?;
+        }
+        Ok(decoded)
+    }
+}
 
 // JSON cannot begin with NUL. Only the report kinds below opt into this
 // encoding, so a captured file can contain these exact bytes without changing it
 const MIN_BYTES: usize = 4096;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const CODEC_BYTES: u64 = 512 * 1024;
+// Keep automatic receipts uncompressed in memory (avoiding deflate + double-inflate
+// + triple-SHA-256) when a generous live-memory budget (>= 512 MiB) is active,
+// capped at min(budget / 32, 128 MiB) per Case so memory stays strictly bounded
+const PLAIN_RECEIPT_MIN_BUDGET: u64 = 512 << 20;
+const MAX_PLAIN_RECEIPT_BYTES: usize = 128 << 20;
 
 fn receipt_limit(kind: &str) -> usize {
     match kind {
@@ -40,11 +312,31 @@ fn receipt_limit(kind: &str) -> usize {
     }
 }
 
-fn eligible(kind: &str) -> bool {
+pub(super) fn eligible(kind: &str) -> bool {
     receipt_limit(kind) != 0
 }
 
 impl Case {
+    /// Whether this Case currently stores automatic receipts uncompressed in memory
+    #[must_use]
+    pub fn prefers_plain_receipt(&self, bytes_len: usize) -> bool {
+        if self.packed_any_receipt || self.blob_byte_limit().is_some() {
+            return false;
+        }
+        let Some(limit) = self.memory_limit_bytes() else {
+            return false;
+        };
+        if limit < PLAIN_RECEIPT_MIN_BUDGET {
+            return false;
+        }
+        let cap = usize::try_from(limit / 32)
+            .unwrap_or(MAX_PLAIN_RECEIPT_BYTES)
+            .min(MAX_PLAIN_RECEIPT_BYTES);
+        self.blob_bytes
+            .checked_add(bytes_len)
+            .is_some_and(|total| total <= cap)
+    }
+
     /// Retain a generated export report whose original JSON is restored at publication
     ///
     /// Intermediate Case blobs can contain a compressed package or a content-addressed
@@ -67,11 +359,12 @@ impl Case {
         }
         // Reuse existing plain bytes even when another node owns the original
         // JSON. A second physical blob would alias it in the published index
-        let digest = Sha256::digest(bytes);
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
         let original = format!("sha256:{}", l2_core::hex::encode_hex(&digest));
-        if self.blob(&original).is_some() {
-            return self.add_bytes_node(kind, bytes, Vec::new(), details);
+        if self.blob(&original).is_some() || self.prefers_plain_receipt(bytes.len()) {
+            return self.add_bytes_node_with_digest(kind, bytes, original, Vec::new(), details);
         }
+        self.packed_any_receipt = true;
         let _charge = self
             .memory_budget()
             .map(|budget| {
@@ -79,98 +372,152 @@ impl Case {
             })
             .transpose()
             .map_err(EvidenceError::Memory)?;
-        let mut stored = Vec::new();
-        stored
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| EvidenceError::AllocationFailed {
-                field: "packed receipt",
-            })?;
-        stored.extend_from_slice(MAGIC);
-        stored.extend_from_slice(
-            &u32::try_from(bytes.len())
-                .map_err(|_| EvidenceError::WriteFailed)?
-                .to_le_bytes(),
-        );
-        stored.extend_from_slice(&digest);
-        stored.resize(bytes.len(), 0);
-        let mut encoder = Compress::new(Compression::fast(), true);
-        let status = encoder
-            .compress(
-                bytes,
-                stored.get_mut(HEADER..).ok_or(EvidenceError::WriteFailed)?,
-                FlushCompress::Finish,
-            )
-            .map_err(|_| EvidenceError::WriteFailed)?;
-        // An incompressible receipt simply keeps its ordinary representation
-        if status != Status::StreamEnd || encoder.total_out() + HEADER as u64 >= bytes.len() as u64
+        let packed = {
+            let slot = self
+                .receipt_scratch
+                .get_mut()
+                .map_err(|_| EvidenceError::WriteFailed)?;
+            let scratch = slot.get_or_insert_with(|| Box::new(CompressScratch::new()));
+            scratch.pack(bytes, &digest)?
+        };
+        let Some(stored) = packed else {
+            return self.add_bytes_node_with_digest(kind, bytes, original, Vec::new(), details);
+        };
+        let package_digest: [u8; 32] = Sha256::digest(&stored).into();
+        self.retain_package(kind, bytes, original, &stored, package_digest, details)
+    }
+
+    /// Retain a receipt whose digest and compressed package were precomputed off-thread
+    ///
+    /// Performs the exact same blob-limit, deduplication, and memory-admission checks as
+    /// [`Self::add_export_receipt_node`]
+    ///
+    /// # Errors
+    /// Returns an error if admission or the evidence write fails
+    pub fn add_prepacked_export_receipt_node(
+        &mut self,
+        kind: &str,
+        bytes: &[u8],
+        prepacked: Option<PrepackedReceipt>,
+        details: Value,
+    ) -> Result<u64, EvidenceError> {
+        let Some(prepacked) = prepacked else {
+            return self.add_export_receipt_node(kind, bytes, details);
+        };
+        if self.blob_byte_limit().is_some()
+            || !(MIN_BYTES..=receipt_limit(kind)).contains(&bytes.len())
         {
             return self.add_bytes_node(kind, bytes, Vec::new(), details);
         }
-        if encoder.total_in() != bytes.len() as u64 {
-            return Err(EvidenceError::WriteFailed);
+        if self.blob(&prepacked.original_id).is_some() || self.prefers_plain_receipt(bytes.len()) {
+            return self.add_bytes_node_with_digest(
+                kind,
+                bytes,
+                prepacked.original_id,
+                Vec::new(),
+                details,
+            );
         }
-        stored.truncate(
-            HEADER
-                + usize::try_from(encoder.total_out()).map_err(|_| EvidenceError::WriteFailed)?,
-        );
-        self.retain_package(kind, bytes, &stored, details)
+        if prepacked.plain_only {
+            return self.add_export_receipt_node(kind, bytes, details);
+        }
+        self.packed_any_receipt = true;
+        let _charge = self
+            .memory_budget()
+            .map(|budget| {
+                budget.try_reserve(MemoryClass::Executor, CODEC_BYTES + bytes.len() as u64)
+            })
+            .transpose()
+            .map_err(EvidenceError::Memory)?;
+        let Some((package, package_digest)) = prepacked.packed else {
+            return self.add_bytes_node_with_digest(
+                kind,
+                bytes,
+                prepacked.original_id,
+                Vec::new(),
+                details,
+            );
+        };
+        self.retain_package(
+            kind,
+            bytes,
+            prepacked.original_id,
+            &package,
+            package_digest,
+            details,
+        )
     }
 
     fn retain_package(
         &mut self,
         kind: &str,
         bytes: &[u8],
+        original_id: String,
         package: &[u8],
+        digest: [u8; 32],
         details: Value,
     ) -> Result<u64, EvidenceError> {
-        let digest: [u8; 32] = Sha256::digest(package).into();
         let descriptor = (self.is_paged() && package.len() >= MIN_SPILL)
             .then(|| describe(package, &digest))
             .transpose()?;
-        if let Some(stored) = descriptor.as_deref() {
-            let id = format!("sha256:{}", crate::sha256(stored));
-            if let Some(index) = self.blob_position(&id) {
-                // Captured files can contain a literal descriptor. Only reuse
-                // packages that were actually staged as typed reports
-                if !self.payloads.contains(index) {
-                    return self.add_bytes_node(kind, bytes, Vec::new(), details);
-                }
-                let mut remaining = package;
-                self.stream_package(index, |chunk| {
-                    remaining = remaining
-                        .strip_prefix(chunk)
-                        .ok_or(EvidenceError::HashCollision)?;
-                    Ok(())
-                })?;
-                if !remaining.is_empty() {
-                    return Err(EvidenceError::HashCollision);
-                }
-                return self.add_bytes_node(kind, stored, Vec::new(), details);
+        let descriptor_id = descriptor
+            .as_deref()
+            .map(|stored| format!("sha256:{}", crate::sha256(stored)));
+        if let (Some(stored), Some(id)) = (descriptor.as_deref(), descriptor_id.as_ref())
+            && let Some(index) = self.blob_position(id)
+        {
+            // Captured files can contain a literal descriptor. Only reuse
+            // packages that were actually staged as typed reports
+            if !self.payloads.contains(index) {
+                return self.add_bytes_node_with_digest(
+                    kind,
+                    bytes,
+                    original_id,
+                    Vec::new(),
+                    details,
+                );
             }
-        }
-        // A pre-existing Case can enable paging after a resident report has
-        // already committed. Keep a single entry in the logical blob index
-        let id = format!("sha256:{}", l2_core::hex::encode_hex(&digest));
-        if self.blob(&id).is_some() {
-            let resident = self
-                .nodes()
-                .iter()
-                .rev()
-                .any(|node| eligible(&node.kind) && node.blob.as_deref() == Some(id.as_str()));
-            return self.add_bytes_node(
+            let mut remaining = package;
+            self.stream_package(index, |chunk| {
+                remaining = remaining
+                    .strip_prefix(chunk)
+                    .ok_or(EvidenceError::HashCollision)?;
+                Ok(())
+            })?;
+            if !remaining.is_empty() {
+                return Err(EvidenceError::HashCollision);
+            }
+            return self.add_bytes_node_with_digest(
                 kind,
-                if resident { package } else { bytes },
+                stored,
+                id.clone(),
                 Vec::new(),
                 details,
             );
+        }
+        // A pre-existing Case can enable paging after a resident report has
+        // already committed. Keep a single entry in the logical blob index
+        let package_id = format!("sha256:{}", l2_core::hex::encode_hex(&digest));
+        if self.blob(&package_id).is_some() {
+            let resident = self.nodes().iter().rev().any(|node| {
+                eligible(&node.kind) && node.blob.as_deref() == Some(package_id.as_str())
+            });
+            return if resident {
+                self.add_bytes_node_with_digest(kind, package, package_id, Vec::new(), details)
+            } else {
+                self.add_bytes_node_with_digest(kind, bytes, original_id, Vec::new(), details)
+            };
         }
         let index = self.blobs().len();
         let staged = descriptor
             .as_ref()
             .map(|_| self.stage_package(package))
             .transpose()?;
-        let stored = descriptor.as_deref().unwrap_or(package);
-        let node = self.add_bytes_node(kind, stored, Vec::new(), details)?;
+        let (stored, stored_id) = match (descriptor.as_deref(), descriptor_id) {
+            (Some(desc), Some(id)) => (desc, id),
+            _ => (package, package_id),
+        };
+        let node = self.add_bytes_node_with_digest(kind, stored, stored_id, Vec::new(), details)?;
         if let Some(end) = staged {
             self.commit_package(index, end);
         }
@@ -258,7 +605,19 @@ impl Case {
                 .read_exact(&mut header)
                 .map_err(|_| EvidenceError::ReceiptStorage)?;
             descriptor.check_header(&header)?;
+            if let Ok(mut guard) = self.receipt_scratch.try_lock() {
+                let scratch = guard.get_or_insert_with(|| Box::new(CompressScratch::new()));
+                return parse_stream(receipt.stream_with(stored, scratch.decoder()));
+            }
             return parse_stream(receipt.stream(stored));
+        }
+        if let Ok(mut guard) = self.receipt_scratch.try_lock() {
+            let scratch = guard.get_or_insert_with(|| Box::new(CompressScratch::new()));
+            return parse_stream(
+                receipt
+                    .reader_with(bytes, scratch.decoder())
+                    .map_err(|_| EvidenceError::InvalidJson)?,
+            );
         }
         parse_stream(
             receipt
@@ -328,6 +687,9 @@ impl Case {
             return Err(EvidenceError::ReceiptStorage);
         }
         self.receipt_savings = savings;
+        if savings > 0 {
+            self.packed_any_receipt = true;
+        }
         drop(charge);
         Ok(())
     }
@@ -339,7 +701,7 @@ fn parse_stream<T: serde::de::DeserializeOwned>(reader: impl Read) -> Result<T, 
         .map_err(|_| EvidenceError::InvalidJson)
 }
 
-fn invalid() -> io::Error {
+pub(super) fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "invalid packed recovery receipt",

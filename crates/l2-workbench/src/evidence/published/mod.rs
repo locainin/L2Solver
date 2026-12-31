@@ -8,7 +8,7 @@ mod canonical_json;
 mod details_budget;
 mod format;
 mod reader;
-mod receipts;
+pub(in crate::evidence) mod receipts;
 mod runs;
 mod schema;
 mod scratch;
@@ -21,4 +21,5 @@ pub use api::{
 };
 pub use arena_json::canonicalize_json;
 pub use reader::{decode_published_evidence, visit_published_evidence};
+pub use receipts::{PrepackedReceipt, ReceiptPacker};
 pub use writer::write_published_case;

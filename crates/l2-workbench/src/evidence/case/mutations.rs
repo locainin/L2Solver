@@ -39,6 +39,14 @@ impl Case {
 
     fn preflight_blob(&self, bytes: &[u8]) -> Result<(String, bool, usize), EvidenceError> {
         let id = format!("sha256:{}", sha256(bytes));
+        self.preflight_blob_with_id(bytes, id)
+    }
+
+    fn preflight_blob_with_id(
+        &self,
+        bytes: &[u8],
+        id: String,
+    ) -> Result<(String, bool, usize), EvidenceError> {
         if let Some(existing) = self.blob(&id) {
             if existing.bytes != bytes {
                 return Err(EvidenceError::HashCollision);
@@ -399,7 +407,19 @@ impl Case {
         ranges: Vec<SourceRange>,
         details: Value,
     ) -> Result<u64, EvidenceError> {
-        let (blob_id, should_add, next_blob_bytes) = self.preflight_blob(bytes)?;
+        let id = format!("sha256:{}", sha256(bytes));
+        self.add_bytes_node_with_digest(kind, bytes, id, ranges, details)
+    }
+
+    pub(in crate::evidence) fn add_bytes_node_with_digest(
+        &mut self,
+        kind: &str,
+        bytes: &[u8],
+        id: String,
+        ranges: Vec<SourceRange>,
+        details: Value,
+    ) -> Result<u64, EvidenceError> {
+        let (blob_id, should_add, next_blob_bytes) = self.preflight_blob_with_id(bytes, id)?;
         let plan = self.plan_node(kind, Some(&blob_id), Some(&blob_id), &ranges, &details)?;
         let ranges = self.retained_ranges(ranges);
         if should_add {

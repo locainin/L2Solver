@@ -72,6 +72,10 @@ impl CaseMemory {
         self.graph.bytes()
     }
 
+    pub(super) fn budget_limit_bytes(&self) -> u64 {
+        self.graph.budget_limit_bytes()
+    }
+
     pub(super) fn reserve_graph(&mut self, bytes: usize) -> Result<(), EvidenceError> {
         self.graph
             .reserve_usize(bytes)

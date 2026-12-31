@@ -7,7 +7,7 @@ use crate::job::MemoryBudget;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, hash_map::RandomState},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 /// Current serialized evidence schema version
@@ -107,6 +107,11 @@ pub struct Case {
     pub(super) identity: Arc<()>,
     pub(super) transaction_checkpoints: Vec<transaction::CaseCheckpoint>,
     pub(super) memory: Option<memory::CaseMemory>,
+    // Lazily allocated deflate encoder + scratch buffer reused across receipt writes on this Case
+    pub(in crate::evidence) receipt_scratch:
+        Mutex<Option<Box<crate::evidence::published::receipts::CompressScratch>>>,
+    // Once any receipt in this Case is packed, keep packing all subsequent receipts
+    pub(in crate::evidence) packed_any_receipt: bool,
 }
 
 impl PartialEq for Case {
@@ -244,6 +249,8 @@ impl Case {
             identity: Arc::new(()),
             transaction_checkpoints: Vec::new(),
             memory: None,
+            receipt_scratch: Mutex::new(None),
+            packed_any_receipt: false,
         }
     }
 
@@ -320,6 +327,8 @@ impl Case {
             identity: Arc::new(()),
             transaction_checkpoints: Vec::new(),
             memory,
+            receipt_scratch: Mutex::new(None),
+            packed_any_receipt: self.packed_any_receipt,
         };
         let graph_bytes = copy
             .memory
@@ -347,6 +356,12 @@ impl Case {
             }
         }
         Ok(copy)
+    }
+
+    pub(in crate::evidence) fn memory_limit_bytes(&self) -> Option<u64> {
+        self.memory
+            .as_ref()
+            .map(memory::CaseMemory::budget_limit_bytes)
     }
 
     /// Return the optional caller-selected aggregate blob-retention budget

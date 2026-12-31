@@ -30,9 +30,9 @@ pub use error::EvidenceError;
 pub use graph::{DiskGraph, EdgeFilter, EdgePages, GraphBatch, GraphMetadata, GraphRead};
 pub use model::{Blob, ByteMapping, Edge, EvidenceStatus, Node, Source, SourceRange};
 pub use published::{
-    PUBLISHED_EVIDENCE_ENCODING_VERSION, PublishedCaseUsage, PublishedEvent,
-    PublishedEvidenceLimits, canonicalize_json, decode_published_evidence, visit_published_evidence,
-    write_published_case,
+    PUBLISHED_EVIDENCE_ENCODING_VERSION, PrepackedReceipt, PublishedCaseUsage, PublishedEvent,
+    PublishedEvidenceLimits, ReceiptPacker, canonicalize_json, decode_published_evidence,
+    visit_published_evidence, write_published_case,
 };
 pub use receipt_verification::{
     IndexFlowSelectionVerification, ReceiptVerificationError, ReceiptVerificationLimits,
