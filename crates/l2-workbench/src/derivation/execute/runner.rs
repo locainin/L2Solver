@@ -58,45 +58,21 @@ pub fn preview_with_limits(
 
     for (step_index, operation) in recipe.steps.iter().enumerate() {
         let current_slice: &[u8] = owned.as_deref().unwrap_or(input);
-        let input_length = current_slice.len();
-        let remaining_intermediate = limits.max_intermediate_bytes - intermediate_bytes;
-        let remaining_work = limits.max_work_bytes - work_bytes;
-        let reserved_work = match reserve_operation_work(input_length, operation, remaining_work) {
-            Ok(reserved_work) => reserved_work,
-            Err(charged_work) => {
-                work_bytes += charged_work;
-                failed_step = Some(step_index);
-                resource_limited = true;
-                break;
-            }
-        };
-        let work_output_limit = remaining_work - reserved_work;
-        let ordinary_output_limit = limits.max_output_bytes.min(remaining_intermediate);
-        let work_limited_output = work_output_limit < ordinary_output_limit;
-        let output_limit = ordinary_output_limit.min(work_output_limit);
-        let budget = transform::OutputBudget {
-            remaining_intermediate,
-            max_output: output_limit,
-            max_intermediate: limits.max_intermediate_bytes,
-            max_key_bytes: limits.max_input_bytes,
-        };
-        match transform::apply(current_slice, operation, budget, &Unrestricted) {
-            Ok(output) => {
-                let output_length = output.bytes.len();
-                intermediate_bytes += output_length;
-                work_bytes += reserved_work + output_length;
+        match apply_step(
+            current_slice,
+            operation,
+            limits,
+            intermediate_bytes,
+            work_bytes,
+            &Unrestricted,
+        ) {
+            Ok((output, charged)) => {
+                intermediate_bytes += output.bytes.len();
+                work_bytes += charged;
                 owned = Some(output.into_parts().0);
             }
-            Err(TransformError::Step(StepFailure::OutputLimitExceeded { .. }, discarded))
-                if work_limited_output =>
-            {
-                work_bytes += input_length + discarded;
-                failed_step = Some(step_index);
-                resource_limited = true;
-                break;
-            }
-            Err(TransformError::Step(error, discarded)) => {
-                work_bytes += reserved_work + discarded;
+            Err(TransformError::Step(error, charged)) => {
+                work_bytes += charged;
                 failed_step = Some(step_index);
                 resource_limited = matches!(
                     error,
@@ -353,13 +329,6 @@ struct StepExecution<A: Admission> {
     failed: bool,
 }
 
-#[derive(Clone, Copy)]
-struct StepBudget {
-    remaining_intermediate: usize,
-    remaining_work: usize,
-    reserved_work: usize,
-}
-
 fn execute_steps<A: Admission>(
     mut current: Buffer<A>,
     recipe: &Recipe,
@@ -422,34 +391,42 @@ fn execute_step<A: Admission>(
     admission: &A,
 ) -> Result<StepExecution<A>, EngineError<A::Error>> {
     let input_length = input.len();
-    let remaining_intermediate = limits.max_intermediate_bytes - intermediate_bytes;
-    let remaining_work = limits.max_work_bytes - work_bytes;
-    let reserved_work = match reserve_operation_work(input_length, operation, remaining_work) {
-        Ok(reserved_work) => reserved_work,
-        Err(charged_work) => {
-            return Ok(failed_step_execution(
-                operation,
-                input_length,
-                input_sha256,
-                StepFailure::WorkBudgetExceeded {
-                    limit: limits.max_work_bytes,
-                },
-                charged_work,
-            ));
-        }
-    };
-    execute_reserved_step(
+    match apply_step(
         input,
-        input_sha256,
         operation,
         limits,
-        StepBudget {
-            remaining_intermediate,
-            remaining_work,
-            reserved_work,
-        },
+        intermediate_bytes,
+        work_bytes,
         admission,
-    )
+    ) {
+        Ok((output, charged)) => {
+            let output_length = output.bytes.len();
+            let output_sha256 = crate::sha256(&output.bytes);
+            Ok(StepExecution {
+                report: StepReport {
+                    operation: operation.clone(),
+                    operand_provenance: Vec::new(),
+                    input_length: Some(input_length),
+                    input_sha256: Some(input_sha256.to_owned()),
+                    output_length: Some(output_length),
+                    output_sha256: Some(output_sha256.clone()),
+                    status: StepStatus::Applied,
+                },
+                output: Some((output, output_sha256)),
+                intermediate_bytes: output_length,
+                work_bytes: charged,
+                failed: false,
+            })
+        }
+        Err(TransformError::Step(error, charged)) => Ok(failed_step_execution(
+            operation,
+            input_length,
+            input_sha256,
+            error,
+            charged,
+        )),
+        Err(TransformError::Admission(error)) => Err(EngineError::Admission(error)),
+    }
 }
 
 fn reserve_operation_work(
@@ -472,71 +449,55 @@ fn reserve_operation_work(
     Ok(reserved_work)
 }
 
-fn execute_reserved_step<A: Admission>(
+// Both preview and reporting use the same output ceiling and work accounting.
+// At this boundary a step error carries all charged work, including discarded output
+fn apply_step<A: Admission>(
     input: &[u8],
-    input_sha256: &str,
     operation: &Operation,
     limits: DerivationLimits,
-    step_budget: StepBudget,
+    intermediate_bytes: usize,
+    work_bytes: usize,
     admission: &A,
-) -> Result<StepExecution<A>, EngineError<A::Error>> {
+) -> Result<(Buffer<A>, usize), TransformError<A::Error>> {
     let input_length = input.len();
-    let work_output_limit = step_budget.remaining_work - step_budget.reserved_work;
-    let ordinary_output_limit = limits
-        .max_output_bytes
-        .min(step_budget.remaining_intermediate);
+    let remaining_intermediate = limits.max_intermediate_bytes - intermediate_bytes;
+    let remaining_work = limits.max_work_bytes - work_bytes;
+    let work_failure = |charged| {
+        TransformError::Step(
+            StepFailure::WorkBudgetExceeded {
+                limit: limits.max_work_bytes,
+            },
+            charged,
+        )
+    };
+    let reserved_work =
+        reserve_operation_work(input_length, operation, remaining_work).map_err(work_failure)?;
+    let work_output_limit = remaining_work - reserved_work;
+    let ordinary_output_limit = limits.max_output_bytes.min(remaining_intermediate);
     let work_limited_output = work_output_limit < ordinary_output_limit;
     let output_limit = ordinary_output_limit.min(work_output_limit);
     // Reserve input scanning before applying a decoder, then cap output by remaining work
     let budget = transform::OutputBudget {
-        remaining_intermediate: step_budget.remaining_intermediate,
+        remaining_intermediate,
         max_output: output_limit,
         max_intermediate: limits.max_intermediate_bytes,
         max_key_bytes: limits.max_input_bytes,
     };
     match transform::apply(input, operation, budget, admission) {
         Ok(output) => {
-            let output_length = output.bytes.len();
-            let output_sha256 = crate::sha256(&output.bytes);
-            Ok(StepExecution {
-                report: StepReport {
-                    operation: operation.clone(),
-                    operand_provenance: Vec::new(),
-                    input_length: Some(input_length),
-                    input_sha256: Some(input_sha256.to_owned()),
-                    output_length: Some(output_length),
-                    output_sha256: Some(output_sha256.clone()),
-                    status: StepStatus::Applied,
-                },
-                output: Some((output, output_sha256)),
-                intermediate_bytes: output_length,
-                work_bytes: step_budget.reserved_work + output_length,
-                failed: false,
-            })
+            let charged = reserved_work + output.bytes.len();
+            Ok((output, charged))
         }
         Err(TransformError::Step(StepFailure::OutputLimitExceeded { .. }, discarded))
             if work_limited_output =>
         {
-            Ok(failed_step_execution(
-                operation,
-                input_length,
-                input_sha256,
-                StepFailure::WorkBudgetExceeded {
-                    limit: limits.max_work_bytes,
-                },
-                input_length + discarded,
-            ))
+            Err(work_failure(input_length + discarded))
         }
-        // A trailer can fail after decoding the whole body. Charge those bytes
-        // under the same work ceiling even when the output must be discarded
-        Err(TransformError::Step(error, discarded)) => Ok(failed_step_execution(
-            operation,
-            input_length,
-            input_sha256,
-            error,
-            step_budget.reserved_work + discarded,
-        )),
-        Err(TransformError::Admission(error)) => Err(EngineError::Admission(error)),
+        // A trailer can fail after decoding the entire body
+        Err(TransformError::Step(error, discarded)) => {
+            Err(TransformError::Step(error, reserved_work + discarded))
+        }
+        Err(TransformError::Admission(error)) => Err(TransformError::Admission(error)),
     }
 }
 

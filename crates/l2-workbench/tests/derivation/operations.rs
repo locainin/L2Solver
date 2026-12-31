@@ -450,3 +450,36 @@ fn crypto_operations_intermediate_work_budgets() -> TestResult {
     assert_eq!(exact.status, DerivationStatus::Completed);
     Ok(())
 }
+
+#[test]
+fn preview_matches_full_step_budgets() -> TestResult {
+    let rec = recipe(vec![Operation::Reverse {}, Operation::Reverse {}]);
+    for max_work_bytes in [3, 7, 8, 15, 16] {
+        let limits = DerivationLimits {
+            max_work_bytes,
+            ..DerivationLimits::default()
+        };
+        let report = run_with_limits(b"abcd", &rec, limits)?;
+        let preview = l2_workbench::derivation::preview_with_limits(b"abcd", &rec, limits)?;
+        assert_eq!(preview.status, report.status);
+        assert_eq!(preview.work_bytes, report.work_bytes);
+        assert_eq!(preview.resource_limited, max_work_bytes < 16);
+        if !preview.resource_limited {
+            assert_eq!(preview.output, report.output);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_preview_input_is_not_a_resource_limit() -> TestResult {
+    let rec = recipe(vec![Operation::HexDecode {}]);
+    let limits = DerivationLimits::default();
+    let report = run_with_limits(b"zz", &rec, limits)?;
+    let preview = l2_workbench::derivation::preview_with_limits(b"zz", &rec, limits)?;
+    assert_eq!(preview.status, report.status);
+    assert_eq!(preview.work_bytes, report.work_bytes);
+    assert!(!preview.resource_limited);
+    assert!(preview.output.is_empty());
+    Ok(())
+}
