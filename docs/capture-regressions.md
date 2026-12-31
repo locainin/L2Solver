@@ -121,7 +121,7 @@ Cleanup locks the collection or investigation job and checks ownership before de
 
 ## Compatibility
 
-CLI 0.3.2 uses recovery stage 52, checkpoint version 15, collection job v5, investigation job v1 and search catalog v1. Record the executable digest with each case. Keep the producing executable for older workspaces and replay. Start a fresh job when changing incompatible versions. Rebuild derived search catalogs from the published evidence.
+CLI 0.3.2 uses recovery stage 53, checkpoint version 15, collection job v5, investigation job v1 and search catalog v1. Record the executable digest with each case. Keep the producing executable for older workspaces and replay. Start a fresh job when changing incompatible versions. Rebuild derived search catalogs from the published evidence.
 
 ## Synthetic qualification
 

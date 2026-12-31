@@ -8,7 +8,7 @@ use crate::{
         BudgetOmission, ByteRange, ParseContext, ParseReport, ParseStatus, ParserBudget,
         dns_tcp::decode_dns_tcp,
         ftp::{FtpItem, decode_ftp},
-        http::{HttpBody, HttpMessage, HttpRequestMethod, decode_http_with_methods},
+        http::{HttpBody, HttpFraming, HttpMessage, HttpRequestMethod, decode_http_with_methods},
         smtp,
     },
     evidence::{
@@ -34,9 +34,6 @@ pub(super) fn add(
     let ftp = decode_ftp(bytes, parse_context);
     note_limits(context, "DNS over TCP", &dns.budget_omissions)?;
     note_limits(context, "HTTP", &http.budget_omissions)?;
-    // FTP also accepts arbitrary printable lines. Its entry cap can fall
-    // inside a different, fully delimited exchange on the same bytes
-    let smtp_data = smtp::alternative(bytes, parse_context, &ftp.budget_omissions);
     let mut checks = json!({
         "dns_tcp": {"status": dns.status, "structural_messages": dns.findings.iter().filter(|item| item.message.is_some()).count(),
             "unparsed": &dns.unparsed, "budget_omissions": &dns.budget_omissions},
@@ -50,11 +47,13 @@ pub(super) fn add(
     // Preserve canonical receipts for unaffected candidates and attach the
     // distinction only when there is an actual FTP omission to explain
     if !ftp.budget_omissions.is_empty() {
-        let impact = if let Some(range) = smtp_data {
+        let impact = if let Some((field, range)) =
+            alternative_body(bytes, parse_context, &ftp.budget_omissions, &http)
+        {
             checks
                 .as_object_mut()
                 .ok_or("invalid application receipt")?
-                .insert("smtp_data_candidate".into(), json!(range));
+                .insert(field.into(), json!(range));
             "alternative_candidate"
         } else {
             note_limits(context, "FTP", &ftp.budget_omissions)?;
@@ -92,6 +91,36 @@ pub(super) fn add(
     }
     http_candidates(context, input_node, bytes, mappings, &http)?;
     Ok(ftp)
+}
+
+// FTP accepts arbitrary printable lines. Its entry cap can fall inside the
+// body of another exchange, but only a fully framed stream explains the tail
+fn alternative_body(
+    bytes: &[u8],
+    context: ParseContext,
+    omissions: &[BudgetOmission],
+    http: &ParseReport<HttpMessage>,
+) -> Option<(&'static str, ByteRange)> {
+    let [omission] = omissions else {
+        return None;
+    };
+    if omission.budget != ParserBudget::Entries || !context.start_known || !context.end_observed {
+        return None;
+    }
+    let (field, body) = if let [message] = http.findings.as_slice()
+        && http.status == ParseStatus::Complete
+        && message.range == ByteRange::new(0, bytes.len())
+        && matches!(message.framing, HttpFraming::ContentLength { .. })
+        && let HttpBody::Contiguous {
+            range,
+            complete: true,
+        } = message.body
+    {
+        ("http_body_candidate", range)
+    } else {
+        ("smtp_data_candidate", smtp::single_data(bytes)?)
+    };
+    (omission.range.offset >= body.offset).then_some((field, body))
 }
 
 // Keep one stable reason per parser and limit across runs. The evidence node

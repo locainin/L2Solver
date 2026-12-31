@@ -75,7 +75,7 @@ fn native_key(
 
 fn current_native_key(receipt: &IngestReceipt, flow_id: i64) -> Result<StageKey, Box<dyn Error>> {
     // Pin the standalone key independently of the paged extraction key
-    native_key(receipt, flow_id, 10, "l2-native-case-v10")
+    native_key(receipt, flow_id, 12, "l2-native-case-v12")
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -104,13 +104,7 @@ fn paged_native_cache_is_distinct_and_keeps_small_cases_compact() -> TestResult 
     let counters = job.snapshot()?.counters;
     assert_eq!(counters.get(&Counter::CacheMisses), Some(&1));
     assert_eq!(counters.get(&Counter::CacheHits), Some(&1));
-    let version = crate::workbench::full_source::NATIVE_CASE_VERSION;
-    let key = native_key(
-        &indexed.receipt,
-        flow,
-        version,
-        &format!("l2-native-case-v{version}"),
-    )?;
+    let key = native_key(&indexed.receipt, flow, 13, "l2-native-case-v13")?;
     let entry = cache
         .lookup(&key, CacheReadPolicy::CompleteOnly)?
         .ok_or("missing paged entry")?;
@@ -306,6 +300,8 @@ fn native_case_rebuilds_old_snapshots() -> TestResult {
         (8, "l2-native-case-v7"),
         (8, "l2-native-case-v8"),
         (9, "l2-native-case-v9"),
+        (10, "l2-native-case-v10"),
+        (11, "l2-native-case-v11"),
     ] {
         let directory = tempfile::tempdir()?;
         let (capture, cache) = prepare_capture(directory.path())?;

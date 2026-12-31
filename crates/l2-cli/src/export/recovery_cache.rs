@@ -38,8 +38,8 @@ use std::{
 // Work accounting changes belong here when they alter which searches can finish
 // Terminal-result policy changes must not replay earlier resumable entries
 // Capture indexing and native reconstruction keep their separate upstream versions
-// Version 52 distinguishes the fast fallback after an HTTP chunk budget stop
-pub(super) const RECOVERY_STAGE_VERSION: u32 = 52;
+// Version 53 distinguishes alternate FTP framing in a complete HTTP body
+pub(super) const RECOVERY_STAGE_VERSION: u32 = 53;
 const RECOVERY_STAGE: &str = "default_case_recovery";
 const RECOVERY_ALGORITHM: &str = "l2-default-case-recovery";
 const CASE_FILE: &str = "case.json";

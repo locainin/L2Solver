@@ -1,9 +1,6 @@
 //! Bounded SMTP DATA framing for contiguous client streams
 
-use super::{
-    BudgetOmission, ByteRange, MAX_ENTRIES, MAX_INPUT_BYTES, MAX_LINE_BYTES, ParseContext,
-    ParserBudget,
-};
+use super::{ByteRange, MAX_ENTRIES, MAX_LINE_BYTES};
 
 /// DATA contents in wire coordinates, excluding the terminating dot line
 /// Completed ranges retain dot stuffing and their final CRLF
@@ -21,31 +18,13 @@ pub fn messages(bytes: &[u8]) -> impl Iterator<Item = Data> + '_ {
     std::iter::from_fn(move || transaction(bytes.len(), &mut rest)).fuse()
 }
 
-// A gap, ambiguous stream start or unfinished exchange leaves the normal FTP
-// coverage decision intact. This checks framing only, without assigning identity
-pub(crate) fn alternative(
-    bytes: &[u8],
-    context: ParseContext,
-    omissions: &[BudgetOmission],
-) -> Option<ByteRange> {
-    let [omission] = omissions else {
-        return None;
-    };
-    if omission.budget != ParserBudget::Entries
-        || !context.start_known
-        || !context.end_observed
-        || bytes.len() > MAX_INPUT_BYTES
-    {
-        return None;
-    }
-    // Only one complete envelope qualifies for the established wire receipt
+// Only one complete envelope qualifies for the alternative framing receipt
+pub(crate) fn single_data(bytes: &[u8]) -> Option<ByteRange> {
     let mut rest = greeting(bytes)?;
     let Data::Complete(range) = transaction(bytes.len(), &mut rest)? else {
         return None;
     };
-    (omission.range.offset >= range.offset
-        && (rest.is_empty() || rest.eq_ignore_ascii_case(b"QUIT\r\n")))
-    .then_some(range)
+    (rest.is_empty() || rest.eq_ignore_ascii_case(b"QUIT\r\n")).then_some(range)
 }
 
 fn greeting(mut rest: &[u8]) -> Option<&[u8]> {

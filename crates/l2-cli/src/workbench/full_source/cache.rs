@@ -50,11 +50,11 @@ const CACHE_INVALID_FALLBACK_MESSAGE: &str =
 const CACHE_QUOTA_FALLBACK_MESSAGE: &str =
     "Cache quota reached; continuing with the available capture index";
 
-// Earlier native Cases capped complete chunked messages at the header budget
-const LEGACY_NATIVE_CASE_VERSION: u32 = 10;
-// Extraction must never reuse results truncated by the older aggregate graph limits
+// Rebuild Cases that treated an FTP entry limit inside a complete HTTP body as blocking
+const LEGACY_NATIVE_CASE_VERSION: u32 = 12;
+// Paged extraction and standalone analysis have different graph limits
 pub const NATIVE_CASE_VERSION: u32 = if cfg!(target_pointer_width = "64") {
-    11
+    13
 } else {
     LEGACY_NATIVE_CASE_VERSION
 };

@@ -40,6 +40,46 @@ fn checks(result: &BuildResult) -> Result<&Value, Box<dyn Error>> {
 }
 
 #[test]
+fn http_body_preserves_the_alternate_ftp_limit() -> Result<(), Box<dyn Error>> {
+    let data = b"1,2\r\n".repeat(256);
+    let head = format!(
+        "POST /data HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        data.len()
+    );
+    let payload = [head.as_bytes(), &data].concat();
+    let result = session(&payload, true)?;
+    let report = checks(&result)?;
+    assert_eq!(report.pointer("/http/status"), Some(&json!("complete")));
+    assert_eq!(
+        report.pointer("/ftp/budget_impact"),
+        Some(&json!("alternative_candidate"))
+    );
+    assert_eq!(
+        report.pointer("/ftp/budget_omissions"),
+        Some(&json!([{"budget":"entries", "range":{"offset":payload.len()-15,"length":15}}]))
+    );
+    assert_eq!(
+        report.get("http_body_candidate"),
+        Some(&json!({"offset":head.len(),"length":data.len()}))
+    );
+    assert!(result.complete && result.case.collection_complete());
+
+    // Missing data, a missing FIN and bytes beyond the declared body keep the omission blocking
+    let mut short = payload.clone();
+    short.pop();
+    let extra = [payload.as_slice(), b"NOOP\r\n"].concat();
+    for (bytes, fin) in [(&short, true), (&payload, false), (&extra, true)] {
+        let result = session(bytes, fin)?;
+        assert!(!result.complete);
+        assert_eq!(
+            checks(&result)?.pointer("/ftp/budget_impact"),
+            Some(&json!("incomplete"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn smtp_retains_ftp_coverage_across_entry_limit() -> Result<(), Box<dyn Error>> {
     // Identical byte counts isolate the extra CRLF at the parser boundary
     let data = b"reading 1234\r\n".repeat(249);

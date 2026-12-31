@@ -155,7 +155,7 @@ pub(super) fn prior_three_format_key(
         40..=44 => 8,
         // The paged native format follows each standalone format on 64-bit targets
         45..=50 => 8 + u32::from(cfg!(target_pointer_width = "64")),
-        51 => 10 + u32::from(cfg!(target_pointer_width = "64")),
+        51..=52 => 10 + u32::from(cfg!(target_pointer_width = "64")),
         _ => return Err("unknown recovery policy fixture".into()),
     };
     let policy = json!({
