@@ -42,6 +42,7 @@ impl Store {
             PRAGMA cache_size=-256;
             PRAGMA journal_mode=MEMORY;
             PRAGMA synchronous=OFF;
+            PRAGMA locking_mode=EXCLUSIVE;
             PRAGMA max_page_count=16384;
             CREATE TABLE ranges(
                 turn INTEGER PRIMARY KEY,
