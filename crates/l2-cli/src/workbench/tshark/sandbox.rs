@@ -68,7 +68,7 @@ const OUTPUT_BOOTSTRAP: &str = concat!(
 );
 
 #[cfg(target_os = "linux")]
-const BWRAP_OPTIONS: &[&str] = &[
+pub(super) const BWRAP_OPTIONS: &[&str] = &[
     "--unshare-user",
     "--unshare-pid",
     "--unshare-net",
@@ -107,6 +107,11 @@ const BWRAP_OPTIONS: &[&str] = &[
     "--dir",
     "/tool",
 ];
+
+// Re-arm the parent-death signal inside the sandbox after leaving Bubblewrap
+// Keep the target as PID 1 so its exit also terminates detached writers
+#[cfg(target_os = "linux")]
+pub(super) const BWRAP_TARGET: &[&str] = &["--", "/usr/bin/setpriv", "--pdeathsig", "KILL", "--"];
 
 /// Own the trusted files used to prepare every sandboxed invocation
 pub(super) struct Sandbox {
@@ -279,8 +284,9 @@ impl Sandbox {
     #[cfg(target_os = "linux")]
     fn append_target(&self, command: &mut Vec<OsString>, arguments: &[OsString], output: bool) {
         command.extend(
-            ["--chdir", "/work", "--seccomp", "3", "--"]
+            ["--chdir", "/work", "--seccomp", "3"]
                 .into_iter()
+                .chain(BWRAP_TARGET.iter().copied())
                 .map(OsString::from),
         );
         if output {

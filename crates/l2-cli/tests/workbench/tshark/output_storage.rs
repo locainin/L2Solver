@@ -1,4 +1,5 @@
 use super::{OutputStorage, SandboxProcess};
+use crate::workbench::tshark::sandbox::{BWRAP_OPTIONS, BWRAP_TARGET};
 use std::{
     error::Error,
     fs,
@@ -132,45 +133,12 @@ fn start_sandbox(
             "exec 9>&1; exec \"$@\"",
             "output-storage-test",
             "/usr/bin/bwrap",
-            "--unshare-user",
-            "--unshare-pid",
-            "--disable-userns",
-            "--uid",
-            "65534",
-            "--gid",
-            "65534",
-            "--cap-drop",
-            "ALL",
-            "--die-with-parent",
-            "--as-pid-1",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
         ])
+        .args(BWRAP_OPTIONS)
         .args(mount)
-        .args([
-            "--json-status-fd",
-            "9",
-            "--",
-            "/usr/bin/bash",
-            "--noprofile",
-            "--norc",
-            "-c",
-            script,
-        ])
+        .args(["--json-status-fd", "9"])
+        .args(BWRAP_TARGET)
+        .args(["/usr/bin/bash", "--noprofile", "--norc", "-c", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -5,6 +5,7 @@ use crate::workbench::tshark::{
         control_text, ensure_parent_outside, open_cgroup, parent_cgroups, parse_populated,
         scope_removed,
     },
+    sandbox::{BWRAP_OPTIONS, BWRAP_TARGET},
     secure_files::descriptor_source,
 };
 use rustix::fs::{self as rfs, Mode, OFlags};
@@ -59,22 +60,25 @@ fn supervisor_fixture() -> TestResult {
         PathBuf::from(std::env::var_os(FIXTURE_DIR).ok_or("missing fixture directory")?);
     let marker = directory.join("producer-ready");
     let (launch, limit) = match mode.to_str() {
-        Some("parent-death") => (
-            bash_launch(
+        Some("parent-death") => {
+            // Keep the production PID namespace and lifetime policy in this fixture
+            let mut launch = bash_launch(
                 concat!(
-                    "/usr/bin/bwrap --unshare-user --unshare-pid --die-with-parent --as-pid-1 ",
-                    "--new-session --uid 65534 --gid 65534 --ro-bind /usr /usr --ro-bind /bin /bin ",
-                    "--ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 ",
-                    "--proc /proc --dev /dev --bind \"$1\" /out -- /usr/bin/bash -c ",
+                    "/usr/bin/bwrap --bind \"$1\" /out \"${@:2}\" /usr/bin/bash -c ",
                     "'printf started > /out/producer-ready; ",
                     "while [ ! -e /out/trigger ]; do sleep 0.01; done; ",
                     "printf escaped > /out/escaped; exec sleep 8' & wait",
                 ),
                 "scope-supervisor-test",
                 &directory,
-            ),
-            Duration::from_secs(10),
-        ),
+            );
+            for args in [BWRAP_OPTIONS, BWRAP_TARGET] {
+                launch
+                    .arguments
+                    .extend(args.iter().map(std::ffi::OsString::from));
+            }
+            (launch, Duration::from_secs(10))
+        }
         Some("runtime") => (
             // Clear the immediate parent-death signal only in this fixture to test systemd's timer
             bash_launch(
