@@ -480,6 +480,6 @@ fn invalid_preview_input_is_not_a_resource_limit() -> TestResult {
     assert_eq!(preview.status, report.status);
     assert_eq!(preview.work_bytes, report.work_bytes);
     assert!(!preview.resource_limited);
-    assert!(preview.output.is_empty());
+    assert_eq!(preview.output, b"");
     Ok(())
 }

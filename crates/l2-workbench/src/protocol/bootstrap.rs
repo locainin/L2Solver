@@ -220,8 +220,7 @@ fn summarize_detail_omissions(
     Ok(summary)
 }
 
-type RunEvaluationOutcome =
-    Result<(BoundaryExtractionReport, Vec<BoundaryStatus>), ProtocolError>;
+type RunEvaluationOutcome = Result<(BoundaryExtractionReport, Vec<BoundaryStatus>), ProtocolError>;
 
 #[expect(
     clippy::too_many_lines,
@@ -235,7 +234,13 @@ fn materialize_split_runs(
     discovery_omissions: &[usize],
     survives: &mut [bool],
     statuses: &mut [BoundaryStatus],
-) -> Result<(Vec<FramingBootstrapRunReport>, Vec<FramingBootstrapRunReport>), ProtocolError> {
+) -> Result<
+    (
+        Vec<FramingBootstrapRunReport>,
+        Vec<FramingBootstrapRunReport>,
+    ),
+    ProtocolError,
+> {
     if survives.len() != hypotheses.len() || statuses.len() != hypotheses.len() {
         return Err(ProtocolError::InvalidLimits);
     }
@@ -376,7 +381,8 @@ fn evaluate_one_run(
         .try_reserve_exact(hypotheses.len())
         .map_err(|_| ProtocolError::AllocationFailed)?;
     statuses.resize(hypotheses.len(), BoundaryStatus::InvalidCandidate);
-    let boundaries = extract_boundaries_with_statuses(run, hypotheses, limits, Some(&mut statuses))?;
+    let boundaries =
+        extract_boundaries_with_statuses(run, hypotheses, limits, Some(&mut statuses))?;
     Ok((boundaries, statuses))
 }
 

@@ -496,7 +496,10 @@ impl Case {
         {
             let shared = last.shared_description();
             let id = store.descriptions.intern(&shared);
-            (RetainedEdge::with_description(edge.from, edge.to, shared), id)
+            (
+                RetainedEdge::with_description(edge.from, edge.to, shared),
+                id,
+            )
         } else if let Some((existing, id)) =
             store
                 .descriptions
@@ -520,7 +523,14 @@ impl Case {
         let db = store.db.get_mut().map_err(|_| STORAGE)?;
         // One statement commits both the row and its indexes
         // Publish the new count and group state only after it succeeds
-        let (coarse, exact) = insert(db, &self.edge_hash, store.visible, &retained, offset, desc_id)?;
+        let (coarse, exact) = insert(
+            db,
+            &self.edge_hash,
+            store.visible,
+            &retained,
+            offset,
+            desc_id,
+        )?;
         store.touched.mark(retained.from);
         store.touched.mark(retained.to);
         if let Some(bloom) = &mut store.coarse_bloom {
@@ -913,7 +923,10 @@ fn decode_body(body: &[u8], descriptions: &DescriptionTable) -> Result<(Retained
                     .ok_or(STORAGE)?,
             );
             let description = Arc::clone(descriptions.get(desc_id).ok_or(STORAGE)?);
-            Ok((RetainedEdge::with_description(from, to, description), offset))
+            Ok((
+                RetainedEdge::with_description(from, to, description),
+                offset,
+            ))
         }
         BODY_INLINE => {
             let offset = *rest.first().ok_or(STORAGE)?;

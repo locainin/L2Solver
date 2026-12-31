@@ -1,6 +1,8 @@
 //! Write one Case using bounded shared strings and compact graph references
 
-use super::super::{Case, DiskGraph, EvidenceStatus, Node, RetainedEdge, SourceRange, record::RecordRef};
+use super::super::{
+    Case, DiskGraph, EvidenceStatus, Node, RetainedEdge, SourceRange, record::RecordRef,
+};
 use super::view::View;
 use super::{
     PublishedCaseUsage,
@@ -94,9 +96,10 @@ fn publish(
     // In single-threaded multi-Case worker mode, retain a small reusable lease across blobs
     // to avoid thrashing the shared MemoryBudget mutex
     let scratch = if max_workers == 1
-        && budget.and_then(|b| b.snapshot().ok()).is_some_and(|s| {
-            s.limit_bytes.saturating_sub(s.used_bytes) >= 32 * 1024 * 1024
-        }) {
+        && budget
+            .and_then(|b| b.snapshot().ok())
+            .is_some_and(|s| s.limit_bytes.saturating_sub(s.used_bytes) >= 32 * 1024 * 1024)
+    {
         Scratch::with_reusable_cap(budget, 2 * 1024 * 1024)?
     } else {
         Scratch::new(budget)?
@@ -309,8 +312,7 @@ impl DictionaryCollector {
                 }
                 if let Value::String(text) = value
                     && !(text.starts_with("sha256:")
-                        || text.len() == 64
-                            && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                        || text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
                     && !self.kinds.seen.contains(text.as_str())
                 {
                     self.details.push(text, max_s, max_b);
@@ -498,10 +500,7 @@ fn push_i8(value: i8, out: &mut Vec<u8>) {
 }
 
 fn push_json_str(value: &str, out: &mut Vec<u8>) -> io::Result<()> {
-    if value
-        .bytes()
-        .all(|b| b >= 0x20 && b != b'"' && b != b'\\')
-    {
+    if value.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
         out.push(b'"');
         out.extend_from_slice(value.as_bytes());
         out.push(b'"');

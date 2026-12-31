@@ -157,7 +157,8 @@ impl SequenceScratch {
                 groups.push(u32::MAX);
                 continue;
             };
-            let next_id = u32::try_from(map.len()).map_err(|_| RecordDiscoveryError::InvalidLimits)?;
+            let next_id =
+                u32::try_from(map.len()).map_err(|_| RecordDiscoveryError::InvalidLimits)?;
             let id = *map.entry(slice).or_insert(next_id);
             groups.push(id);
         }
@@ -422,10 +423,7 @@ fn backfill_track_distinct(
     Ok(())
 }
 
-fn summarize_sequence_tracks(
-    tracks: &[SequenceTrack],
-    active: &[u32],
-) -> SequenceEvidenceCheck {
+fn summarize_sequence_tracks(tracks: &[SequenceTrack], active: &[u32]) -> SequenceEvidenceCheck {
     let mut evidence = SequenceEvidence {
         capture_order_violations: 0,
         ordinal_span_holes: 0,

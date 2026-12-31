@@ -351,11 +351,7 @@ enum FingerprintMode {
     Skip,
 }
 
-const fn extract_fixed_size_unchecked(
-    bytes: &[u8],
-    size: usize,
-    result: &mut BoundaryCandidate,
-) {
+const fn extract_fixed_size_unchecked(bytes: &[u8], size: usize, result: &mut BoundaryCandidate) {
     if bytes.is_empty() {
         return;
     }
