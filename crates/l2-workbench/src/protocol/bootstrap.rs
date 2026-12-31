@@ -1,7 +1,10 @@
 mod hypotheses;
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::{
     BoundaryExtractionReport, BoundaryStatus, ByteRunSample, FramingKind, HoldoutBasis,
@@ -128,21 +131,12 @@ pub fn bootstrap_framing_with_execution_plan(
     let (split, validation_basis) = split_runs(&samples, contextual)?;
     let plan = prepare_hypotheses(runs, &split.discovery, limits)?;
     let (mut survives, mut statuses) = evaluation_buffers(plan.hypotheses.len(), limits)?;
-    let discovery = materialize_runs(
+    let (discovery, holdout) = materialize_split_runs(
         runs,
-        &split.discovery,
+        &split,
         &plan.hypotheses,
         plan.per_run_limits,
-        Some(&plan.discovery_omissions),
-        &mut survives,
-        &mut statuses,
-    )?;
-    let holdout = materialize_runs(
-        runs,
-        &split.holdout,
-        &plan.hypotheses,
-        plan.per_run_limits,
-        None,
+        &plan.discovery_omissions,
         &mut survives,
         &mut statuses,
     )?;
@@ -224,6 +218,166 @@ fn summarize_detail_omissions(
         summary.complete &= run.boundaries.report_details_complete;
     }
     Ok(summary)
+}
+
+type RunEvaluationOutcome =
+    Result<(BoundaryExtractionReport, Vec<BoundaryStatus>), ProtocolError>;
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Coordinates parallel run evaluation and deterministic discovery-then-holdout folding"
+)]
+fn materialize_split_runs(
+    runs: &[ByteRunSample<'_>],
+    split: &SampleSplit,
+    hypotheses: &[FramingKind],
+    limits: ProtocolLimits,
+    discovery_omissions: &[usize],
+    survives: &mut [bool],
+    statuses: &mut [BoundaryStatus],
+) -> Result<(Vec<FramingBootstrapRunReport>, Vec<FramingBootstrapRunReport>), ProtocolError> {
+    if survives.len() != hypotheses.len() || statuses.len() != hypotheses.len() {
+        return Err(ProtocolError::InvalidLimits);
+    }
+    let total = split.discovery.len().saturating_add(split.holdout.len());
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(total);
+    // Keep single-run cases and 1-CPU environments strictly inline with zero thread overhead
+    if workers <= 1 {
+        let discovery = materialize_runs(
+            runs,
+            &split.discovery,
+            hypotheses,
+            limits,
+            Some(discovery_omissions),
+            survives,
+            statuses,
+        )?;
+        let holdout = materialize_runs(
+            runs,
+            &split.holdout,
+            hypotheses,
+            limits,
+            None,
+            survives,
+            statuses,
+        )?;
+        return Ok((discovery, holdout));
+    }
+
+    // Build ordered work list: discovery runs first, then holdout runs
+    let mut work = Vec::new();
+    work.try_reserve_exact(total)
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    work.extend_from_slice(&split.discovery);
+    work.extend_from_slice(&split.holdout);
+
+    let next_slot = AtomicUsize::new(0);
+    let mut per_slot: Vec<Option<RunEvaluationOutcome>> = Vec::new();
+    per_slot
+        .try_reserve_exact(total)
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    per_slot.resize_with(total, || None);
+
+    let worker_results = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let work = &work;
+            let next_slot = &next_slot;
+            handles.push(scope.spawn(move || {
+                let mut completed = Vec::new();
+                loop {
+                    let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+                    let Some(&run_index) = work.get(slot) else {
+                        break;
+                    };
+                    let outcome = evaluate_one_run(runs, run_index, hypotheses, limits);
+                    completed.push((slot, outcome));
+                }
+                completed
+            }));
+        }
+        let mut all = Vec::with_capacity(workers);
+        for handle in handles {
+            match handle.join() {
+                Ok(completed) => all.push(completed),
+                Err(_) => return Err(ProtocolError::InvalidLimits),
+            }
+        }
+        Ok(all)
+    })?;
+
+    for batch in worker_results {
+        for (slot, outcome) in batch {
+            if let Some(dest) = per_slot.get_mut(slot) {
+                *dest = Some(outcome);
+            }
+        }
+    }
+
+    // Fold results in exact original discovery-then-holdout order so errors and outputs match
+    let mut discovery = Vec::new();
+    discovery
+        .try_reserve_exact(split.discovery.len())
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    let mut holdout = Vec::new();
+    holdout
+        .try_reserve_exact(split.holdout.len())
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+
+    let mut slot_iter = per_slot.into_iter();
+    for &index in &split.discovery {
+        let (boundaries, run_statuses) = slot_iter
+            .next()
+            .flatten()
+            .ok_or(ProtocolError::InvalidLimits)??;
+        for (survives, status) in survives.iter_mut().zip(run_statuses.iter()) {
+            *survives &= *status == BoundaryStatus::Complete;
+        }
+        let candidate_generation_omissions = Some(
+            discovery_omissions
+                .get(index)
+                .copied()
+                .ok_or(ProtocolError::InsufficientRuns { count: runs.len() })?,
+        );
+        discovery.push(FramingBootstrapRunReport {
+            boundaries,
+            candidate_generation_omissions,
+        });
+    }
+    for _ in &split.holdout {
+        let (boundaries, run_statuses) = slot_iter
+            .next()
+            .flatten()
+            .ok_or(ProtocolError::InvalidLimits)??;
+        for (survives, status) in survives.iter_mut().zip(run_statuses.iter()) {
+            *survives &= *status == BoundaryStatus::Complete;
+        }
+        holdout.push(FramingBootstrapRunReport {
+            boundaries,
+            candidate_generation_omissions: None,
+        });
+    }
+    Ok((discovery, holdout))
+}
+
+fn evaluate_one_run(
+    runs: &[ByteRunSample<'_>],
+    run_index: usize,
+    hypotheses: &[FramingKind],
+    limits: ProtocolLimits,
+) -> Result<(BoundaryExtractionReport, Vec<BoundaryStatus>), ProtocolError> {
+    let run = runs
+        .get(run_index)
+        .ok_or(ProtocolError::InsufficientRuns { count: runs.len() })?;
+    let mut statuses = Vec::new();
+    statuses
+        .try_reserve_exact(hypotheses.len())
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    statuses.resize(hypotheses.len(), BoundaryStatus::InvalidCandidate);
+    let boundaries = extract_boundaries_with_statuses(run, hypotheses, limits, Some(&mut statuses))?;
+    Ok((boundaries, statuses))
 }
 
 fn materialize_runs(
