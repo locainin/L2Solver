@@ -19,7 +19,7 @@ use l2_workbench::{
         ArtifactValidationOutcome, ArtifactValidator, EmbeddedDiscoveryOmissions,
         discover_embedded_objects_with_work,
     },
-    derivation::{DerivationStatus, StepFailure, StepStatus, run_with_limits},
+    derivation::{DerivationStatus, preview_with_limits},
     protocol::{FrameBoundary, FramingKind, frame_boundaries},
     recovery::regions::{
         TransformRegionOmissions, screen_transform_recipes, transform_discovery_scan_work_bound,
@@ -398,7 +398,7 @@ impl<'a> Probe<'a> {
             limits.max_output_bytes = limits.max_output_bytes.min(PAGE_BYTES);
             limits.max_intermediate_bytes = limits.max_intermediate_bytes.min(2 * PAGE_BYTES);
             limits.max_work_bytes = limits.max_work_bytes.min(self.remaining);
-            let Ok(output) = run_with_limits(bytes, &recipe, limits) else {
+            let Ok(output) = preview_with_limits(bytes, &recipe, limits) else {
                 self.limited = true;
                 continue;
             };
@@ -409,19 +409,7 @@ impl<'a> Probe<'a> {
             if output.status != DerivationStatus::Completed {
                 // A valid compressed file can expand beyond a page. Give it
                 // the full analysis budget instead of losing it at the boundary
-                if self.trace.is_some()
-                    || output.steps.iter().any(|s| {
-                        matches!(
-                            s.status,
-                            StepStatus::Failed {
-                                error: StepFailure::OutputLimitExceeded { .. }
-                                    | StepFailure::IntermediateBudgetExceeded { .. }
-                                    | StepFailure::WorkBudgetExceeded { .. }
-                                    | StepFailure::AllocationFailed
-                            }
-                        )
-                    })
-                {
+                if self.trace.is_some() || output.resource_limited {
                     return Ok(true);
                 }
                 continue;

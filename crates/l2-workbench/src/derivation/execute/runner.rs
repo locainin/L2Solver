@@ -25,6 +25,107 @@ pub fn run(input: &[u8], recipe: &Recipe) -> Result<DerivationReport, Derivation
     run_with_limits(input, recipe, DerivationLimits::default())
 }
 
+/// Compact derivation outcome for speculative screening that never consumes step hashes
+pub struct DerivationPreview {
+    /// Final execution status of the recipe
+    pub status: DerivationStatus,
+    /// Decoded output bytes on completion
+    pub output: Vec<u8>,
+    /// Total logical work bytes charged by the recipe
+    pub work_bytes: usize,
+    /// Whether any step failed due to a resource/output/work/allocation ceiling
+    pub resource_limited: bool,
+}
+
+/// Apply a recipe for speculative preview without computing unused step SHA-256 digests
+///
+/// Preserves the exact validation, operation work bounds, and step failure classification
+/// of [`run_with_limits`] without hashing intermediate or final buffers
+///
+/// # Errors
+/// Rejects invalid budgets or recipe sizes that cannot be represented within them
+pub fn preview_with_limits(
+    input: &[u8],
+    recipe: &Recipe,
+    limits: DerivationLimits,
+) -> Result<DerivationPreview, DerivationError> {
+    validate_plain_request(input, recipe, limits)?;
+    let mut owned: Option<Vec<u8>> = None;
+    let mut intermediate_bytes = 0_usize;
+    let mut work_bytes = 0_usize;
+    let mut failed_step = None;
+    let mut resource_limited = false;
+
+    for (step_index, operation) in recipe.steps.iter().enumerate() {
+        let current_slice: &[u8] = owned.as_deref().unwrap_or(input);
+        let input_length = current_slice.len();
+        let remaining_intermediate = limits.max_intermediate_bytes - intermediate_bytes;
+        let remaining_work = limits.max_work_bytes - work_bytes;
+        let reserved_work = match reserve_operation_work(input_length, operation, remaining_work) {
+            Ok(reserved_work) => reserved_work,
+            Err(charged_work) => {
+                work_bytes += charged_work;
+                failed_step = Some(step_index);
+                resource_limited = true;
+                break;
+            }
+        };
+        let work_output_limit = remaining_work - reserved_work;
+        let ordinary_output_limit = limits.max_output_bytes.min(remaining_intermediate);
+        let work_limited_output = work_output_limit < ordinary_output_limit;
+        let output_limit = ordinary_output_limit.min(work_output_limit);
+        let budget = transform::OutputBudget {
+            remaining_intermediate,
+            max_output: output_limit,
+            max_intermediate: limits.max_intermediate_bytes,
+            max_key_bytes: limits.max_input_bytes,
+        };
+        match transform::apply(current_slice, operation, budget, &Unrestricted) {
+            Ok(output) => {
+                let output_length = output.bytes.len();
+                intermediate_bytes += output_length;
+                work_bytes += reserved_work + output_length;
+                owned = Some(output.into_parts().0);
+            }
+            Err(TransformError::Step(StepFailure::OutputLimitExceeded { .. }, discarded))
+                if work_limited_output =>
+            {
+                work_bytes += input_length + discarded;
+                failed_step = Some(step_index);
+                resource_limited = true;
+                break;
+            }
+            Err(TransformError::Step(error, discarded)) => {
+                work_bytes += reserved_work + discarded;
+                failed_step = Some(step_index);
+                resource_limited = matches!(
+                    error,
+                    StepFailure::OutputLimitExceeded { .. }
+                        | StepFailure::IntermediateBudgetExceeded { .. }
+                        | StepFailure::WorkBudgetExceeded { .. }
+                        | StepFailure::AllocationFailed
+                );
+                break;
+            }
+            Err(TransformError::Admission(never)) => match never {},
+        }
+    }
+
+    let output = if failed_step.is_none() {
+        owned.unwrap_or_else(|| input.to_vec())
+    } else {
+        Vec::new()
+    };
+    Ok(DerivationPreview {
+        status: failed_step.map_or(DerivationStatus::Completed, |step_index| {
+            DerivationStatus::Failed { step_index }
+        }),
+        output,
+        work_bytes,
+        resource_limited,
+    })
+}
+
 /// Apply a recipe under explicit checked input, output, work, and parameter budgets
 ///
 /// # Errors

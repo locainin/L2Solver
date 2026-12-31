@@ -16,8 +16,8 @@ mod admission_tests;
 pub(crate) use constraints::check_constraints;
 pub(crate) use execute::validate_recipe_identity;
 pub use execute::{
-    AdmittedDerivationError, DerivationError, run, run_with_case, run_with_limits, run_with_memory,
-    run_with_selected_input,
+    AdmittedDerivationError, DerivationError, DerivationPreview, preview_with_limits, run,
+    run_with_case, run_with_limits, run_with_memory, run_with_selected_input,
 };
 pub(crate) use identity::OperationIdentity;
 pub use model::{
