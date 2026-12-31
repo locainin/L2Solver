@@ -57,13 +57,15 @@ def test_measure_checks_exit_status(tmp_path):
         profile.measure([sys.executable, "-c", "raise SystemExit(3)"], tmp_path)
 
 
-def test_prebuilt_runs_saved_assessment(tmp_path):
+def test_prebuilt_runs_saved_assessment(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     binary = tmp_path / "analyzer"
     binary.write_text(
         "#!/usr/bin/env python3\n"
         "import pathlib, sys\n"
         "assert sys.argv[1] == 'assess' and sys.argv[3:] == ['--format', 'json']\n"
-        "assert pathlib.Path(sys.argv[2]).is_file()\n"
+        "capture = pathlib.Path(sys.argv[2])\n"
+        "assert capture.is_file() and capture.is_relative_to(pathlib.Path(__file__).parent)\n"
         'print(\'{"quality":{"malformed":0},"analysis_complete":true,"interfaces":[{"frames":3}],"forensics":{"ip_frames_parsed":3}}\')\n'
     )
     binary.chmod(0o700)
@@ -117,7 +119,9 @@ def test_saved_fixtures(tmp_path, kind):
     assert len(packets) == 7
     assert {packet.link_type for packet in packets} == {1}
     # The interface ID is the first field after the enhanced packet block header
-    interfaces = [struct.unpack_from("<I", data, packet.offset - 20)[0] for packet in packets]
+    interfaces = [
+        struct.unpack_from("<I", data, packet.offset - 20)[0] for packet in packets
+    ]
     assert interfaces == ([0, 1, 0, 1, 0, 1, 0] if kind == "multi" else [0] * 7)
     if kind == "malformed":
         assert any(packet.length < 14 for packet in packets)
@@ -539,8 +543,12 @@ def test_history_preserves_baseline(tmp_path, monkeypatch):
     "bad_data",
     [
         b"\x0a\x0d\x0d\x0a\x00\x00\x00\x00\x4d\x3c\x2b\x1a",
-        b"\x0a\x0d\x0d\x0a\x1c\x00\x00\x00\x4d\x3c\x2b\x1a" + b"\x00" * 12 + b"\x00\x00\x00\x00",
-        b"\xd4\xc3\xb2\xa1" + b"\x00" * 20 + b"\x01\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x20\x00\x00\x00",
+        b"\x0a\x0d\x0d\x0a\x1c\x00\x00\x00\x4d\x3c\x2b\x1a"
+        + b"\x00" * 12
+        + b"\x00\x00\x00\x00",
+        b"\xd4\xc3\xb2\xa1"
+        + b"\x00" * 20
+        + b"\x01\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x20\x00\x00\x00",
     ],
     ids=["zero-length-pcapng", "mismatched-trailer-pcapng", "truncated-classic-pcap"],
 )
@@ -549,24 +557,43 @@ def test_iter_packets_malformed(bad_data):
         list(iter_packets(bad_data))
 
 
-def test_measure_median_discards_warmup_and_takes_median(tmp_path, monkeypatch):
-    samples = iter([
-        {"wall_seconds": 9.0, "user_seconds": 8.0, "system_seconds": 1.0, "max_rss_kib": 999},
-        {"wall_seconds": 3.0, "user_seconds": 2.0, "system_seconds": 0.5, "max_rss_kib": 300},
-        {"wall_seconds": 1.0, "user_seconds": 0.8, "system_seconds": 0.1, "max_rss_kib": 100},
-        {"wall_seconds": 2.0, "user_seconds": 1.4, "system_seconds": 0.3, "max_rss_kib": 200},
-    ])
-    monkeypatch.setattr(profile, "measure", lambda *args, **kwargs: next(samples))
-    result = profile.measure_median(["true"], tmp_path, warmup=1, samples=3)
+def test_medians_exclude_warmup_and_pair_cpu_with_wall_time(tmp_path, monkeypatch):
+    # The medians of the separate counters cannot reconstruct per-run CPU usage
+    samples = [(20, 18, 1, 900), (5, 9, 1, 300), (16, 1, 7, 100), (10, 2, 2, 200)]
+    checked = []
+
+    def measure(*args, **kwargs):
+        wall, user, system, rss = samples[len(checked)]
+        return {
+            "wall_seconds": wall,
+            "user_seconds": user,
+            "system_seconds": system,
+            "max_rss_kib": rss,
+        }
+
+    monkeypatch.setattr(profile, "measure", measure)
+    result = profile.measure_median(
+        ["true"],
+        tmp_path,
+        warmup=1,
+        samples=3,
+        records=1000,
+        after_run=lambda: checked.append(True),
+    )
+    assert len(checked) == len(samples)
     assert result == {
-        "wall_seconds": 2.0,
-        "user_seconds": 1.4,
-        "system_seconds": 0.3,
+        "wall_seconds": 10,
+        "user_seconds": 2,
+        "system_seconds": 2,
         "max_rss_kib": 200,
+        "cpu_ns_per_frame": 8_000_000,
+        "cpu_percent": 50,
     }
 
 
-def test_heaptrack_profile_selects_largest_trace_when_multiple_exist(tmp_path, monkeypatch):
+def test_heaptrack_profile_selects_largest_trace_when_multiple_exist(
+    tmp_path, monkeypatch
+):
     from benchmarks import cli_heap
 
     def fake_run(command, **kwargs):
@@ -612,24 +639,6 @@ def test_http_requires_complete_quality(quality, complete):
     }
     with pytest.raises(ValueError, match="quality"):
         profile.validate_report(report, 1)
-
-
-def test_cpu_per_frame_uses_paired_samples(tmp_path, monkeypatch):
-    samples = (
-        {
-            "wall_seconds": 10,
-            "user_seconds": user,
-            "system_seconds": system,
-            "max_rss_kib": 100,
-        }
-        for user, system in [(9, 1), (1, 7), (2, 2)]
-    )
-    monkeypatch.setattr(profile, "measure", lambda *args, **kwargs: next(samples))
-    result = profile.measure_median(
-        ["true"], tmp_path, warmup=0, samples=3, records=1000
-    )
-    assert result["cpu_ns_per_frame"] == 8_000_000
-    assert result["cpu_percent"] == 80
 
 
 def test_many_sources_preserve_frame_payloads(tmp_path):

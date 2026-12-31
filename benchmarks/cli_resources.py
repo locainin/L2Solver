@@ -81,16 +81,14 @@ def measure_median(
     after_run=None,
     records=None,
 ):
-    # Discard warmup runs so page caches and CPU frequency settle before sampling
-    for _ in range(warmup):
-        measure(command, directory, expected=expected, cwd=cwd)
-        if after_run is not None:
-            after_run()
+    # Validate warmups as well, but discard their timings while caches settle
     runs = []
-    for _ in range(samples):
-        runs.append(measure(command, directory, expected=expected, cwd=cwd))
+    for index in range(warmup + samples):
+        run = measure(command, directory, expected=expected, cwd=cwd)
         if after_run is not None:
             after_run()
+        if index >= warmup:
+            runs.append(run)
     result = {
         "wall_seconds": statistics.median(item["wall_seconds"] for item in runs),
         "user_seconds": statistics.median(item["user_seconds"] for item in runs),
@@ -561,8 +559,12 @@ def apply_baseline(parser, args):
 
 def main():
     args = parse_args()
-    target = ROOT / "target"
-    target.mkdir(exist_ok=True)
+    # Keep large builds in the checkout. Prebuilt runs need a private output
+    # path even when the repository is group-writable or read-only
+    target = None
+    if not args.binary:
+        target = ROOT / "target"
+        target.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target, prefix="cli-resources-") as name:
         results = run(args, Path(name))
     results["budgets"] = {"min": args.min, "max": args.max}
