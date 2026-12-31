@@ -332,7 +332,7 @@ pub(super) struct PrepublishContext<'a> {
     pub(super) base_ordinal: u64,
     pub(super) source_id: &'a str,
     pub(super) source_label: &'a str,
-    pub(super) enabled: bool,
+    pub(super) available: u64,
 }
 
 /// One Case with cached or freshly computed recovery, ready for serial output
@@ -424,7 +424,7 @@ pub(super) fn process_case_batch_with_prepublish(
             let mut precompressed = None;
             let mut source_rebound = false;
             if let Some(pre) = prepublish
-                && pre.enabled
+                && pre.available > 0
                 && batch_len > 1
             {
                 if recovery.graph.is_none() {
@@ -434,12 +434,10 @@ pub(super) fn process_case_batch_with_prepublish(
                     source_rebound = true;
                 }
                 let mut stored = scope.clone();
-                let fields = stored
-                    .as_object_mut()
-                    .ok_or_else(|| WorkerFailure {
-                        message: "invalid recovery scope".into(),
-                        cause: None,
-                    })?;
+                let fields = stored.as_object_mut().ok_or_else(|| WorkerFailure {
+                    message: "invalid recovery scope".into(),
+                    cause: None,
+                })?;
                 fields.insert(
                     "blocked_frames".into(),
                     serde_json::to_value(&recovery.blocked_frames)
@@ -471,6 +469,7 @@ pub(super) fn process_case_batch_with_prepublish(
                         input,
                         &stored,
                         ordinal,
+                        pre.available,
                         temporary_parent,
                         working_set.memory(),
                     )

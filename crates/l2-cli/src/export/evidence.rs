@@ -89,6 +89,7 @@ pub(super) fn precompress_case_member(
     case: EvidenceInput<'_>,
     scope: &Value,
     ordinal: u64,
+    available: u64,
     temporary_parent: &Path,
     memory: Option<&MemoryBudget>,
 ) -> io::Result<PrecompressedEvidence> {
@@ -99,7 +100,7 @@ pub(super) fn precompress_case_member(
     let mut file = tempfile::tempfile_in(temporary_parent)?;
     let member = MemberWriter {
         writer: BufWriter::with_capacity(RECORD_BUFFER_CAPACITY, &mut file),
-        available: u64::MAX,
+        available,
         total_bytes: 0,
     };
     let encoder = GzEncoder::new(member, Compression::new(CASE_COMPRESSION_LEVEL));

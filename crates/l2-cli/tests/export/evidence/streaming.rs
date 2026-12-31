@@ -85,3 +85,40 @@ fn full_disk_fails_publication_without_counting_an_omission() -> Result<(), Box<
     assert_eq!(sidecar.coverage().omitted_cases, 0);
     Ok(())
 }
+
+#[test]
+fn omitted_worker_member_counts_bytes_without_staging_them() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let case = Case::new();
+    let scope = json!({"kind":"flow"});
+    let mut sidecar = EvidenceSidecar::new(dir.path(), 1, None)?;
+    let pre = super::precompress_case_member((&case).into(), &scope, 1, 1, dir.path(), None)?;
+    assert!(pre.file.metadata()?.len() <= 1);
+    let measured = pre.compressed_bytes;
+    let result = sidecar.record_precompressed(pre)?;
+    assert!(!result.retained);
+    assert!(measured > 1);
+    assert_eq!(sidecar.coverage().omitted_bytes, measured);
+    Ok(())
+}
+
+#[test]
+fn exact_fit_worker_member_matches_serial_output() -> Result<(), Box<dyn Error>> {
+    let direct = tempfile::tempdir()?;
+    let staged = tempfile::tempdir()?;
+    let case = Case::new();
+    let scope = json!({"kind":"flow"});
+    let mut reference = EvidenceSidecar::new(direct.path(), u64::MAX, None)?;
+    let size = reference.record_case(&case, &scope)?.compressed_bytes;
+    reference.finish()?;
+    let mut sidecar =
+        EvidenceSidecar::new(staged.path(), reference.coverage().retained_bytes, None)?;
+    let pre = super::precompress_case_member((&case).into(), &scope, 1, size, staged.path(), None)?;
+    assert!(sidecar.record_precompressed(pre)?.retained);
+    sidecar.finish()?;
+    assert_eq!(
+        fs::read(direct.path().join(SIDECAR_FILE_NAME))?,
+        fs::read(staged.path().join(SIDECAR_FILE_NAME))?
+    );
+    Ok(())
+}

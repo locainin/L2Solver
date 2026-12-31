@@ -210,11 +210,15 @@ fn collect_flow_cases(
     let flush_batch = |batch: &mut Vec<PendingCase>,
                        collection: &mut CaseCollection|
      -> Result<(), Box<dyn Error>> {
+        // Earlier members can only reduce the space available when this batch is committed
+        let coverage = collection.evidence.coverage();
         let prepublish = PrepublishContext {
-            base_ordinal: collection.evidence.coverage().selected_cases,
+            base_ordinal: coverage.selected_cases,
             source_id,
             source_label,
-            enabled: batch.len() > 1 && collection.evidence.coverage().budget_bytes > 0,
+            available: coverage
+                .budget_bytes
+                .saturating_sub(coverage.retained_bytes),
         };
         process_case_batch_with_prepublish(
             batch,
