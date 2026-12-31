@@ -1,12 +1,10 @@
 use super::{CountSourceReceipt, InputDescriptor, RejectedInput};
+use crate::io_writers::BoundedReceiptWriter;
 use l2_workbench::protocol::{
     self, RecordAssemblyOutcome, RecordError, RecordLimits, RecordParseReport,
 };
 use serde::Serialize;
-use std::{
-    error::Error,
-    io::{self, Write},
-};
+use std::error::Error;
 
 #[derive(Debug, Serialize)]
 struct InputReceipt<'a> {
@@ -112,7 +110,8 @@ pub(super) fn encode(
         .into());
     }
     // Stream directly into a bounded fallible Vec in a single serialization pass
-    let mut writer = BoundedReceiptWriter::new(limits.max_report_bytes - report_storage);
+    let mut writer =
+        BoundedReceiptWriter::new(limits.max_report_bytes - report_storage, "record receipt");
     if let Err(error) = serde_json::to_writer(&mut writer, receipt) {
         if writer.allocation_failed {
             return Err(RecordError::AllocationFailed.into());
@@ -129,38 +128,6 @@ pub(super) fn encode(
     }
     debug_assert_eq!(writer.bytes.len(), writer.counter.written());
     Ok(writer.bytes)
-}
-
-struct BoundedReceiptWriter {
-    counter: crate::io_writers::BoundedCounter,
-    bytes: Vec<u8>,
-    allocation_failed: bool,
-}
-
-impl BoundedReceiptWriter {
-    const fn new(limit: usize) -> Self {
-        Self {
-            counter: crate::io_writers::BoundedCounter::new(limit, "record receipt"),
-            bytes: Vec::new(),
-            allocation_failed: false,
-        }
-    }
-}
-
-impl Write for BoundedReceiptWriter {
-    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
-        self.counter.write_all(chunk)?;
-        if self.bytes.try_reserve(chunk.len()).is_err() {
-            self.allocation_failed = true;
-            return Err(io::Error::other("record receipt allocation failed"));
-        }
-        self.bytes.extend_from_slice(chunk);
-        Ok(chunk.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn build_input_receipts<'a>(

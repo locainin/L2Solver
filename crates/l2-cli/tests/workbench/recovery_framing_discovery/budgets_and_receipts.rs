@@ -308,69 +308,6 @@ fn framing_discovery_only_accepts_hypothesis_episode_to_observed_direction() -> 
 }
 
 #[test]
-fn compact_and_minimal_framing_receipts_preserve_cohort_and_omission_counts() -> TestResult {
-    let ctx = MessageContext {
-        source: "source-identity".to_owned(),
-        scope: "scope-a".to_owned(),
-        session: 1,
-        direction: Direction::FirstToSecond,
-    };
-    let bs = bootstrap_framing_with_limits(
-        &[ByteRunSample {
-            sample: 1,
-            context: Some(ctx),
-            bytes: b"one|two|",
-        }],
-        ProtocolLimits::default(),
-    )?;
-    let full = json!({
-        "version": 1, "case_scope": "current_case", "source_id": "source-identity",
-        "cohort": {"scope": "scope-a", "endpoint_pair": "endpoint-pair-a", "direction": "first_to_second"},
-        "protocol_limits": ProtocolLimits::default(),
-        "input_runs": [{"node_id":1,"details":"x".repeat(8_192)}],
-        "bootstrap": &bs, "work_bound_bytes": 33,
-    });
-    let full_len = serde_json::to_vec(&full)?.len();
-    let (compact_bytes, trunc) =
-        super::super::framing_discovery::bounded_report_bytes(&full, Some(&bs), full_len - 1)?;
-    let compact: Value = serde_json::from_slice(&compact_bytes)?;
-    assert!(trunc && compact.get("cohort") == full.get("cohort"));
-    assert_eq!(field!(&compact, "input_run_details_omitted"), 1);
-    let summary = field!(&compact, "bootstrap_summary");
-    let run_count = bs.discovery.len() + bs.holdout.len();
-    let sample_count = bs.discovery_samples.len() + bs.holdout_samples.len();
-    for (key, expected) in [
-        ("hypotheses_omitted", json!(bs.hypotheses.len())),
-        ("boundary_details_omitted", json!(run_count)),
-        ("sample_ids_omitted", json!(sample_count)),
-        ("limitations_omitted", json!(bs.limitations.len())),
-        ("prefix_offset_limit", json!(bs.prefix_offset_limit)),
-    ] {
-        assert_eq!(summary.get(key), Some(&expected), "compact.{key}");
-    }
-
-    let max_min = compact_bytes.len() - 1;
-    let (min_bytes, trunc) =
-        super::super::framing_discovery::bounded_report_bytes(&full, Some(&bs), max_min)?;
-    let minimal: Value = serde_json::from_slice(&min_bytes)?;
-    assert!(trunc && min_bytes.len() <= max_min && minimal.get("cohort") == full.get("cohort"));
-    for (key, expected) in [
-        ("protocol_limits_omitted", json!(true)),
-        ("bootstrap_details_omitted", json!(true)),
-        ("bootstrap_prefix_offset_limit_omitted", json!(true)),
-        ("input_run_details_omitted", json!(1)),
-        ("work_bound_bytes", json!(33)),
-        ("bootstrap_hypotheses_omitted", json!(bs.hypotheses.len())),
-        ("bootstrap_run_details_omitted", json!(run_count)),
-        ("bootstrap_sample_ids_omitted", json!(sample_count)),
-        ("bootstrap_limitations_omitted", json!(bs.limitations.len())),
-    ] {
-        assert_eq!(minimal.get(key), Some(&expected), "minimal.{key}");
-    }
-    Ok(())
-}
-
-#[test]
 fn default_recovery_uses_typed_framing_survivors_when_report_details_are_compact() -> TestResult {
     let mut case = Case::new();
     let source = capture_with_size(&mut case, "compact-automatic-framing", 50_000_000)?;

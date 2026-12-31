@@ -133,3 +133,39 @@ impl Write for BoundedCounter {
         Ok(())
     }
 }
+
+/// Both receipt encoders need to distinguish a size limit from an allocation failure
+#[cfg(feature = "workbench")]
+pub struct BoundedReceiptWriter {
+    pub counter: BoundedCounter,
+    pub bytes: Vec<u8>,
+    pub allocation_failed: bool,
+}
+
+#[cfg(feature = "workbench")]
+impl BoundedReceiptWriter {
+    pub const fn new(limit: usize, artifact: &'static str) -> Self {
+        Self {
+            counter: BoundedCounter::new(limit, artifact),
+            bytes: Vec::new(),
+            allocation_failed: false,
+        }
+    }
+}
+
+#[cfg(feature = "workbench")]
+impl Write for BoundedReceiptWriter {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        self.counter.write_all(chunk)?;
+        if self.bytes.try_reserve(chunk.len()).is_err() {
+            self.allocation_failed = true;
+            return Err(io::Error::other("receipt allocation failed"));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

@@ -12,7 +12,7 @@ use l2_workbench::{
     },
     protocol::{
         ByteRunSample, Direction, FramingKind, MessageContext, ProtocolLimits,
-        bootstrap_framing_with_execution_plan, bootstrap_framing_with_limits,
+        bootstrap_framing_with_execution_plan,
     },
     recovery::{
         RecoveryCandidate, RecoveryCandidateState, RecoveryInput, RecoveryResource, RecoveryResult,
