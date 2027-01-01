@@ -284,6 +284,9 @@ enum BaselineCommand {
         /// Bind a capture-local interface to a stable operator label
         #[arg(long = "source", value_name = "SECTION:INDEX=LABEL", value_parser = value::source_mapping)]
         sources: Vec<super::model::SourceMapping>,
+        /// Allow creating a baseline from retained observations in an incomplete capture
+        #[arg(long)]
+        allow_incomplete: bool,
     },
     /// Compare retained observations with a prior baseline
     Compare {
@@ -554,10 +557,12 @@ impl BaselineCommand {
                 capture,
                 output,
                 sources,
+                allow_incomplete,
             } => Command::BaselineCreate {
                 capture,
                 output,
                 sources,
+                allow_incomplete,
             },
             Self::Compare {
                 baseline,

@@ -401,3 +401,56 @@ fn incomplete_inventory_blocks_baseline() -> Result<(), Box<dyn Error>> {
     assert!(String::from_utf8(output.stderr)?.contains("incomplete capture"));
     Ok(())
 }
+
+#[test]
+fn allow_incomplete_creates_baseline_from_incomplete_capture() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let capture = directory.path().join("inventory-limit.pcapng");
+    let baseline = directory.path().join("partial.json");
+    write_inventory_limited_capture(&capture)?;
+
+    let created = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        .args(["baseline", "create", "--allow-incomplete"])
+        .arg(&capture)
+        .arg(&baseline)
+        .output()?;
+    assert_eq!(
+        created.status.code(),
+        Some(3),
+        "stderr={}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let stdout = String::from_utf8(created.stdout)?;
+    assert!(stdout.contains("analysis_complete=false"));
+    assert!(
+        stdout.contains("Collection is incomplete; baseline is scoped to retained observations.")
+    );
+    assert!(baseline.exists());
+
+    // The created baseline must remain usable with `baseline compare`
+    let compare = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        .args(["baseline", "compare"])
+        .arg(&baseline)
+        .arg(&capture)
+        .output()?;
+    assert_eq!(compare.status.code(), Some(3));
+    assert!(
+        String::from_utf8(compare.stdout)?.contains("No differences among retained observations")
+    );
+
+    // Empty captures still fail even with --allow-incomplete
+    let empty_capture = directory.path().join("empty.pcap");
+    let empty_baseline = directory.path().join("empty.json");
+    std::fs::write(
+        &empty_capture,
+        crate::captures::LLDP.get(..24).ok_or("header")?,
+    )?;
+    let empty = Command::new(env!("CARGO_BIN_EXE_l2solver"))
+        .args(["baseline", "create", "--allow-incomplete"])
+        .arg(&empty_capture)
+        .arg(&empty_baseline)
+        .output()?;
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(!empty_baseline.exists());
+    Ok(())
+}

@@ -544,6 +544,7 @@ pub enum Command {
         capture: PathBuf,
         output: PathBuf,
         sources: Vec<SourceMapping>,
+        allow_incomplete: bool,
     },
     BaselineCompare {
         baseline: PathBuf,

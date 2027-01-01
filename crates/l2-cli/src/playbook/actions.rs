@@ -49,7 +49,8 @@ impl Job<'_> {
     pub(super) fn render(&self, path: &Path) -> Result<AssessmentOutcome> {
         if let Action::BaselineCreate { capture } = &self.step.action {
             // Baseline creation owns its bounded publisher, so check its size before promotion
-            let complete = baseline::create(&self.resolve(capture), path, &[], &mut io::sink())?;
+            let complete =
+                baseline::create(&self.resolve(capture), path, &[], false, &mut io::sink())?;
             return Ok(AssessmentOutcome {
                 complete,
                 failed_findings: false,

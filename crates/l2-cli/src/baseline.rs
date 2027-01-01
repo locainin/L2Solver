@@ -155,11 +155,22 @@ pub fn create(
     capture: &Path,
     path: &Path,
     sources: &[SourceMapping],
+    allow_incomplete: bool,
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn Error>> {
     let report = survey::from_file(capture, &Policy::default())?;
-    if !report.collection_complete() {
-        return Err("incomplete capture cannot establish a baseline".into());
+    let complete = report.collection_complete();
+    if !complete {
+        if !allow_incomplete {
+            return Err(
+                "incomplete capture cannot establish a baseline (pass --allow-incomplete to record retained observations)"
+                    .into(),
+            );
+        }
+        // Even with --allow-incomplete, a capture with zero frames has no retained observations
+        if report.quality.frames == 0 {
+            return Err("empty capture cannot establish a baseline".into());
+        }
     }
     let baseline = snapshot(&report, sources)?;
     // Serialize before creating the file so model failures cannot leave a baseline behind
@@ -176,10 +187,16 @@ pub fn create(
     )?;
     writeln!(
         output,
-        "analysis_complete=true acquisition_quality=unverified authority={}",
+        "analysis_complete={complete} acquisition_quality=unverified authority={}",
         report.quality.acquisition_authority.as_str()
     )?;
-    Ok(true)
+    if !complete {
+        writeln!(
+            output,
+            "Collection is incomplete; baseline is scoped to retained observations."
+        )?;
+    }
+    Ok(complete)
 }
 
 pub fn compare(

@@ -225,7 +225,8 @@ fn execute(
             capture,
             output: path,
             sources,
-        } => baseline::create(capture, path, sources, output).map(completion_outcome),
+            allow_incomplete,
+        } => create_baseline(capture, path, sources, *allow_incomplete, output),
         Command::BaselineCompare {
             baseline: path,
             capture,
@@ -236,6 +237,16 @@ fn execute(
         #[cfg(feature = "dev-tools")]
         Command::Dev(command) => dev::run(command, output).map(|()| RunOutcome::Completed),
     }
+}
+
+fn create_baseline(
+    capture: &std::path::Path,
+    path: &std::path::Path,
+    sources: &[arguments::SourceMapping],
+    allow_incomplete: bool,
+    output: &mut impl Write,
+) -> Result<RunOutcome, Box<dyn Error>> {
+    baseline::create(capture, path, sources, allow_incomplete, output).map(completion_outcome)
 }
 
 #[cfg(feature = "workbench")]
