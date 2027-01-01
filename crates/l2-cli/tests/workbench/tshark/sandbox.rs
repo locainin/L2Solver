@@ -137,6 +137,14 @@ fn privileged_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn privilege_status_accepts_inheritable_only() -> Result<(), Box<dyn Error>> {
+    // Systemd user sessions inherit CAP_WAKE_ALARM in CapInh while CapPrm/CapEff/CapAmb are zero
+    let status = CLEAN_STATUS.replace("CapInh:\t0000000000000000", "CapInh:\t0000000800000000");
+    check_status(&status)?;
+    Ok(())
+}
+
+#[test]
 fn privilege_status_rejections() {
     for (from, to) in [
         ("Uid:\t1000\t1000\t1000\t1000", "Uid:\t0\t0\t0\t0"),
@@ -146,7 +154,10 @@ fn privilege_status_rejections() {
             "Gid:\t1000\t1000\t1000\t1000",
             "Gid:\t1000\t1001\t1000\t1000",
         ),
-        ("CapInh:\t0000000000000000", "CapInh:\t0000000000000001"),
+        ("CapInh:\t0000000000000000", "CapInh:\tbogus"),
+        ("CapInh:\t0000000000000000", "CapInh:\t+0000000000000000"),
+        ("CapInh:\t0000000000000000", "CapInh:\t0"),
+        ("CapInh:\t0000000000000000", "CapInh:\t000000000000000"),
         ("CapPrm:\t0000000000000000", "CapPrm:\t0000000000000001"),
         ("CapEff:\t0000000000000000", "CapEff:\t0000000000000001"),
         ("CapAmb:\t0000000000000000", "CapAmb:\t0000000000000001"),

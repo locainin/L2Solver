@@ -48,7 +48,10 @@ const BLOCKED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_request_key,
 ];
 
-/// Reject root, inconsistent credentials, and any usable or inheritable capability
+/// Reject root, inconsistent credentials, and any permitted, effective, or ambient capability
+///
+/// Inheritable-only bits (such as `CAP_WAKE_ALARM` in systemd user sessions) grant no privileges
+/// when permitted, effective, and ambient sets are empty and launchers carry no file capabilities
 pub(in crate::workbench::tshark) fn check_privileges() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -104,7 +107,15 @@ pub(super) fn check_status(status: &str) -> io::Result<()> {
     };
     check_ids(uid)?;
     check_ids(gid)?;
-    for capability in [inheritable, permitted, effective, ambient] {
+    // Inheritable bits alone cannot raise capabilities on capability-free launchers
+    // Still require an exact 16-hex-digit kernel mask so signed or truncated records fail closed
+    if !is_hex_capability_mask(inheritable) {
+        return Err(invalid_status());
+    }
+    for capability in [permitted, effective, ambient] {
+        if !is_hex_capability_mask(capability) {
+            return Err(invalid_status());
+        }
         if u64::from_str_radix(capability, 16).ok() != Some(0) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -113,6 +124,11 @@ pub(super) fn check_status(status: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_hex_capability_mask(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(target_os = "linux")]
