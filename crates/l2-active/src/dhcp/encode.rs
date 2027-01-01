@@ -11,6 +11,9 @@ use super::DhcpError;
 
 const DHCP_LEN: usize = 300;
 pub(super) const FRAME_LEN: usize = 14 + 20 + 8 + DHCP_LEN;
+/// Standard RFC 2131 parameter request list: subnet mask, router, DNS, domain, lease, server ID
+const PARAMETER_REQUEST_LIST: &[u8] = &[1, 3, 6, 15, 51, 54];
+const MAX_MESSAGE_SIZE: u16 = 1_500;
 
 pub(super) fn discover(
     source: MacAddress,
@@ -34,11 +37,12 @@ fn dhcp_payload(source: MacAddress, transaction: NonZeroU32) -> Result<[u8; DHCP
     let mut payload = [0_u8; DHCP_LEN];
     let mut packet =
         DhcpPacket::new_checked(payload.as_mut_slice()).map_err(|_| DhcpError::Encoding)?;
+    let client_mac = EthernetAddress(source.bytes());
     let representation = DhcpRepr {
         message_type: DhcpMessageType::Discover,
         transaction_id: transaction.get(),
         secs: 0,
-        client_hardware_address: EthernetAddress(source.bytes()),
+        client_hardware_address: client_mac,
         client_ip: Ipv4Addr::UNSPECIFIED,
         your_ip: Ipv4Addr::UNSPECIFIED,
         server_ip: Ipv4Addr::UNSPECIFIED,
@@ -47,11 +51,11 @@ fn dhcp_payload(source: MacAddress, transaction: NonZeroU32) -> Result<[u8; DHCP
         relay_agent_ip: Ipv4Addr::UNSPECIFIED,
         broadcast: true,
         requested_ip: None,
-        client_identifier: None,
+        client_identifier: Some(client_mac),
         server_identifier: None,
-        parameter_request_list: None,
+        parameter_request_list: Some(PARAMETER_REQUEST_LIST),
         dns_servers: None,
-        max_size: None,
+        max_size: Some(MAX_MESSAGE_SIZE),
         lease_duration: None,
         renew_duration: None,
         rebind_duration: None,

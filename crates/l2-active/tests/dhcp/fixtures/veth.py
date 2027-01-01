@@ -67,7 +67,16 @@ def response(request):
     chaddr = client_bytes + bytes(10)
     # Independently rebuild the exact admitted Discover, including checksums
     discover_bootp = struct.pack("!BBBBIHH4s4s4s4s16s192s", 1, 1, 6, 0, xid, 0, 0x8000, b"\x00" * 4, b"\x00" * 4, b"\x00" * 4, b"\x00" * 4, chaddr, bytes(192))
-    discover_payload = discover_bootp + b"\x63\x82\x53\x63\x35\x01\x01\xff"
+    discover_payload = (
+        discover_bootp
+        + b"\x63\x82\x53\x63"
+        + b"\x35\x01\x01"
+        + b"\x3d\x07\x01"
+        + client_bytes
+        + b"\x39\x02\x05\xdc"
+        + b"\x37\x06\x01\x03\x06\x0f\x33\x36"
+        + b"\xff"
+    )
     discover_payload += bytes(300 - len(discover_payload))
     expected = ipv4_udp_frame(CLIENT_MAC, "ff:ff:ff:ff:ff:ff", "0.0.0.0", "255.255.255.255", 68, 67, discover_payload)
     if request != expected:

@@ -25,7 +25,13 @@ def frame(*, kind, transaction=TRANSACTION, client=CLIENT, server=SERVER,
         udp = UDP(sport=68, dport=67)
         bootp = BOOTP(op=1, htype=1, hlen=6, xid=transaction,
                       flags=0x8000, chaddr=bytes.fromhex(client.replace(":", "")))
-        option_bytes = raw(DHCP(options=[("message-type", "discover"), "end"]))
+        option_bytes = raw(DHCP(options=[
+            ("message-type", "discover"),
+            ("client_id", b"\x01" + bytes.fromhex(client.replace(":", ""))),
+            ("max_dhcp_size", 1500),
+            ("param_req_list", [1, 3, 6, 15, 51, 54]),
+            "end",
+        ]))
     else:
         ethernet = Ether(src=server, dst=destination_mac or "ff:ff:ff:ff:ff:ff")
         ip = IP(src=server_ip, dst=destination_ip or "255.255.255.255", id=0, ttl=64, flags=ip_flags, frag=ip_fragment)

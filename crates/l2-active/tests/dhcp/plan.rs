@@ -1,5 +1,9 @@
 use std::{error::Error, net::Ipv4Addr};
 
+use smoltcp::wire::{
+    DhcpMessageType, DhcpPacket, DhcpRepr, EthernetAddress, Ipv4Packet, UdpPacket,
+};
+
 use super::fixture::{CLIENT_MAC, DISCOVER, SERVER, TRANSACTION, probe};
 
 #[test]
@@ -9,6 +13,18 @@ fn discover_matches_independent_scapy_bytes_and_uses_explicit_client_identity()
     assert_eq!(operation.frame(), DISCOVER);
     assert_eq!(operation.source_mac().bytes(), CLIENT_MAC);
     assert_eq!(operation.transaction().get(), TRANSACTION);
+    let ethernet = l2_core::decode(operation.frame())?;
+    let ip = Ipv4Packet::new_checked(ethernet.payload)?;
+    let udp = UdpPacket::new_checked(ip.payload())?;
+    let dhcp = DhcpPacket::new_checked(udp.payload())?;
+    let repr = DhcpRepr::parse(&dhcp)?;
+    assert_eq!(repr.message_type, DhcpMessageType::Discover);
+    assert_eq!(repr.client_identifier, Some(EthernetAddress(CLIENT_MAC)));
+    assert_eq!(
+        repr.parameter_request_list,
+        Some(&[1, 3, 6, 15, 51, 54][..])
+    );
+    assert_eq!(repr.max_size, Some(1_500));
     Ok(())
 }
 
