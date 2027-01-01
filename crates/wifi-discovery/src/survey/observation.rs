@@ -237,7 +237,7 @@ impl Survey {
                 self.observe_access_point(frame, radio, context)
             }
             FrameKind::Management(_) => self.observe_management_station(frame, context),
-            FrameKind::Data(_) => self.observe_data_station(frame, context),
+            FrameKind::Data(_) => self.observe_data_station(frame, radio, context),
             FrameKind::Control(_) | FrameKind::Extension(_) => ObservationStatus::Observed,
         }
     }
@@ -298,21 +298,48 @@ impl Survey {
     fn observe_data_station(
         &mut self,
         frame: &WifiFrame<'_>,
+        radio: RadioMetadata,
         context: ObservationContext,
     ) -> ObservationStatus {
-        let pair = match (frame.control().to_ds(), frame.control().from_ds()) {
-            (true, false) => frame.transmitter().zip(frame.receiver().map(Some)),
-            (false, true) => frame.receiver().zip(frame.transmitter().map(Some)),
-            (false, false) => frame
-                .transmitter()
-                .map(|station| (station, frame.address3())),
-            (true, true) => None,
-        };
-        let Some((station, associated)) = pair else {
-            return ObservationStatus::Unsupported;
+        let (station, associated, infrastructure_bssid, ap_radio) =
+            match (frame.control().to_ds(), frame.control().from_ds()) {
+                (true, false) => {
+                    let Some((station, bssid)) = frame.transmitter().zip(frame.receiver()) else {
+                        return ObservationStatus::Unsupported;
+                    };
+                    // Uplink ToDS frames carry the station's transmit RSSI, not the AP's signal
+                    let ap_radio = RadioMetadata {
+                        frequency_mhz: radio.frequency_mhz,
+                        signal_dbm: None,
+                    };
+                    (station, Some(bssid), Some(bssid), ap_radio)
+                }
+                (false, true) => {
+                    let Some((station, bssid)) = frame.receiver().zip(frame.transmitter()) else {
+                        return ObservationStatus::Unsupported;
+                    };
+                    (station, Some(bssid), Some(bssid), radio)
+                }
+                (false, false) => {
+                    let Some(station) = frame.transmitter() else {
+                        return ObservationStatus::Unsupported;
+                    };
+                    (station, frame.address3(), None, radio)
+                }
+                (true, true) => return ObservationStatus::Unsupported,
+            };
+        // Infrastructure data frames still identify an active BSSID and radio channel even when
+        // concurrent monitor drivers (such as iwlwifi) do not deliver management beacons
+        let status = if let Some(bssid) =
+            infrastructure_bssid.filter(|value| value.is_usable_unicast())
+            && !self.store_data_bssid(bssid, ap_radio, context.sequence())
+        {
+            ObservationStatus::ResourceLimited
+        } else {
+            ObservationStatus::Observed
         };
         if self.store_station(station, associated, context.sequence()) {
-            ObservationStatus::Observed
+            status
         } else {
             ObservationStatus::ResourceLimited
         }

@@ -28,6 +28,14 @@ pub struct AccessPoint {
     psk_sae_sequence: Option<u64>,
     #[serde(skip)]
     security_fingerprint: Option<SecurityFingerprint>,
+    /// True once any management advertisement (complete or malformed) has updated security state
+    #[serde(skip)]
+    has_advertisement: bool,
+    /// Sequence bounds for management advertisements only, kept distinct from data-frame traffic
+    #[serde(skip)]
+    advertisement_first_sequence: Option<u64>,
+    #[serde(skip)]
+    advertisement_last_sequence: Option<u64>,
     first_sequence: u64,
     last_sequence: u64,
     frames: u64,
@@ -155,6 +163,18 @@ impl AccessPoint {
         self.last_sequence
     }
 
+    /// Return the first management-advertisement sequence observed for this BSSID, if any
+    #[must_use]
+    pub const fn advertisement_first_sequence(&self) -> Option<u64> {
+        self.advertisement_first_sequence
+    }
+
+    /// Return the last management-advertisement sequence observed for this BSSID, if any
+    #[must_use]
+    pub const fn advertisement_last_sequence(&self) -> Option<u64> {
+        self.advertisement_last_sequence
+    }
+
     #[must_use]
     pub const fn frames(&self) -> u64 {
         self.frames
@@ -195,7 +215,13 @@ impl AccessPoint {
         self.channel_inconsistent |= observed.channel_inconsistent;
         self.frequency_mhz = observed.frequency_mhz.or(self.frequency_mhz);
         self.signal_dbm = observed.signal_dbm.or(self.signal_dbm);
-        self.security = self.security.merged(observed.security);
+        if self.has_advertisement {
+            self.security = self.security.merged(observed.security);
+        } else {
+            // Upgrade a data-only placeholder with the first real management advertisement
+            self.security = observed.security;
+            self.has_advertisement = true;
+        }
         self.psk_sae_sequence = self.psk_sae_sequence.or(observed.psk_sae_sequence);
         if security_conflict {
             self.security = self.security.mark_inconsistent();
@@ -203,9 +229,76 @@ impl AccessPoint {
         if self.security_fingerprint.is_none() {
             self.security_fingerprint = observed.security_fingerprint;
         }
+        if self.advertisement_first_sequence.is_none() {
+            self.advertisement_first_sequence = Some(observed.sequence);
+        }
+        self.advertisement_last_sequence = Some(observed.sequence);
         self.last_sequence = observed.sequence;
         self.frames = self.frames.saturating_add(1);
         security_conflict
+    }
+
+    /// Update radio metadata and frame counts from an infrastructure data frame without altering
+    /// security or SSID state learned from management advertisements
+    pub(crate) fn update_from_data(
+        &mut self,
+        channel: Option<u16>,
+        band: Option<FrequencyBand>,
+        frequency_mhz: Option<u16>,
+        signal_dbm: Option<i8>,
+        sequence: u64,
+    ) {
+        if let Some(observed_channel) = channel {
+            if !self.observed_channels.contains(&observed_channel) {
+                self.observed_channels.push(observed_channel);
+                self.observed_channels.sort_unstable();
+            }
+            if self.observed_channels.len() > 1 {
+                self.channel_changed = true;
+            }
+            self.channel = Some(observed_channel);
+        }
+        if let (Some(previous_band), Some(next_band)) = (self.band, band)
+            && previous_band != next_band
+        {
+            self.channel_changed = true;
+        }
+        self.band = band.or(self.band);
+        self.frequency_mhz = frequency_mhz.or(self.frequency_mhz);
+        self.signal_dbm = signal_dbm.or(self.signal_dbm);
+        self.last_sequence = sequence;
+        self.frames = self.frames.saturating_add(1);
+    }
+
+    pub(crate) fn from_data_observation(
+        bssid: MacAddress,
+        channel: Option<u16>,
+        band: Option<FrequencyBand>,
+        frequency_mhz: Option<u16>,
+        signal_dbm: Option<i8>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            bssid,
+            ssid: None,
+            ssid_conflict: None,
+            channel,
+            observed_channels: channel.into_iter().collect(),
+            band,
+            channel_changed: false,
+            channel_inconsistent: false,
+            frequency_mhz,
+            signal_dbm,
+            security: SecurityEvidence::unknown(),
+            psk_sae_sequence: None,
+            security_fingerprint: None,
+            has_advertisement: false,
+            advertisement_first_sequence: None,
+            advertisement_last_sequence: None,
+            first_sequence: sequence,
+            last_sequence: sequence,
+            frames: 1,
+        }
     }
 
     pub(crate) fn security_conflicts_with(&self, observed: &AccessPointObservation<'_>) -> bool {
@@ -230,6 +323,9 @@ impl AccessPoint {
             security: observation.security,
             psk_sae_sequence: observation.psk_sae_sequence,
             security_fingerprint: observation.security_fingerprint,
+            has_advertisement: true,
+            advertisement_first_sequence: Some(observation.sequence),
+            advertisement_last_sequence: Some(observation.sequence),
             first_sequence: observation.sequence,
             last_sequence: observation.sequence,
             frames: 1,

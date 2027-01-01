@@ -7,7 +7,8 @@ use super::common::{
     AP, STATION, TestResult, context, first_ap, first_sta, obs_ie, obs_rt, sta_bssid, survey_one,
 };
 use super::frames::{
-    beacon, beacon_frame, beacon_with_ssid, frame_header, radiotap, radiotap_with_flags,
+    beacon, beacon_frame, beacon_with_ssid, frame_header, radiotap, radiotap_at,
+    radiotap_with_flags,
 };
 
 #[test]
@@ -195,6 +196,56 @@ fn station_correlation_roaming_and_no_ds() -> TestResult {
     let no_ds = frame_header(0x0008, [0xff; 6], STATION, AP, &[]);
     let s3 = survey_one(&no_ds, 11, ObservationStatus::Observed)?;
     assert_eq!(sta_bssid(first_sta(&s3)?), Some(AP));
+    assert_eq!(s3.access_points().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn data_frames_record_partial_ap_and_preserve_beacon_signal() -> TestResult {
+    // Infrastructure data frames without beacons still record the active BSSID as a partial AP
+    let data_rt = radiotap_at(
+        &frame_header(0x0108, AP, STATION, [0x10; 6], &[1, 2]),
+        5_220,
+    );
+    let mut data_only = Survey::new(SurveyLimits::default())?;
+    obs_rt(&mut data_only, &data_rt, 1, ObservationStatus::Observed);
+    let ap = first_ap(&data_only)?;
+    assert_eq!(ap.bssid().octets(), AP);
+    assert_eq!(ap.ssid(), None);
+    assert_eq!(ap.channel(), Some(44));
+    assert_eq!(ap.frequency_mhz(), Some(5_220));
+    assert_eq!(ap.security(), SecurityMode::Unknown);
+    assert!(!ap.security_complete());
+    // A subsequent beacon upgrades the partial AP with its full SSID and security profile
+    obs_rt(
+        &mut data_only,
+        &radiotap_at(&beacon_frame(AP, b"Office5G", 0, None, &[]), 5_220),
+        2,
+        ObservationStatus::Observed,
+    );
+    let upgraded = first_ap(&data_only)?;
+    assert_eq!(upgraded.ssid(), Some(&b"Office5G"[..]));
+    assert_eq!(upgraded.channel(), Some(44));
+    assert!(upgraded.security_complete());
+    assert_eq!(upgraded.advertisement_first_sequence(), Some(2));
+    assert_eq!(upgraded.advertisement_last_sequence(), Some(2));
+
+    // A station uplink ToDS frame carries the station's RSSI and must not overwrite the AP's signal
+    let mut beacon_rt = radiotap_at(&beacon_frame(AP, b"Office5G", 0, None, &[]), 5_220);
+    *beacon_rt
+        .get_mut(12)
+        .ok_or("missing radiotap signal byte")? = (-75_i8).to_ne_bytes()[0];
+    let mut uplink_rt = radiotap_at(
+        &frame_header(0x0108, AP, STATION, [0x10; 6], &[1, 2]),
+        5_220,
+    );
+    *uplink_rt
+        .get_mut(12)
+        .ok_or("missing radiotap signal byte")? = (-25_i8).to_ne_bytes()[0];
+    let mut sig_survey = Survey::new(SurveyLimits::default())?;
+    obs_rt(&mut sig_survey, &beacon_rt, 1, ObservationStatus::Observed);
+    obs_rt(&mut sig_survey, &uplink_rt, 2, ObservationStatus::Observed);
+    assert_eq!(first_ap(&sig_survey)?.signal_dbm(), Some(-75));
     Ok(())
 }
 

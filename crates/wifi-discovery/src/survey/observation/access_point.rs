@@ -244,6 +244,23 @@ impl Survey {
         }
     }
 
+    pub(super) fn store_data_bssid(
+        &mut self,
+        bssid: MacAddress,
+        radio: RadioMetadata,
+        sequence: u64,
+    ) -> bool {
+        let captured = radio.frequency_mhz.and_then(band_channel_from_frequency);
+        self.store_data_access_point(
+            bssid,
+            captured.map(|(_, ch)| ch),
+            captured.map(|(band, _)| band),
+            radio.frequency_mhz,
+            radio.signal_dbm,
+            sequence,
+        )
+    }
+
     pub(super) fn store_partial_access_point(
         &mut self,
         bssid: MacAddress,

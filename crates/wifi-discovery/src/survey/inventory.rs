@@ -34,6 +34,38 @@ impl Survey {
         }
     }
 
+    /// Record or update an access point inferred solely from infrastructure data-frame radio metadata
+    pub(super) fn store_data_access_point(
+        &mut self,
+        bssid: MacAddress,
+        channel: Option<u16>,
+        band: Option<crate::FrequencyBand>,
+        frequency_mhz: Option<u16>,
+        signal_dbm: Option<i8>,
+        sequence: u64,
+    ) -> bool {
+        if let Some(existing) = self.access_points.get_mut(&bssid) {
+            existing.update_from_data(channel, band, frequency_mhz, signal_dbm, sequence);
+            return true;
+        }
+        if self.access_points.len() == self.limits.access_points {
+            self.inventory_incomplete = true;
+            return false;
+        }
+        self.access_points.insert(
+            bssid,
+            AccessPoint::from_data_observation(
+                bssid,
+                channel,
+                band,
+                frequency_mhz,
+                signal_dbm,
+                sequence,
+            ),
+        );
+        true
+    }
+
     pub(super) fn store_station(
         &mut self,
         address: MacAddress,

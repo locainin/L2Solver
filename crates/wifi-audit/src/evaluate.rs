@@ -38,32 +38,37 @@ pub fn assess(
 }
 
 fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
-    let evidence = evidence(access_point);
+    let adv_evidence = evidence(access_point);
+    let channel_evidence = radio_evidence(access_point);
     let bssid = access_point.bssid();
-    for (present, id, severity, title) in [
+    for (present, id, severity, title, seqs) in [
         (
             access_point.ssid_inconsistent(),
             "WIFI-IDENTITY-DRIFT",
             Severity::High,
             "One BSSID advertised conflicting SSID identities",
+            &adv_evidence,
         ),
         (
             access_point.channel_changed(),
             "WIFI-CHANNEL-DRIFT",
             Severity::Low,
             "Access point channel changed during the survey",
+            &channel_evidence,
         ),
         (
             access_point.security_inconsistent(),
             "WIFI-SECURITY-DRIFT",
             Severity::High,
             "Access point security advertisement changed during the survey",
+            &adv_evidence,
         ),
         (
             access_point.tkip(),
             "WIFI-ENC-TKIP",
             Severity::High,
             "TKIP cipher advertised",
+            &adv_evidence,
         ),
         (
             access_point.security_complete()
@@ -72,22 +77,24 @@ fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
             "WIFI-PMF-001",
             Severity::Medium,
             "Protected management frames are not advertised",
+            &adv_evidence,
         ),
         (
             access_point.wps(),
             "WIFI-WPS-001",
             Severity::Medium,
             "WPS is advertised",
+            &adv_evidence,
         ),
     ] {
         if present {
-            output.push(exposure(id, severity, title, bssid, &evidence));
+            output.push(exposure(id, severity, title, bssid, seqs));
         }
     }
     let mut emitted_wep = false;
     if let Some((id, severity, title)) = security_exposure(access_point.security()) {
         emitted_wep = id == "WIFI-ENC-WEP";
-        output.push(exposure(id, severity, title, bssid, &evidence));
+        output.push(exposure(id, severity, title, bssid, &adv_evidence));
     }
     if access_point.wep() && !emitted_wep {
         // WEP cipher suites embedded inside RSN/WPA degrade mode to UnknownProtected, so emit explicitly
@@ -96,7 +103,7 @@ fn assess_exposures(access_point: &AccessPoint, output: &mut Vec<Exposure>) {
             Severity::Critical,
             "WEP cipher advertised in security element",
             bssid,
-            &evidence,
+            &adv_evidence,
         ));
     }
     if let Some(sequence) = access_point.psk_sae_sequence() {
@@ -368,7 +375,8 @@ fn assess_channel(access_point: &AccessPoint, allowed: &[u16], output: &mut Vec<
         .filter(|channel| !allowed.contains(channel))
         .collect::<Vec<_>>();
     if !unexpected.is_empty() {
-        output.push(finding(
+        // Channel policy violations can be established by radiotap metadata on data frames
+        output.push(finding_with_evidence(
             "WIFI-CHANNEL-POLICY-001",
             if access_point.channel_inconsistent() {
                 Verdict::Potential
@@ -380,6 +388,7 @@ fn assess_channel(access_point: &AccessPoint, allowed: &[u16], output: &mut Vec<
             &format!("one of {allowed:?}"),
             &format!("observed channels {unexpected:?}"),
             access_point,
+            radio_evidence(access_point),
         ));
     }
 }
@@ -518,6 +527,32 @@ fn finding(
     observed: &str,
     access_point: &AccessPoint,
 ) -> Finding {
+    finding_with_evidence(
+        id,
+        verdict,
+        severity,
+        title,
+        expected,
+        observed,
+        access_point,
+        evidence(access_point),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Finding construction mirrors Finding fields directly"
+)]
+fn finding_with_evidence(
+    id: &'static str,
+    verdict: Verdict,
+    severity: Severity,
+    title: &str,
+    expected: &str,
+    observed: &str,
+    access_point: &AccessPoint,
+    evidence_sequences: Vec<u64>,
+) -> Finding {
     Finding {
         id,
         verdict,
@@ -526,12 +561,28 @@ fn finding(
         expected: expected.into(),
         observed: observed.into(),
         bssid: access_point.bssid(),
-        evidence_sequences: evidence(access_point),
+        evidence_sequences,
     }
 }
 
 fn evidence(access_point: &AccessPoint) -> Vec<u64> {
-    // First and last observations bound drift evidence without retaining all frames
+    // Prefer management-advertisement bounds so surrounding data frames do not obscure beacon evidence
+    let (first, last) = match (
+        access_point.advertisement_first_sequence(),
+        access_point.advertisement_last_sequence(),
+    ) {
+        (Some(first), Some(last)) => (first, last),
+        _ => (access_point.first_sequence(), access_point.last_sequence()),
+    };
+    if first == last {
+        vec![first]
+    } else {
+        vec![first, last]
+    }
+}
+
+fn radio_evidence(access_point: &AccessPoint) -> Vec<u64> {
+    // Channel drift and policy checks include radiotap channels observed on data frames
     if access_point.first_sequence() == access_point.last_sequence() {
         vec![access_point.first_sequence()]
     } else {

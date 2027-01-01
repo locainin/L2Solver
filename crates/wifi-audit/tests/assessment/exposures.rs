@@ -132,3 +132,59 @@ fn tkip_and_wep_in_rsn_exposures_and_ssid_conflict_policy() -> TestResult {
     assert_eq!(unlisted.observed(), "SSID EvilGuest");
     Ok(())
 }
+
+#[test]
+fn surrounding_data_frames_do_not_obscure_beacon_exposure_evidence() -> TestResult {
+    // Frame 1: ToDS data on ch 6 (2437 MHz), Frame 2: Open beacon on ch 6, Frame 3: ToDS data on ch 11 (2462 MHz)
+    let mut data = vec![0x08, 0x01, 0, 0];
+    data.extend_from_slice(&EXPECTED_AP);
+    data.extend_from_slice(&[2, 0, 0, 0, 0, 9]);
+    data.extend_from_slice(&EXPECTED_AP);
+    data.extend_from_slice(&[0, 0, 1, 2]);
+    let radiotap = |freq: u16, body: &[u8]| {
+        let mut bytes = vec![0_u8, 0, 13, 0, 0x28, 0, 0, 0];
+        bytes.extend_from_slice(&freq.to_le_bytes());
+        bytes.extend_from_slice(&0x00a0_u16.to_le_bytes());
+        bytes.extend_from_slice(&(-50_i8).to_ne_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    };
+    let data_ch6 = radiotap(2_437, &data);
+    let open_beacon = radiotap(
+        2_437,
+        &beacon_raw(EXPECTED_AP, Some(b"Guest"), 0, Some(6), &[]),
+    );
+    let data_ch11 = radiotap(2_462, &data);
+
+    let mut survey = wifi_discovery::Survey::new(wifi_discovery::SurveyLimits::default())?;
+    for (seq, ts, frame) in [
+        (1, 1_000, &data_ch6),
+        (2, 2_000, &open_beacon),
+        (3, 3_000, &data_ch11),
+    ] {
+        survey.observe(
+            wifi_discovery::WirelessInput::Radiotap(frame),
+            wifi_discovery::ObservationContext::new(seq, ts),
+        );
+    }
+    let network = wifi_audit::WirelessNetworkPolicy::new(b"Guest".to_vec())?
+        .with_allowed_channels(vec![6])?;
+    let policy = WirelessPolicy::new(vec![network])?;
+    let assessment = assess(&survey, &policy, &[])?;
+
+    // Security exposure cites only the beacon advertisement (frame 2)
+    let open = assessment
+        .exposure("WIFI-ENC-OPEN")
+        .ok_or("missing WIFI-ENC-OPEN exposure")?;
+    assert_eq!(open.evidence_sequences(), [2]);
+    // Channel drift & channel policy findings include frame 3 where channel 11 was observed
+    let drift = assessment
+        .exposure("WIFI-CHANNEL-DRIFT")
+        .ok_or("missing WIFI-CHANNEL-DRIFT exposure")?;
+    assert_eq!(drift.evidence_sequences(), [1, 3]);
+    let ch_policy = assessment
+        .finding("WIFI-CHANNEL-POLICY-001")
+        .ok_or("missing WIFI-CHANNEL-POLICY-001 finding")?;
+    assert_eq!(ch_policy.evidence_sequences(), [1, 3]);
+    Ok(())
+}
