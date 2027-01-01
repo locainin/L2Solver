@@ -96,7 +96,7 @@ impl Survey<true> {
                     stp_frames: interface.stp_frames,
                 })
                 .collect(),
-            forensics: evaluated.forensics.counters(),
+            forensics: evaluated.forensics_counts,
             findings: assessment
                 .findings
                 .into_iter()

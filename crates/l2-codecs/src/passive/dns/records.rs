@@ -10,6 +10,25 @@ pub fn decode(
     section: DnsSection,
     names: &mut name::NameContext,
 ) -> Result<DnsRecord, DnsError> {
+    decode_inner(bytes, cursor, section, names, false)
+}
+
+pub fn decode_mdns(
+    bytes: &[u8],
+    cursor: &mut usize,
+    section: DnsSection,
+    names: &mut name::NameContext,
+) -> Result<DnsRecord, DnsError> {
+    decode_inner(bytes, cursor, section, names, true)
+}
+
+fn decode_inner(
+    bytes: &[u8],
+    cursor: &mut usize,
+    section: DnsSection,
+    names: &mut name::NameContext,
+    allow_cache_flush: bool,
+) -> Result<DnsRecord, DnsError> {
     let (owner, end) = name::decode(bytes, *cursor, bytes.len(), names)?;
     let invalid = DnsError {
         kind: DnsErrorKind::Incomplete,
@@ -25,7 +44,13 @@ pub fn decode(
         kind: DnsErrorKind::InvalidRecord,
         offset,
     };
-    let value = match (class, rr_type) {
+    // RFC 6762 sets bit 15 of RR class as the cache-flush flag in mDNS responses
+    let effective_class = if allow_cache_flush {
+        class & 0x7fff
+    } else {
+        class
+    };
+    let value = match (effective_class, rr_type) {
         (1, 1) => DnsValue::Address(NetworkAddress::Ipv4(
             data.try_into().map_err(|_| invalid_record)?,
         )),
@@ -34,6 +59,17 @@ pub fn decode(
         )),
         (1, 2 | 5 | 12) => {
             let (target, consumed) = name::decode(bytes, offset, offset + length, names)?;
+            if consumed != offset + length {
+                return Err(invalid_record);
+            }
+            DnsValue::Name(target)
+        }
+        // RFC 6762 §18.14 permits mDNS compression pointers targeting SRV target names
+        (1, 33) if allow_cache_flush => {
+            if length < 6 {
+                return Err(invalid_record);
+            }
+            let (target, consumed) = name::decode(bytes, offset + 6, offset + length, names)?;
             if consumed != offset + length {
                 return Err(invalid_record);
             }

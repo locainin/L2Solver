@@ -44,6 +44,7 @@ pub use model::{
 };
 pub use network_model::{
     AddressConflict, InfrastructureGroup, NetworkModel, NetworkNode, build_network_model,
+    build_network_model_with_forensics,
 };
 pub use planner::{
     AssessmentProfile, Capability, CheckCategory, CheckDescriptor, CheckPlan, CleanupPolicy,

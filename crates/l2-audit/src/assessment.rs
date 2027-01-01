@@ -1,9 +1,10 @@
 //! Passive assessment output keeps surfaces, assertions, and coverage separate
 
 use crate::{
-    AuditError, CheckCategory, Finding, InterfaceObservation, NetworkModel, Policy, Quality,
-    ResourceLimitStatus, Severity, SourceLabelMap, build_network_model, checks,
-    exposures::build_exposures,
+    AuditError, CheckCategory, Finding, ForensicReport, InterfaceObservation, NetworkModel, Policy,
+    Quality, ResourceLimitStatus, Severity, SourceLabelMap, build_network_model_with_forensics,
+    checks,
+    exposures::{MdnsNameMap, build_exposures_with_mdns},
     planner::{CheckPlan, PlannerInput, plan_passive, plan_passive_with_source_labels},
     role::{PortRoleInference, infer_port_roles},
 };
@@ -95,7 +96,31 @@ pub fn assess_with_input(
     }
     let findings = checks::evaluate_policy(interfaces, policy);
     let plan = plan_passive(input, policy);
-    Ok(build_assessment(interfaces, quality, findings, plan))
+    Ok(build_assessment(
+        interfaces, quality, findings, plan, None, None,
+    ))
+}
+
+/// Evaluate a passive assessment with optional finalized forensic records and mDNS names
+pub fn assess_with_input_and_forensics(
+    interfaces: &[InterfaceObservation],
+    policy: &Policy,
+    quality: &Quality,
+    input: &PlannerInput,
+    forensics: Option<&ForensicReport>,
+    mdns_names: Option<&MdnsNameMap>,
+) -> Result<AssessmentResult, AuditError> {
+    policy.validate()?;
+    if policy.uses_stable_fields() {
+        return Err(AuditError::SourceMapping(
+            crate::SourceLabelMapError::MissingMapping,
+        ));
+    }
+    let findings = checks::evaluate_policy(interfaces, policy);
+    let plan = plan_passive(input, policy);
+    Ok(build_assessment(
+        interfaces, quality, findings, plan, forensics, mdns_names,
+    ))
 }
 
 /// Evaluate a passive assessment after resolving policy sources by stable labels
@@ -128,20 +153,26 @@ pub fn assess_with_input_and_source_labels(
     // Plan first so policy and source validation precede finding evaluation
     let plan = plan_passive_with_source_labels(input, policy, labels)?;
     let findings = checks::evaluate_policy_with_source_labels(interfaces, policy, labels)?;
-    Ok(build_assessment(interfaces, quality, findings, plan))
+    Ok(build_assessment(
+        interfaces, quality, findings, plan, None, None,
+    ))
 }
 
 /// Evaluate an assessment when the caller already validated policy and source labels
-pub fn assess_validated_with_source_labels(
+pub fn assess_validated_with_source_labels_and_forensics(
     interfaces: &[InterfaceObservation],
     policy: &Policy,
     quality: &Quality,
     input: &PlannerInput,
     labels: &SourceLabelMap,
+    forensics: Option<&ForensicReport>,
+    mdns_names: Option<&MdnsNameMap>,
 ) -> Result<AssessmentResult, AuditError> {
     let plan = crate::planner::plan_passive_validated_with_source_labels(input, policy, labels)?;
     let findings = checks::evaluate_policy_with_source_labels(interfaces, policy, labels)?;
-    Ok(build_assessment(interfaces, quality, findings, plan))
+    Ok(build_assessment(
+        interfaces, quality, findings, plan, forensics, mdns_names,
+    ))
 }
 
 fn build_assessment(
@@ -149,10 +180,14 @@ fn build_assessment(
     quality: &Quality,
     mut findings: checks::Findings,
     plan: CheckPlan,
+    forensics: Option<&ForensicReport>,
+    mdns_names: Option<&MdnsNameMap>,
 ) -> AssessmentResult {
     let port_roles = infer_port_roles(interfaces);
-    let network_model = build_network_model(interfaces);
-    let exposures = build_exposures(interfaces, &network_model, &mut findings.limits);
+    let communications = forensics.map_or(&[][..], |report| report.communications.as_slice());
+    let network_model = build_network_model_with_forensics(interfaces, communications);
+    let exposures =
+        build_exposures_with_mdns(interfaces, &network_model, mdns_names, &mut findings.limits);
     let coverage = coverage(&plan, quality);
     let coverage_summary = summarize_coverage(&plan);
     AssessmentResult {

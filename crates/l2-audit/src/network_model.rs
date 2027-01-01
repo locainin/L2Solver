@@ -1,12 +1,13 @@
 //! Deterministic correlations derived from bounded passive identity observations
 
-use crate::{ForensicScope, InterfaceObservation, ProtocolIdentityObservation};
+use crate::{ForensicScope, InterfaceObservation, IpCommunication, ProtocolIdentityObservation};
 use l2_discovery::{IdentityRole, NetworkAddress, Protocol};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_GROUP_VALUES: usize = 64;
 const MAX_ADDRESS_CONFLICTS: usize = 4_096;
+const MAX_FORENSIC_NODES: usize = 4_096;
 
 type VlanTags = Vec<(u16, u16)>;
 type InfrastructureKey = (ForensicScope, Protocol, IdentityRole);
@@ -96,6 +97,18 @@ struct ConflictBuilder {
 /// Build a bounded, stable model from already bounded interface observations
 #[must_use]
 pub fn build_network_model(interfaces: &[InterfaceObservation]) -> NetworkModel {
+    build_network_model_with_forensics(interfaces, &[])
+}
+
+/// Build a bounded, stable model enriched with passive Ethernet/IP communication endpoints
+///
+/// Endpoints observed only in unicast/broadcast IP traffic (not discovery/control protocols)
+/// are still surfaced as nodes, while router/forwarder MACs avoid inheriting forwarded off-link IPs
+#[must_use]
+pub fn build_network_model_with_forensics(
+    interfaces: &[InterfaceObservation],
+    communications: &[IpCommunication],
+) -> NetworkModel {
     let mut nodes = BTreeMap::new();
     let mut groups = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
@@ -108,6 +121,8 @@ pub fn build_network_model(interfaces: &[InterfaceObservation]) -> NetworkModel 
         }
     }
 
+    let forensic_truncated = collect_communication_nodes(&mut nodes, communications);
+
     let (nodes, nodes_truncated) = finish_nodes(nodes);
     let (infrastructure, groups_truncated) = finish_groups(groups);
     let (address_conflicts, conflicts_truncated) = finish_conflicts(conflicts);
@@ -115,8 +130,136 @@ pub fn build_network_model(interfaces: &[InterfaceObservation]) -> NetworkModel 
         nodes,
         infrastructure,
         address_conflicts,
-        truncated: nodes_truncated || groups_truncated || conflicts_truncated,
+        truncated: forensic_truncated || nodes_truncated || groups_truncated || conflicts_truncated,
     }
+}
+
+fn collect_communication_nodes(
+    nodes: &mut BTreeMap<(u32, u32, String), NodeBuilder>,
+    communications: &[IpCommunication],
+) -> bool {
+    if communications.is_empty() {
+        return false;
+    }
+    // Identify MACs that forward multiple distinct IPv4 /24, global IPv6 /64, or ULA IPv6 /64
+    // prefixes so gateway routers do not absorb off-link source IPs into their own address list.
+    // Global and ULA /64s are tracked separately so ordinary dual-prefix hosts keep both addresses
+    let mut v4_prefixes: BTreeMap<(u32, u32, &str), BTreeSet<[u8; 3]>> = BTreeMap::new();
+    let mut v6_global_prefixes: BTreeMap<(u32, u32, &str), BTreeSet<[u8; 8]>> = BTreeMap::new();
+    let mut v6_ula_prefixes: BTreeMap<(u32, u32, &str), BTreeSet<[u8; 8]>> = BTreeMap::new();
+    for comm in communications {
+        let key = (
+            comm.scope.section,
+            comm.scope.interface,
+            comm.source_mac.as_str(),
+        );
+        match comm.source {
+            NetworkAddress::Ipv4(octets) if octets != [0; 4] => {
+                v4_prefixes
+                    .entry(key)
+                    .or_default()
+                    .insert([octets[0], octets[1], octets[2]]);
+            }
+            NetworkAddress::Ipv6(octets) if is_ula_ipv6(octets) => {
+                v6_ula_prefixes
+                    .entry(key)
+                    .or_default()
+                    .insert(ipv6_prefix(octets));
+            }
+            NetworkAddress::Ipv6(octets) if is_global_unicast_ipv6(octets) => {
+                v6_global_prefixes
+                    .entry(key)
+                    .or_default()
+                    .insert(ipv6_prefix(octets));
+            }
+            _ => {}
+        }
+    }
+
+    let mut truncated = false;
+    let mut added_nodes = 0_usize;
+    for comm in communications {
+        if !is_unicast_mac(&comm.source_mac) {
+            continue;
+        }
+        let key = (
+            comm.scope.section,
+            comm.scope.interface,
+            comm.source_mac.clone(),
+        );
+        let lookup = (
+            comm.scope.section,
+            comm.scope.interface,
+            comm.source_mac.as_str(),
+        );
+        let is_forwarder = v4_prefixes
+            .get(&lookup)
+            .is_some_and(|prefixes| prefixes.len() > 1)
+            || v6_global_prefixes
+                .get(&lookup)
+                .is_some_and(|prefixes| prefixes.len() > 1)
+            || v6_ula_prefixes
+                .get(&lookup)
+                .is_some_and(|prefixes| prefixes.len() > 1);
+        let existing_router = nodes.get(&key).is_some_and(|node| {
+            node.roles.contains(&IdentityRole::Ipv6Router)
+                || node.roles.contains(&IdentityRole::FirstHopRouter)
+        });
+        let node = if let Some(existing) = nodes.get_mut(&key) {
+            existing
+        } else {
+            if added_nodes >= MAX_FORENSIC_NODES {
+                truncated = true;
+                continue;
+            }
+            added_nodes += 1;
+            nodes.entry(key).or_default()
+        };
+        node.vlan_contexts.insert(comm.scope.vlan_ids.clone());
+        node.evidence_packets.insert(comm.packet);
+        if !is_forwarder && !existing_router && !is_unspecified(comm.source) {
+            node.addresses.insert(comm.source);
+        }
+    }
+    truncated
+}
+
+fn is_unicast_mac(mac: &str) -> bool {
+    let Some(first) = mac.split(':').next() else {
+        return false;
+    };
+    let Ok(byte) = u8::from_str_radix(first, 16) else {
+        return false;
+    };
+    byte & 0x01 == 0 && mac != "00:00:00:00:00:00"
+}
+
+const fn is_unspecified(address: NetworkAddress) -> bool {
+    match address {
+        NetworkAddress::Ipv4(octets) => matches!(octets, [0, 0, 0, 0]),
+        NetworkAddress::Ipv6(octets) => {
+            matches!(octets, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        }
+    }
+}
+
+const fn is_ula_ipv6(octets: [u8; 16]) -> bool {
+    (octets[0] & 0xfe) == 0xfc
+}
+
+const fn ipv6_prefix(octets: [u8; 16]) -> [u8; 8] {
+    [
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6], octets[7],
+    ]
+}
+
+const fn is_global_unicast_ipv6(octets: [u8; 16]) -> bool {
+    // Exclude unspecified (::), loopback (::1), link-local (fe80::/10), ULA (fc00::/7), multicast (ff00::/8)
+    let link_local = octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80;
+    let ula = is_ula_ipv6(octets);
+    let multicast = octets[0] == 0xff;
+    let zero_prefix = matches!(octets, [0, 0, 0, 0, 0, 0, 0, 0, ..]);
+    !(link_local || ula || multicast || zero_prefix)
 }
 
 fn collect_node(

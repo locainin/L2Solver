@@ -5,6 +5,10 @@ use crate::{
     Protocol, ResourceLimit, ResourceLimitStatus, Severity, planner::MAX_EXPOSURES,
 };
 use l2_discovery::IdentityRole;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Case-folded mDNS names per `(section, interface)` mapped to `(display_name, first_packet)`
+pub type MdnsNameMap = BTreeMap<(u32, u32), BTreeMap<Vec<u8>, (String, u64)>>;
 
 struct ProtocolExposure {
     check_id: &'static str,
@@ -13,9 +17,10 @@ struct ProtocolExposure {
 }
 
 /// Build stable, bounded informational rows prioritized so anomalies outrank low-severity noise
-pub fn build_exposures(
+pub fn build_exposures_with_mdns(
     interfaces: &[InterfaceObservation],
     network_model: &NetworkModel,
+    mdns_names: Option<&MdnsNameMap>,
     limits: &mut ResourceLimitStatus,
 ) -> Vec<Exposure> {
     let mut ordered: Vec<_> = interfaces.iter().collect();
@@ -31,7 +36,7 @@ pub fn build_exposures(
     }
     append_model_exposures(&mut result, network_model, limits);
     for interface in &ordered {
-        append_protocols(&mut result, interface, limits);
+        append_protocols(&mut result, interface, mdns_names, limits);
     }
     for interface in &ordered {
         append_stp_visibility(&mut result, interface, limits);
@@ -138,6 +143,7 @@ fn append_stp_changes(
 fn append_protocols(
     result: &mut Vec<Exposure>,
     interface: &InterfaceObservation,
+    mdns_names: Option<&MdnsNameMap>,
     limits: &mut ResourceLimitStatus,
 ) {
     let source = format!("{}:{}", interface.section, interface.index);
@@ -149,15 +155,33 @@ fn append_protocols(
         let Some(descriptor) = protocol_exposure(observation.protocol) else {
             continue;
         };
+        let mut observed = format!(
+            "{} valid {} frame(s) were observed",
+            observation.frames, observation.protocol
+        );
+        let mut evidence_packets = BTreeSet::from([observation.packet]);
+        if observation.protocol == Protocol::Mdns
+            && let Some(entries) =
+                mdns_names.and_then(|map| map.get(&(interface.section, interface.index)))
+            && !entries.is_empty()
+        {
+            let mut display_names: Vec<&str> = entries
+                .values()
+                .map(|(name, packet)| {
+                    evidence_packets.insert(*packet);
+                    name.as_str()
+                })
+                .collect();
+            display_names.sort_unstable();
+            observed.push_str("; names: ");
+            observed.push_str(&display_names.join(", "));
+        }
         if !push_bounded(result, limits, || Exposure {
             check_id: descriptor.check_id.into(),
             severity: descriptor.severity,
             title: descriptor.title.into(),
-            observed: format!(
-                "{} valid {} frame(s) were observed",
-                observation.frames, observation.protocol
-            ),
-            evidence_packets: vec![observation.packet],
+            observed,
+            evidence_packets: evidence_packets.into_iter().collect(),
             source_interfaces: vec![source.clone()],
             limitations: vec![
                 "Protocol visibility alone does not establish that an active protection is absent"

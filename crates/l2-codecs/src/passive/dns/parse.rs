@@ -15,6 +15,18 @@ pub const MAX_ENTRIES: usize = 64;
 /// # Errors
 /// Returns a located error for unsupported, incomplete, over-budget, or inconsistent layouts
 pub fn decode(bytes: &[u8]) -> Result<DnsMessage, DnsError> {
+    decode_with_mdns_class(bytes, false)
+}
+
+/// Decode one complete mDNS (RFC 6762) message, masking the cache-flush class bit on RRs
+///
+/// # Errors
+/// Returns a located error for unsupported, incomplete, over-budget, or inconsistent layouts
+pub fn decode_mdns(bytes: &[u8]) -> Result<DnsMessage, DnsError> {
+    decode_with_mdns_class(bytes, true)
+}
+
+fn decode_with_mdns_class(bytes: &[u8], mdns: bool) -> Result<DnsMessage, DnsError> {
     let incomplete = DnsError {
         kind: DnsErrorKind::Incomplete,
         offset: bytes.len(),
@@ -70,7 +82,7 @@ pub fn decode(bytes: &[u8]) -> Result<DnsMessage, DnsError> {
         });
         cursor = end + 4;
     }
-    let records = decode_records(bytes, &mut cursor, section_counts, &mut names)?;
+    let records = decode_records(bytes, &mut cursor, section_counts, &mut names, mdns)?;
     if cursor != bytes.len() {
         return Err(DnsError {
             kind: DnsErrorKind::TrailingData,
@@ -90,6 +102,7 @@ fn decode_records(
     cursor: &mut usize,
     counts: [u16; 3],
     names: &mut name::NameContext,
+    mdns: bool,
 ) -> Result<Vec<DnsRecord>, DnsError> {
     let mut records = Vec::with_capacity(counts.iter().map(|value| usize::from(*value)).sum());
     let mut opt_seen = false;
@@ -99,7 +112,11 @@ fn decode_records(
         DnsSection::Additional,
     ]) {
         for _ in 0..count {
-            let record = records::decode(bytes, cursor, section, names)?;
+            let record = if mdns {
+                records::decode_mdns(bytes, cursor, section, names)?
+            } else {
+                records::decode(bytes, cursor, section, names)?
+            };
             // A single root-owned OPT in Additional provides one unambiguous extended RCODE
             if record.rr_type == 41 {
                 if opt_seen || section != DnsSection::Additional || record.name.wire() != [0] {
@@ -126,6 +143,21 @@ pub fn udp_message(ip: IpPacket<'_>) -> Option<DnsDecoding> {
         return None;
     }
     Some(match decode(transport.payload) {
+        Ok(message) => DnsDecoding::Decoded { message },
+        Err(error) => DnsDecoding::Unresolved { error },
+    })
+}
+
+/// Select UDP mDNS (port 5353, RFC 6762) candidates and decode their wire layout
+#[must_use]
+pub fn mdns_udp_message(ip: IpPacket<'_>) -> Option<DnsDecoding> {
+    let transport = ip.transport?;
+    if transport.header != TransportHeader::Udp
+        || (transport.ports.0 != 5353 && transport.ports.1 != 5353)
+    {
+        return None;
+    }
+    Some(match decode_mdns(transport.payload) {
         Ok(message) => DnsDecoding::Decoded { message },
         Err(error) => DnsDecoding::Unresolved { error },
     })

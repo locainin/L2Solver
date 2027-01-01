@@ -8,10 +8,15 @@ pub use summary::SurveySummary;
 pub use limits::SurveyLimits;
 
 use crate::{
-    AssessmentProfile, AssessmentResult, AuditError, EvidenceLocator, EvidenceRef,
+    AssessmentProfile, AssessmentResult, AuditError, EvidenceLocator, EvidenceRef, ForensicReport,
     InterfaceObservation, LinuxInterfaceEvidence, PacketEvidence, PlannerInput, Policy, Quality,
-    Report, ResourceLimit, ResourceLimitStatus, SourceLabelMap, assess_with_input,
-    assessment::assess_validated_with_source_labels, forensics::ForensicTracker, inventory,
+    Report, ResourceLimit, ResourceLimitStatus, SourceLabelMap,
+    assessment::{
+        assess_validated_with_source_labels_and_forensics, assess_with_input_and_forensics,
+    },
+    exposures::MdnsNameMap,
+    forensics::{ForensicCounts, ForensicTracker},
+    inventory,
 };
 use l2_capture::{CaptureLocator, CaptureTimestamp, CapturedFrame};
 use l2_codecs::{StpError, Validity};
@@ -20,10 +25,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const MAX_INTERFACES: usize = 64;
+const MAX_MDNS_NAMES_PER_INTERFACE: usize = 8;
 
 /// A summary collection can only be finished as a summary, never as a full evidence report
 pub struct Survey<const SUMMARY_ONLY: bool = false> {
     interfaces: BTreeMap<(u32, u32), InterfaceObservation>,
+    mdns_names: MdnsNameMap,
     evidence_refs: Vec<EvidenceRef>,
     evidence: Vec<PacketEvidence>,
     remaining_references: usize,
@@ -101,6 +108,9 @@ impl Survey {
     ) -> Result<Report, AuditError> {
         let evaluated = self.evaluate(policy, profile, labels)?;
         let assessment = evaluated.assessment;
+        let forensics = evaluated
+            .forensics_report
+            .unwrap_or_else(|| ForensicTracker::new(0, 0).finish());
         Ok(Report {
             schema_version: 8,
             tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -108,7 +118,7 @@ impl Survey {
             policy: policy.clone(),
             interfaces: evaluated.interfaces,
             network_model: assessment.network_model,
-            forensics: evaluated.forensics.finish(),
+            forensics,
             port_roles: assessment.port_roles,
             exposures: assessment.exposures,
             findings: assessment.findings,
@@ -129,7 +139,8 @@ struct Evaluated {
     interfaces: Vec<InterfaceObservation>,
     quality: Quality,
     resource_limits: ResourceLimitStatus,
-    forensics: ForensicTracker,
+    forensics_counts: ForensicCounts,
+    forensics_report: Option<ForensicReport>,
     evidence_refs: Vec<EvidenceRef>,
     evidence: Vec<PacketEvidence>,
 }
@@ -138,6 +149,7 @@ impl<const SUMMARY_ONLY: bool> Survey<SUMMARY_ONLY> {
     fn start(limits: SurveyLimits) -> Self {
         Self {
             interfaces: BTreeMap::new(),
+            mdns_names: BTreeMap::new(),
             evidence_refs: Vec::new(),
             evidence: Vec::new(),
             remaining_references: limits.evidence_references,
@@ -227,17 +239,29 @@ impl<const SUMMARY_ONLY: bool> Survey<SUMMARY_ONLY> {
                 index: interface.index,
             })
             .collect();
+        let forensics_counts = self.forensics.counters();
+        let forensics_report = (!SUMMARY_ONLY).then(|| self.forensics.finish());
+        let mdns_names = (!SUMMARY_ONLY).then_some(&self.mdns_names);
         let assessment = if let Some(labels) = labels {
             policy.validate_source_mapping(labels, &source_ids)?;
-            assess_validated_with_source_labels(
+            assess_validated_with_source_labels_and_forensics(
                 &interfaces,
                 policy,
                 &self.quality,
                 &planner_input,
                 labels,
+                forensics_report.as_ref(),
+                mdns_names,
             )?
         } else {
-            assess_with_input(&interfaces, policy, &self.quality, &planner_input)?
+            assess_with_input_and_forensics(
+                &interfaces,
+                policy,
+                &self.quality,
+                &planner_input,
+                forensics_report.as_ref(),
+                mdns_names,
+            )?
         };
         // Collection and assessment share one set of completion limits
         for resource in assessment.resource_limits.reached() {
@@ -248,7 +272,8 @@ impl<const SUMMARY_ONLY: bool> Survey<SUMMARY_ONLY> {
             interfaces,
             quality: self.quality,
             resource_limits: self.resource_limits,
-            forensics: self.forensics,
+            forensics_counts,
+            forensics_report,
             evidence_refs: self.evidence_refs,
             evidence: self.evidence,
         })
@@ -296,6 +321,9 @@ impl<const SUMMARY_ONLY: bool> Survey<SUMMARY_ONLY> {
             &mut self.resource_limits,
             packet.metadata(),
         );
+        if !SUMMARY_ONLY {
+            changed |= collect_mdns_names(&mut self.mdns_names, key, &frame, sequence);
+        }
         changed |= self.forensics.observe(
             packet,
             &frame,
@@ -525,6 +553,55 @@ fn evidence_ref(sequence: u64, packet: &CapturedFrame) -> EvidenceRef {
                 ifindex: identity.ifindex(),
             }),
     }
+}
+
+fn collect_mdns_names(
+    mdns_names: &mut MdnsNameMap,
+    key: (u32, u32),
+    frame: &l2_core::EthernetFrame<'_>,
+    sequence: u64,
+) -> bool {
+    let Some(ip) = l2_discovery::ip_packet(frame) else {
+        return false;
+    };
+    let Some(l2_discovery::dns::DnsDecoding::Decoded { message }) =
+        l2_discovery::dns::mdns_udp_message(ip)
+    else {
+        return false;
+    };
+    let bucket = mdns_names.entry(key).or_default();
+    if bucket.len() >= MAX_MDNS_NAMES_PER_INTERFACE {
+        return false;
+    }
+    let mut added = false;
+    let mut insert = |name: &l2_discovery::dns::DnsName| -> bool {
+        let canonical = name.canonical();
+        if bucket.contains_key(&canonical) {
+            return true;
+        }
+        if bucket.len() >= MAX_MDNS_NAMES_PER_INTERFACE {
+            return false;
+        }
+        bucket.insert(canonical, (name.to_string(), sequence));
+        added = true;
+        true
+    };
+    for record in &message.records {
+        let keep_going = match &record.value {
+            l2_discovery::dns::DnsValue::Name(target) => insert(target),
+            l2_discovery::dns::DnsValue::Address(_) => insert(&record.name),
+            l2_discovery::dns::DnsValue::Opaque => true,
+        };
+        if !keep_going {
+            return added;
+        }
+    }
+    for question in &message.questions {
+        if !insert(&question.name) {
+            return added;
+        }
+    }
+    added
 }
 
 fn sha256(bytes: &[u8]) -> String {
