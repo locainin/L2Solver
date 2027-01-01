@@ -197,8 +197,12 @@ fn check_trusted_output_dir(
 ) -> io::Result<u64> {
     let stat = fs::fstat(fd)?;
     let mode = Mode::from_raw_mode(stat.st_mode);
+    // Group write on a verified sole-member User Private Group without POSIX ACLs
+    // grants write only to the owner
+    let shared_write = mode.contains(Mode::WOTH)
+        || (mode.contains(Mode::WGRP) && !trust.allows_group_write(fd, stat.st_uid, stat.st_gid));
     // A trusted sticky directory lets other users add names, while protecting existing names
-    if mode.intersects(SHARED_WRITE) && !mode.contains(Mode::SVTX) {
+    if shared_write && !mode.contains(Mode::SVTX) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "output path contains an untrusted directory",

@@ -63,12 +63,10 @@ fn shared_ancestors_are_rejected() -> TestResult {
     fs::create_dir_all(&private)?;
     set_mode(&private, 0o700)?;
 
-    for mode in [0o777, 0o775] {
-        set_mode(&shared, mode)?;
-        check_denied_parent(&private)?;
-        let existing = tempfile::tempdir_in(&private)?;
-        assert_permission_denied(publish::prepare_directory_replacement(existing.path()))?;
-    }
+    set_mode(&shared, 0o777)?;
+    check_denied_parent(&private)?;
+    let existing = tempfile::tempdir_in(&private)?;
+    assert_permission_denied(publish::prepare_directory_replacement(existing.path()))?;
     Ok(())
 }
 
@@ -82,7 +80,7 @@ fn relative_path_checks_cwd_ancestry() -> TestResult {
     let shared = tempfile::tempdir()?;
     let private = shared.path().join("private");
     fs::create_dir(&private)?;
-    set_mode(shared.path(), 0o775)?;
+    set_mode(shared.path(), 0o777)?;
     // The child can choose a working directory without changing it for other tests
     let output = Command::new(std::env::current_exe()?)
         .args([
@@ -187,7 +185,7 @@ fn unsafe_parent_preserves_staging_on_failure() -> TestResult {
     let output = parent.join("output");
     let error = publish::create_directory::<()>(&output, |staging| {
         fs::write(staging.join("payload"), b"unfinished")?;
-        set_mode(&parent, 0o775)?;
+        set_mode(&parent, 0o777)?;
         Err(io::Error::other("writer stopped").into())
     });
     assert!(matches!(

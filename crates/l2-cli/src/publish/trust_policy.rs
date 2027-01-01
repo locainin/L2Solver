@@ -18,35 +18,53 @@ mod tests;
 pub(super) struct TrustPolicy {
     proc_root: OwnedFd,
     overflow_uid: u32,
+    /// Primary GID proven to be a sole-member User Private Group for the current user
+    private_gid: Option<u32>,
 }
 
 impl TrustPolicy {
-    /// Read the configured UID used for owners missing from the user namespace
+    /// Read the configured overflow UID/GID used for owners missing from the user namespace
     pub(super) fn load() -> io::Result<Self> {
         let proc_root = open_proc_root()?;
-        // Read-only procfs binds are allowed when they preserve the sysctl target
-        let overflow = fs::openat2(
-            &proc_root,
-            "sys/kernel/overflowuid",
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        )?;
-        if fs::fstatfs(&overflow)?.f_type != PROC_SUPER_MAGIC
-            || !FileType::from_raw_mode(fs::fstat(&overflow)?.st_mode).is_file()
-        {
-            return Err(unavailable("overflow UID is not a procfs file"));
-        }
-        let mut contents = Vec::new();
-        File::from(overflow).take(65).read_to_end(&mut contents)?;
-        if contents.len() > 64 {
-            return Err(unavailable("overflow UID is too long"));
-        }
-        let overflow_uid = parse_overflow_uid(&contents)?;
+        let overflow_uid = read_proc_overflow_id(&proc_root, "sys/kernel/overflowuid")?;
+        let overflow_group = read_proc_overflow_id(&proc_root, "sys/kernel/overflowgid").ok();
+        let private_gid = overflow_group.and_then(|group| load_private_gid(overflow_uid, group));
         Ok(Self {
             proc_root,
             overflow_uid,
+            private_gid,
         })
+    }
+
+    /// Return whether group write permission on a directory owned by `(owner, group)`
+    /// grants write access exclusively to the current effective user via a verified UPG
+    ///
+    /// Rejects any directory carrying an extended POSIX access ACL (`system.posix_acl_access`),
+    /// where group mode bits act as the ACL mask and can permit additional writers
+    pub(super) fn allows_group_write(&self, fd: impl AsFd, owner: u32, group: u32) -> bool {
+        let current_user = rustix::process::geteuid().as_raw();
+        if owner != current_user || self.private_gid != Some(group) {
+            return false;
+        }
+        // Require explicit ENODATA so present ACLs or unverifiable filesystems fail closed.
+        // Ancestor walks hold O_PATH descriptors, for which fgetxattr returns EBADF; reopen "."
+        // descriptor-relatively with O_RDONLY to inspect xattrs without path traversal
+        match fs::fgetxattr(&fd, "system.posix_acl_access", &mut [0_u8; 1]) {
+            Err(rustix::io::Errno::NODATA) => true,
+            Err(rustix::io::Errno::BADF) => fs::openat(
+                &fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .is_ok_and(|readable| {
+                matches!(
+                    fs::fgetxattr(&readable, "system.posix_acl_access", &mut [0_u8; 1]),
+                    Err(rustix::io::Errno::NODATA)
+                )
+            }),
+            _ => false,
+        }
     }
 
     /// Check the owner and mount of a held directory
@@ -211,4 +229,166 @@ fn required_field<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> io::Result
 
 fn unavailable(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
+fn read_proc_overflow_id(proc_root: &OwnedFd, path: &str) -> io::Result<u32> {
+    // Read-only procfs binds are allowed when they preserve the sysctl target
+    let overflow = fs::openat2(
+        proc_root,
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )?;
+    if fs::fstatfs(&overflow)?.f_type != PROC_SUPER_MAGIC
+        || !FileType::from_raw_mode(fs::fstat(&overflow)?.st_mode).is_file()
+    {
+        return Err(unavailable("overflow ID is not a procfs file"));
+    }
+    let mut contents = Vec::new();
+    File::from(overflow).take(65).read_to_end(&mut contents)?;
+    if contents.len() > 64 {
+        return Err(unavailable("overflow ID is too long"));
+    }
+    parse_overflow_uid(&contents)
+}
+
+/// Fail-closed check for a Linux User Private Group (`umask 002` `0775` user directories)
+fn load_private_gid(overflow_user: u32, overflow_group: u32) -> Option<u32> {
+    let effective_user = rustix::process::geteuid().as_raw();
+    let real_user = rustix::process::getuid().as_raw();
+    let effective_group = rustix::process::getegid().as_raw();
+    let real_group = rustix::process::getgid().as_raw();
+    if effective_user != real_user
+        || effective_group != real_group
+        || effective_user == 0
+        || effective_group == 0
+        || effective_user == overflow_user
+        || effective_group == overflow_group
+    {
+        return None;
+    }
+    let passwd = read_trusted_etc_file("passwd")?;
+    let group = read_trusted_etc_file("group")?;
+    is_private_group(effective_user, effective_group, &passwd, &group).then_some(effective_group)
+}
+
+fn read_trusted_etc_file(name: &str) -> Option<String> {
+    const MAX_ETC_BYTES: u64 = 4 * 1024 * 1024;
+    let shared_write = Mode::WGRP.union(Mode::WOTH);
+    let root = fs::openat(
+        CWD,
+        "/",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .ok()?;
+    let etc = fs::openat2(
+        &root,
+        "etc",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .ok()?;
+    let etc_stat = fs::fstat(&etc).ok()?;
+    if etc_stat.st_uid != 0 || Mode::from_raw_mode(etc_stat.st_mode).intersects(shared_write) {
+        return None;
+    }
+    let fd = fs::openat2(
+        &etc,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .ok()?;
+    let stat = fs::fstat(&fd).ok()?;
+    if stat.st_uid != 0
+        || !FileType::from_raw_mode(stat.st_mode).is_file()
+        || Mode::from_raw_mode(stat.st_mode).intersects(shared_write)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_ETC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).ok()? > MAX_ETC_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Return true only when `passwd` and `group` prove `gid` has exclusively `uid` as a member
+pub(super) fn is_private_group(uid: u32, gid: u32, passwd: &str, group: &str) -> bool {
+    if uid == 0 || gid == 0 {
+        return false;
+    }
+    let mut username: Option<&str> = None;
+    for line in passwd.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let (Some(name), Some(_), Some(uid_str), Some(gid_str), Some(_), Some(_), Some(_), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return false;
+        };
+        let (Ok(account_user), Ok(account_group)) =
+            (uid_str.parse::<u32>(), gid_str.parse::<u32>())
+        else {
+            return false;
+        };
+        if account_user == uid {
+            if username.is_some() || account_group != gid || name.is_empty() {
+                return false;
+            }
+            username = Some(name);
+        } else if account_group == gid {
+            // Another account uses this GID as its primary group
+            return false;
+        }
+    }
+    let Some(username) = username else {
+        return false;
+    };
+
+    let mut group_found = false;
+    for line in group.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let (Some(_), Some(_), Some(gid_str), Some(members), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return false;
+        };
+        let Ok(entry_gid) = gid_str.parse::<u32>() else {
+            return false;
+        };
+        if entry_gid == gid {
+            group_found = true;
+            for member in members.split(',').filter(|member| !member.is_empty()) {
+                if member != username {
+                    return false;
+                }
+            }
+        }
+    }
+    group_found
 }

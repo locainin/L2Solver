@@ -1,8 +1,9 @@
 //! Check owner aliases and the mount record used for publication trust
 
 use super::{
-    TrustPolicy, mount_id, open_proc_entry, open_proc_fd_directory, open_proc_root,
-    parse_overflow_uid, require_mount_id, trusted_owner, validate_proc_root, verify_mountinfo,
+    TrustPolicy, is_private_group, mount_id, open_proc_entry, open_proc_fd_directory,
+    open_proc_root, parse_overflow_uid, require_mount_id, trusted_owner, validate_proc_root,
+    verify_mountinfo,
 };
 use rustix::{
     fs::{self, AtFlags, OFlags, StatxFlags},
@@ -125,6 +126,7 @@ fn mount_record_is_checked_until_the_mount_is_verified() -> io::Result<()> {
     let policy = TrustPolicy {
         proc_root: File::open(fixture.path())?.into(),
         overflow_uid: u32::MAX,
+        private_gid: None,
     };
     for previous in [None, Some(id ^ 1)] {
         assert_eq!(
@@ -198,5 +200,93 @@ fn live_proc_policy_reads_open_descriptors() -> io::Result<()> {
         (resolved.st_dev, resolved.st_ino),
         (held.st_dev, held.st_ino)
     );
+    Ok(())
+}
+
+#[test]
+fn private_group_requires_sole_membership() {
+    let passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\nbob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+    // Empty member list and self-listed member both prove sole membership
+    assert!(is_private_group(
+        1000,
+        1000,
+        passwd,
+        "root:x:0:\nalice:x:1000:\nbob:x:1001:\n"
+    ));
+    assert!(is_private_group(1000, 1000, passwd, "alice:x:1000:alice\n"));
+    // Another group member, shared primary GID, duplicate UID, root, or missing/malformed entries fail closed
+    assert!(!is_private_group(1000, 1000, passwd, "alice:x:1000:bob\n"));
+    assert!(!is_private_group(
+        1000,
+        1000,
+        passwd,
+        "alice:x:1000:alice,bob\n"
+    ));
+    assert!(!is_private_group(
+        1000,
+        1000,
+        "alice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:1000::/home/bob:/bin/sh\n",
+        "alice:x:1000:\n"
+    ));
+    assert!(!is_private_group(
+        1000,
+        1000,
+        "alice:x:1000:1000::/home/alice:/bin/sh\nalice2:x:1000:1000::/home/alice2:/bin/sh\n",
+        "alice:x:1000:\n"
+    ));
+    assert!(!is_private_group(0, 0, passwd, "root:x:0:\n"));
+    assert!(!is_private_group(1000, 1000, passwd, "bob:x:1001:\n"));
+    assert!(!is_private_group(
+        1000,
+        1000,
+        passwd,
+        "alice:x:1000:\nmalformed\n"
+    ));
+}
+
+#[test]
+fn posix_acl_disables_private_group_write_allowance() -> io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let dir = File::open(fixture.path())?;
+    let stat = fs::fstat(&dir)?;
+    let policy = TrustPolicy {
+        proc_root: File::open("/proc")?.into(),
+        overflow_uid: 65_534,
+        private_gid: Some(stat.st_gid),
+    };
+    assert!(policy.allows_group_write(&dir, stat.st_uid, stat.st_gid));
+    // Ancestor walks pass O_PATH descriptors; verify ACL checks work through O_PATH as well
+    let path_fd = fs::openat(
+        fs::CWD,
+        fixture.path(),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        fs::Mode::empty(),
+    )?;
+    assert!(policy.allows_group_write(&path_fd, stat.st_uid, stat.st_gid));
+    // Construct a minimal valid Linux POSIX ACL (version 2): owner, named user 0, group, mask, other
+    let mut acl = Vec::with_capacity(4 + 5 * 8);
+    acl.extend_from_slice(&2_u32.to_ne_bytes());
+    for (tag, perm, id) in [
+        (0x01_u16, 7_u16, u32::MAX),
+        (0x02_u16, 7_u16, 0_u32),
+        (0x04_u16, 7_u16, u32::MAX),
+        (0x10_u16, 7_u16, u32::MAX),
+        (0x20_u16, 5_u16, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_ne_bytes());
+        acl.extend_from_slice(&perm.to_ne_bytes());
+        acl.extend_from_slice(&id.to_ne_bytes());
+    }
+    if fs::fsetxattr(
+        &dir,
+        "system.posix_acl_access",
+        &acl,
+        fs::XattrFlags::empty(),
+    )
+    .is_ok()
+    {
+        assert!(!policy.allows_group_write(&dir, stat.st_uid, stat.st_gid));
+        assert!(!policy.allows_group_write(&path_fd, stat.st_uid, stat.st_gid));
+    }
     Ok(())
 }
